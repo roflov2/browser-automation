@@ -123,7 +123,7 @@ class BrowserConfig:
 
 @dataclass(frozen=True)
 class NavigatorConfig:
-    max_steps: int = 15
+    max_steps: int = 30
     default_address: str = "240 City Walk, Canberra ACT 2601"
     search_defaults: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SEARCH))
     persona: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PERSONA))
@@ -195,7 +195,7 @@ def load_config(**overrides: Any) -> NavigatorConfig:
     )
 
     values: dict[str, Any] = {
-        "max_steps": int(_env("MAX_STEPS", "15") or 15),
+        "max_steps": int(_env("MAX_STEPS", "30") or 30),
         "default_address": _env("DEFAULT_ADDRESS", NavigatorConfig.default_address),
         "search_defaults": search,
         "persona": persona,

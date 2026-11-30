@@ -28,7 +28,7 @@ from checkout_navigator.engine.navigator import reach_checkout
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Navigate any checkout funnel to the payment wall, then stop.")
     parser.add_argument("--url", required=True, help="Starting URL (a home, product, store, event or search page)")
-    parser.add_argument("--max-steps", type=int, default=None, help="Step budget (default 15, or MAX_STEPS)")
+    parser.add_argument("--max-steps", type=int, default=None, help="Step budget (default 30, or MAX_STEPS)")
     parser.add_argument("--headless", action="store_true", default=None, help="Run Chrome without a window")
     parser.add_argument("--profile-dir", type=Path, default=None, help="Persistent Chrome userDataDir")
     parser.add_argument("--address", default=None, help="Delivery address to use (default: the Canberra address)")
