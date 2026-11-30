@@ -21,6 +21,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from checkout_navigator.config import SYSTEM_PROMPT
 from checkout_navigator.engine.archetype import (
     EntryClassification,
     SiteArchetype,
@@ -221,7 +222,10 @@ async def _step_zero(stagehand: Any, page: Any, start_url: str, context: dict[st
     await snapshot(page, context, "step-00_landing")
     url = await _url(page) or start_url
     timeout = int(context.get("llm_timeout_ms") or 90_000)
-    entry = await classify_landing(stagehand, page, url, context.get("hints") or {}, timeout)
+    entry = await classify_landing(
+        stagehand, page, url, context.get("hints") or {}, timeout,
+        llm=context.get("llm"), system=str(context.get("system_prompt") or SYSTEM_PROMPT),
+    )  # fmt: skip
     context["archetype"] = entry.archetype
     context["strategy"] = entry.strategy
     return entry
