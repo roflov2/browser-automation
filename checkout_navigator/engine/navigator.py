@@ -21,7 +21,12 @@ import re
 from pathlib import Path
 from typing import Any
 
-from checkout_navigator.engine.archetype import EntryClassification, classify_landing, observe_instruction
+from checkout_navigator.engine.archetype import (
+    EntryClassification,
+    SiteArchetype,
+    classify_landing,
+    observe_instruction,
+)
 from checkout_navigator.engine.cdp_guard import (
     BROWSER_ERRORS,
     ActionRefused,
@@ -223,10 +228,12 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         return _done("BLOCKED", 0, await _url(page), reason=str(blocked))
 
     entry = await _step_zero(stagehand, page, start_url, context)
-    instruction = observe_instruction(entry.archetype)
     prev_state: tuple[str, str] | None = None
 
     for step in range(int(context["max_steps"])):
+        # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
+        page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
+        instruction = observe_instruction(entry.archetype, page_scan)
         elements = await cdp_observe(stagehand, page, instruction=instruction, timeout=timeout)
 
         # 1. Are we at checkout? If yes: done.

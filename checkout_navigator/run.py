@@ -34,7 +34,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=None, help="Step budget (default 30, or MAX_STEPS)")
     parser.add_argument("--headless", action="store_true", default=None, help="Run Chrome without a window")
     parser.add_argument("--profile-dir", type=Path, default=None, help="Persistent Chrome userDataDir")
-    parser.add_argument("--address", default=None, help="Delivery address to use (default: the Canberra address)")
+    parser.add_argument(
+        "--address", default=None, help="Delivery address to use (default: the Latham ACT address, residential)"
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Debug logging on the console too")
     parser.add_argument(
         "--log-dir", type=Path, default=DEFAULT_LOG_DIR, help="Where each run's folder (<site>/<timestamp>/) is written"

@@ -433,6 +433,40 @@ JS_SCAN = r"""(() => {
         const wrap = el.closest('label'); if (wrap) parts.push(wrap.innerText);
         return clean(parts.filter(Boolean).join(' | ')).slice(0, 160);
     };
+    // Choice-like controls (a size or colour picker, a shipping method): radios, options, toggle buttons and
+    // buttons inside a radio group, listbox or fieldset. Checkboxes get a group too, but never count as one choice.
+    const groupBox = '[role="radiogroup"], [role="listbox"], fieldset';
+    const isChoice = el => { const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+        const role = el.getAttribute('role') || '';
+        return (tag === 'input' && (type === 'radio' || type === 'checkbox')) || ['radio', 'checkbox', 'option'].includes(role)
+            || ((tag === 'button' || role === 'button') && (el.hasAttribute('aria-pressed') || !!el.closest(groupBox))); };
+    const short = s => clean(s).replace(/:.*$/, '').slice(0, 40);
+    const labelText = (el, doc) => { const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+        const byId = ids.map(id => (doc.getElementById(id) || {}).innerText || '').join(' ');
+        return clean(el.getAttribute('aria-label') || byId); };
+    const groupOf = (el, doc) => {
+        const box = el.closest(groupBox);
+        if (box) { const legend = box.tagName === 'FIELDSET' ? box.querySelector('legend') : null;
+            const name = legend ? clean(legend.innerText) : labelText(box, doc); if (name) return short(name); }
+        const name = el.getAttribute('name'); if (name && name !== 'on') return short(name);
+        // A label-like element just before the options ('Size:'), a few levels up.
+        let node = el;
+        for (let i = 0; i < 5 && node && node !== doc.body; i++, node = node.parentElement) {
+            const prev = node.previousElementSibling, text = prev ? clean(prev.innerText) : '';
+            if (text && text.length <= 40 && /[a-z]/i.test(text) && !prev.matches(sel) && !prev.querySelector(sel)) return short(text);
+        }
+        return '';
+    };
+    const optionOf = (el, doc) => {
+        let text = labelText(el, doc);
+        if (!text && el.id) { const l = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) text = clean(l.innerText); }
+        if (!text) { const wrap = el.closest('label'); if (wrap) text = clean(wrap.innerText); }
+        if (!text) text = clean(el.innerText || '');
+        if (!text && !['on', 'true', ''].includes(String(el.value || '').toLowerCase())) text = clean(String(el.value));
+        return text.slice(0, 40);
+    };
+    const sel = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
+        + '[role="checkbox"], [role="combobox"], input:not([type="hidden"]), select, textarea';
     const out = { url: location.href, title: document.title, iframes: [], controls: [], dialogs: 0, overlay: false,
                   headings: [], text_len: 0, a11y_hidden_count: 0 };
     const docs = [document];
@@ -442,8 +476,6 @@ JS_SCAN = r"""(() => {
         try { if (f.contentDocument && f.contentDocument.body) docs.push(f.contentDocument); } catch (e) {}
     }
     for (const doc of docs) {
-        const sel = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
-            + '[role="checkbox"], [role="combobox"], input:not([type="hidden"]), select, textarea';
         for (const el of doc.querySelectorAll(sel)) {
             if (out.controls.length >= 200) break;
             if (!vis(el)) continue;
@@ -452,7 +484,8 @@ JS_SCAN = r"""(() => {
             const control = { tag, role: el.getAttribute('role') || '', type: el.getAttribute('type') || '',
                 text: tag === 'input' || tag === 'textarea' ? '' : text, label: labelOf(el, doc),
                 value: tag === 'input' || tag === 'select' || tag === 'textarea' ? clean(String(el.value || '')).slice(0, 60) : '',
-                checked: !!(el.checked || el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true'),
+                checked: !!(el.checked || el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true'
+                    || el.getAttribute('aria-pressed') === 'true'),
                 disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'),
                 required: !!(el.required || el.getAttribute('aria-required') === 'true'),
                 in_dialog: !!el.closest('[role="dialog"], [aria-modal="true"]'),
@@ -460,7 +493,8 @@ JS_SCAN = r"""(() => {
                 // Visible but removed from the accessibility tree (a closed modal can leave this behind), so
                 // observe(), which reads that tree, cannot see it.
                 a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]') };
-            if (!control.text && !control.label) continue;
+            if (isChoice(el)) { control.choice = true; control.group = groupOf(el, doc); control.option = optionOf(el, doc); }
+            if (!control.text && !control.label && !control.option) continue;
             if (control.a11y_hidden) out.a11y_hidden_count++;
             out.controls.push(control);
         }

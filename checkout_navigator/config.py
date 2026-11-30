@@ -133,7 +133,7 @@ class BrowserConfig:
 @dataclass(frozen=True)
 class NavigatorConfig:
     max_steps: int = 30
-    default_address: str = "240 City Walk, Canberra ACT 2601"
+    default_address: str = "3 Jeffcott Place, Latham ACT 2615"
     search_defaults: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SEARCH))
     persona: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PERSONA))
     depart_offset_days: int = 14

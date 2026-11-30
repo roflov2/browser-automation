@@ -18,7 +18,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from checkout_navigator.config import CHOSEN_PERSONA_FIELDS
-from checkout_navigator.engine.archetype import ignore_clause
+from checkout_navigator.engine.archetype import ADD_TO_CART, ignore_clause, is_product_page
 from checkout_navigator.engine.cdp_guard import Observation, safe_evaluate, with_frame_retry
 
 log = logging.getLogger(__name__)
@@ -188,9 +188,10 @@ DECISION_PROMPT = (
     "check in, flight status or similar. They do not move a new purchase forward.\n"
     "CHOOSING: at every choice (product, search result, variant, fare, ticket, delivery or shipping method) keep the "
     "option that is already selected if there is one; otherwise pick the cheapest available option in the list of "
-    "results or options, and the first listed one if prices are not shown. On a store, listing or search results page add ONE such item to the "
-    "cart or select ONE such result, then go to the cart and checkout. 'Buy now' on a product page is allowed and "
-    "preferred over 'Add to cart': it goes straight to checkout.\n"
+    "results or options, and the first listed one if prices are not shown. The cheapest product is chosen once, "
+    "from a list of products; on a product page keep that product. On a store, listing or search results page add "
+    "ONE such item to the cart or select ONE such result, then go to the cart and checkout. 'Buy now' on a product "
+    "page is allowed and preferred over 'Add to cart': it goes straight to checkout.\n"
     "DELIVERY: always home delivery. Never choose click and collect, in-store or store pickup, reserve and collect "
     "or a collection point, even if it is free or already selected (switch it to delivery), and never click 'Pick "
     "up in store', 'Check store stock' or a store finder.\n"
@@ -253,6 +254,7 @@ def _data_lines(context: dict[str, Any]) -> str:
     typed = [f"%{key}%" for key in persona if key not in CHOSEN_PERSONA_FIELDS]
     chosen = [f"{key}={persona[key]}" for key in persona if key in CHOSEN_PERSONA_FIELDS]
     lines.append(f"- Shopper (typed): {', '.join(typed)}")
+    lines.append("- Delivery address type: residential (choose Residential / Home, never Business, if asked)")
     if chosen:
         lines.append(f"- Shopper (chosen from lists): {', '.join(chosen)}")
     return "\n".join(lines)
@@ -269,11 +271,16 @@ def _control_name(control: dict[str, Any]) -> str:
     return name[:60] or control.get("tag", "?")
 
 
-# A field that shows a prompt instead of a value: "Select travel dates", "Choose destination", "Where to?".
+# A field that shows a prompt instead of a value: "Select travel dates", "Choose destination", "Where to?",
+# "Add guests". 'to' / 'from' count only after select / choose / pick / enter, so a button such as 'Add to bag' or
+# 'Add to wishlist' is not read as a prompt.
+PROMPT_NOUNS = (
+    r"dates?|departure|return|check[\s-]?(?:in|out)|origin|destination|location|city|suburb|address|guests?"
+    r"|passengers?|travell?ers?|rooms?|time"
+)
 PROMPT_TEXT = re.compile(
-    r"^\s*(?:(?:select|choose|pick|enter|add)\b.{0,30}\b(?:dates?|departure|return|check[\s-]?(?:in|out)|origin"
-    r"|destination|location|from|to|city|suburb|address|guests?|passengers?|travell?ers?|rooms?|time)\b"
-    r"|where\s+(?:to|from)\b|when\b)",
+    rf"^\s*(?:(?:select|choose|pick|enter|add)\b.{{0,30}}\b(?:{PROMPT_NOUNS})\b"
+    r"|(?:select|choose|pick|enter)\b.{0,30}\b(?:from|to)\b|where\s+(?:to|from)\b|when\b)",
     re.IGNORECASE,
 )
 
@@ -289,6 +296,48 @@ def _shows_prompt(control: dict[str, Any]) -> bool:
 
 def _is_choice(control: dict[str, Any]) -> bool:
     return control.get("type") in CHOICE_TYPES or control.get("role") in CHOICE_ROLES
+
+
+# Option names that say nothing: a checkbox's default value, a bare boolean.
+MEANINGLESS_OPTION = frozenset({"", "on", "off", "true", "false"})
+
+
+def _option_name(control: dict[str, Any]) -> str:
+    """A choice's own name ('Bath Towel'), prefixed by its group when the scan found one: 'Size' = 'Bath Towel'."""
+    option = str(control.get("option") or "").strip()
+    if option.lower() in MEANINGLESS_OPTION:
+        option = _control_name(control)
+    if option.lower() in MEANINGLESS_OPTION:
+        return ""
+    group = str(control.get("group") or "").strip()
+    if group and group.lower() != option.lower():
+        return f"'{group}' = '{option[:40]}'"
+    return f"'{option[:60]}'"
+
+
+def _is_single_choice(control: dict[str, Any]) -> bool:
+    """One option of a pick-one group (a size, a colour): a radio, an option or a toggle button, not a checkbox."""
+    return bool(control.get("choice")) and control.get("type") != "checkbox" and control.get("role") != "checkbox"
+
+
+def _unchosen_groups(controls: Sequence[dict[str, Any]], max_groups: int = 4, max_options: int = 4) -> str:
+    """Pick-one groups with two or more enabled options and none of them chosen: "'Size' ('S', 'M', ...)"."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for control in controls:
+        if _is_single_choice(control) and str(control.get("group") or "").strip():
+            groups.setdefault(str(control["group"]).strip(), []).append(control)
+    parts = []
+    for group, options in groups.items():
+        enabled = [c for c in options if not c.get("disabled")]
+        if len(enabled) < 2 or any(c.get("checked") for c in options):
+            continue
+        names = list(dict.fromkeys(
+            n for c in enabled if (n := str(c.get("option") or "").strip()) and n.lower() not in MEANINGLESS_OPTION
+        ))  # fmt: skip
+        more = ", ..." if len(names) > max_options else ""
+        parts.append(f"'{group}' ({', '.join(f'{n!r}' for n in names[:max_options])}{more})")
+    more = f" (+{len(parts) - max_groups} more)" if len(parts) > max_groups else ""
+    return "; ".join(parts[:max_groups]) + more
 
 
 def _names(controls: Sequence[dict[str, Any]], limit: int) -> str:
@@ -349,10 +398,11 @@ def _masked(value: str, persona: dict[str, str]) -> str:
     return value
 
 
-def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None) -> str:
+def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: str = "") -> str:
     """What the DOM scan knows and the observed descriptions do not: required fields still empty, fields already
-    filled, disabled and available submit buttons, current selections and what is inside an open dialog. One line
-    per non-empty category."""
+    filled, option groups with nothing chosen yet (on a product page, or while a submit button is disabled),
+    disabled and available submit buttons, current selections and what is inside an open dialog. One line per
+    non-empty category."""
     persona = persona or {}
     controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
     empty_required = [
@@ -377,7 +427,19 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None) -> st
     suggestions = [
         c for c in controls if c.get("role") == "option" and not c.get("in_dialog") and not c.get("disabled")
     ]
-    selected = [c for c in controls if c.get("checked") and _is_choice(c) and c not in suggestions]
+    # Option groups (size, colour) say something only where an option must be picked before going on: on a
+    # product page, or while a submit-like button is disabled. Elsewhere (homepages, category filter sidebars) they
+    # would be noise.
+    choose_options = is_product_page(dom, url) or any(
+        _is_button(c) and (SUBMIT_TEXT.search(_control_name(c)) or ADD_TO_CART.search(_control_name(c)))
+        for c in disabled_buttons
+    )
+    unchosen = _unchosen_groups(controls) if choose_options else ""
+    selected = [
+        c for c in controls
+        if c.get("checked") and (_is_choice(c) or (choose_options and _is_single_choice(c)))
+        and (c not in suggestions or (choose_options and c.get("group")))
+    ]  # fmt: skip
     prompting = [c for c in controls if _shows_prompt(c) and c not in empty_required]
     in_dialog = [c for c in controls if c.get("in_dialog")]
     filled = list(dict.fromkeys(
@@ -401,8 +463,11 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None) -> st
         lines.append(f"- Submit-like buttons available: {_names(submits, 4)}")
     if disabled_buttons:
         lines.append(f"- Disabled buttons: {_names(disabled_buttons, 6)}")
-    if selected:
-        lines.append(f"- Already selected: {_names(selected, 8)}")
+    if unchosen:
+        lines.append(f"- Options not chosen yet: {unchosen}")
+    if chosen := list(dict.fromkeys(n for c in selected if (n := _option_name(c)))):
+        more = f" (+{len(chosen) - 8} more)" if len(chosen) > 8 else ""
+        lines.append(f"- Already selected: {'; '.join(chosen[:8])}{more}")
     if in_dialog:
         lines.append(f"- Inside an open dialog: {_names(in_dialog, 8)}")
     if hidden := int(dom.get("a11y_hidden_count") or 0):
@@ -421,7 +486,7 @@ def _decision_prompt(observed: Observation, history: Sequence[str], context: dic
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
         overlay="yes" if observed.dom.get("overlay") else "no",
-        form_state=form_state(observed.dom, context.get("persona") or {}),
+        form_state=form_state(observed.dom, context.get("persona") or {}, observed.url),
         elements=observed.describe(),
         history="\n".join(f"- {h}" for h in history[-6:]) or "(none yet)",
     )
