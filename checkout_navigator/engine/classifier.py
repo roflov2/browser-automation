@@ -188,8 +188,12 @@ DECISION_PROMPT = (
     "check in, flight status or similar. They do not move a new purchase forward.\n"
     "CHOOSING: at every choice (product, search result, variant, fare, ticket, delivery or shipping method) keep the "
     "option that is already selected if there is one; otherwise pick the cheapest available option in the list of "
-    "results or options, and the first listed one if prices are not shown. The cheapest product is chosen once, "
-    "from a list of products; on a product page keep that product. On a store, listing or search results page add "
+    "results or options, and the first listed one if prices are not shown. AVAILABLE means it can be chosen: a "
+    "size, colour, variant or product that is greyed out, faded, crossed out / struck through (often a diagonal "
+    "line across a swatch), disabled, or labelled sold out / out of stock / unavailable / notify me cannot be "
+    "chosen, so never pick it (the form state lists them under 'Unavailable', and observed elements are marked "
+    "[UNAVAILABLE]). A struck-through PRICE is only a sale's old price, not an unavailable option. The cheapest "
+    "product is chosen once, from a list of products; on a product page keep that product. On a store, listing or search results page add "
     "ONE such item to the cart or select ONE such result, then go to the cart and checkout. 'Buy now' on a product "
     "page is allowed and preferred over 'Add to cart': it goes straight to checkout.\n"
     "DELIVERY: always home delivery. Never choose click and collect, in-store or store pickup, reserve and collect "
@@ -320,24 +324,41 @@ def _is_single_choice(control: dict[str, Any]) -> bool:
     return bool(control.get("choice")) and control.get("type") != "checkbox" and control.get("role") != "checkbox"
 
 
+def _can_choose(control: dict[str, Any]) -> bool:
+    """Not disabled, and not greyed out, crossed out or sold out (the scan's `unavailable` reason)."""
+    return not control.get("disabled") and not control.get("unavailable")
+
+
 def _unchosen_groups(controls: Sequence[dict[str, Any]], max_groups: int = 4, max_options: int = 4) -> str:
-    """Pick-one groups with two or more enabled options and none of them chosen: "'Size' ('S', 'M', ...)"."""
+    """Pick-one groups with none of their options chosen: "'Size' ('S', 'M', ...; unavailable: 'L')". A group of two
+    or more options whose every option is unavailable is reported as out of stock."""
     groups: dict[str, list[dict[str, Any]]] = {}
     for control in controls:
         if _is_single_choice(control) and str(control.get("group") or "").strip():
             groups.setdefault(str(control["group"]).strip(), []).append(control)
     parts = []
     for group, options in groups.items():
-        enabled = [c for c in options if not c.get("disabled")]
-        if len(enabled) < 2 or any(c.get("checked") for c in options):
+        if any(c.get("checked") for c in options):
             continue
-        names = list(dict.fromkeys(
-            n for c in enabled if (n := str(c.get("option") or "").strip()) and n.lower() not in MEANINGLESS_OPTION
-        ))  # fmt: skip
+        enabled = [c for c in options if _can_choose(c)]
+        if not enabled and len(options) >= 2:
+            parts.append(f"'{group}' (every option is unavailable: this product is out of stock)")
+            continue
+        if len(enabled) < 2 and len(enabled) == len(options):
+            continue
+        names = _option_names(enabled)
         more = ", ..." if len(names) > max_options else ""
-        parts.append(f"'{group}' ({', '.join(f'{n!r}' for n in names[:max_options])}{more})")
+        blocked = _option_names([c for c in options if not _can_choose(c)])
+        unavailable = f"; unavailable, never choose: {', '.join(f'{n!r}' for n in blocked[:6])}" if blocked else ""
+        parts.append(f"'{group}' ({', '.join(f'{n!r}' for n in names[:max_options])}{more}{unavailable})")
     more = f" (+{len(parts) - max_groups} more)" if len(parts) > max_groups else ""
     return "; ".join(parts[:max_groups]) + more
+
+
+def _option_names(options: Sequence[dict[str, Any]]) -> list[str]:
+    return list(dict.fromkeys(
+        n for c in options if (n := str(c.get("option") or "").strip()) and n.lower() not in MEANINGLESS_OPTION
+    ))  # fmt: skip
 
 
 def _names(controls: Sequence[dict[str, Any]], limit: int) -> str:
@@ -371,6 +392,11 @@ def _is_button(control: dict[str, Any]) -> bool:
     return control.get("tag") == "button" or control.get("role") == "button" or control.get("type") == "submit"
 
 
+def _is_button_only(control: dict[str, Any]) -> bool:
+    """A disabled action button ('Add to cart' before a size is picked), reported under 'Disabled buttons' instead."""
+    return _is_button(control) and not control.get("choice") and control.get("unavailable") == "disabled"
+
+
 def _filled_value(control: dict[str, Any]) -> str:
     """The value a visible form field shows, or '' if it shows none (empty, a prompt, or not a field at all).
 
@@ -396,6 +422,21 @@ def _masked(value: str, persona: dict[str, str]) -> str:
         if key not in CHOSEN_PERSONA_FIELDS and secret and str(secret).strip() and str(secret).strip() in value:
             value = value.replace(str(secret).strip(), f"%{key}%")
     return value
+
+
+def _unavailable_line(controls: Sequence[dict[str, Any]], choose_options: bool) -> str:
+    """Greyed-out, crossed-out and sold-out options (not plain disabled buttons, listed apart): never to be chosen.
+    Off a product page only sold-out items count (product cards on a listing), not disabled filter checkboxes."""
+    unavailable = [
+        c for c in controls
+        if (reason := c.get("unavailable")) and not _is_button_only(c)
+        and (choose_options or reason == "sold out")
+    ]  # fmt: skip
+    names = list(dict.fromkeys(f"{_control_name(c)} ({c['unavailable']})" for c in unavailable))
+    if not names:
+        return ""
+    more = f" (+{len(names) - 10} more)" if len(names) > 10 else ""
+    return f"- Unavailable (greyed out / crossed out / sold out; never choose): {'; '.join(names[:10])}{more}"
 
 
 def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: str = "") -> str:
@@ -424,9 +465,7 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: 
     empty_fields = [c for c in controls if form_blocked and _is_empty_text_field(c) and c not in empty_required]
     # The options of an open suggestion / autocomplete list (outside a dialog): something to pick, not a selection.
     # The highlighted one carries aria-selected, so it must not read as 'Already selected'.
-    suggestions = [
-        c for c in controls if c.get("role") == "option" and not c.get("in_dialog") and not c.get("disabled")
-    ]
+    suggestions = [c for c in controls if c.get("role") == "option" and not c.get("in_dialog") and _can_choose(c)]
     # Option groups (size, colour) say something only where an option must be picked before going on: on a
     # product page, or while a submit-like button is disabled. Elsewhere (homepages, category filter sidebars) they
     # would be noise.
@@ -465,6 +504,7 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: 
         lines.append(f"- Disabled buttons: {_names(disabled_buttons, 6)}")
     if unchosen:
         lines.append(f"- Options not chosen yet: {unchosen}")
+    lines.extend(filter(None, [_unavailable_line(controls, choose_options)]))
     if chosen := list(dict.fromkeys(n for c in selected if (n := _option_name(c)))):
         more = f" (+{len(chosen) - 8} more)" if len(chosen) > 8 else ""
         lines.append(f"- Already selected: {'; '.join(chosen[:8])}{more}")

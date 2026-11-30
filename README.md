@@ -80,13 +80,24 @@ On each step:
 4. **What next?** One structured `extract()` call returns a single atomic instruction, such as "Click the 'Accept cookies' button", "Type 'Sydney' into the 'Destination' field" or "Type %email% into the 'Email' field", and, where it can, the observed element to act on, so the act needs no second model call. The prompt carries the Step-0 strategy and the test data (address, search values, dates, shopper placeholders). Cookie banners, date pickers, option choices, guest checkout and forms are all handled by the model this way, one action per step. If a CAPTCHA, bot check or sign-in with no guest path blocks the way, the model reports it and the run ends `BLOCKED`.
 5. **Do it** through `cdp_act`, then loop.
 
+**Unavailable options.** On retail pages a size, colour, variant or product that is greyed out, crossed out or sold out cannot be chosen. One in-page check (`JS_UNAVAILABLE` in `engine/cdp_guard.py`) flags such controls by:
+
+- a `disabled` or `aria-disabled` attribute
+- "sold out", "out of stock", "unavailable" or "notify me" in the text or labels, or availability data attributes
+- class names such as `disabled`, `unavailable` or `sold-out`
+- a greyed-out look (faded opacity or a not-allowed cursor)
+- a struck-through label (a struck-through price is a sale's old price and does not count)
+- a thin rotated line drawn across a swatch
+
+The form state reports these options per group (a group with no available option reads as out of stock), and observed elements pointing at one are marked `[UNAVAILABLE]`. The decision prompt tells the model never to pick them, and `cdp_act` refuses to click one, telling the model to choose an available option.
+
 ### Step 0: landing-page archetype
 
 What sits between the landing page and payment depends less on what a site sells than on its first gate, so there is no single plan for every site. Before the loop, `checkout_navigator/engine/archetype.py` makes one structured `extract()` call with the viewport screenshot attached and picks one of five entry archetypes. Only that archetype's strategy goes into the decision prompt:
 
 | Archetype | What the landing page shows | Strategy in the decision prompt |
 | --- | --- | --- |
-| `CATALOG_RETAIL` | Product grid, "Shop now" hero, category nav, prices on cards | Open an in-stock product, select required variants, Buy now / Add to cart, guest checkout. If Add to cart does nothing, look for an unselected option instead of clicking again |
+| `CATALOG_RETAIL` | Product grid, "Shop now" hero, category nav, prices on cards | Open an in-stock product, select required variants (only available ones: never greyed out, crossed out or sold out), Buy now / Add to cart, guest checkout. If Add to cart does nothing, look for an unselected option instead of clicking again |
 | `LOCATION_DELIVERY` | Address or postcode bar, Delivery / Pickup toggle, store finder | Set the delivery address first (Delivery, never click and collect or pickup), then add items, meet any minimum spend, pick the first time slot |
 | `DATE_BOOKING` | Origin / destination, check-in / check-out, guest counters, "Search flights / stays / cars" | Main form first: fill each unfilled field in order (the date picker in several steps), submit, pick the base fare or room, skip upsells, enter passenger / guest details |
 | `EVENT_TICKETING` | Event cards with venues and dates, "Get tickets", seat-map previews | Open an event, use "Best available" or a ticket tier with quantity 1 instead of the seat map, free delivery method, contact details |
