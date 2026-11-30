@@ -81,6 +81,11 @@ class ActionRefused(Exception):
     """The chosen element is on the never-click list (sign-up, trial, loyalty...). Not a stop, just not done."""
 
 
+class UnknownPlaceholder(ActionRefused):
+    """The instruction types a %name% placeholder the persona does not define: Stagehand would type it literally.
+    Its message is the whole correction for the model (no 'choose a different element')."""
+
+
 # ---------------------------------------------------------------------------
 # Hard payment safety brake
 # ---------------------------------------------------------------------------
