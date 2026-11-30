@@ -132,7 +132,6 @@ class NavigatorConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     browser: BrowserConfig = field(default_factory=BrowserConfig)
     system_prompt: str = SYSTEM_PROMPT
-    interactive: bool = True  # may pause a headed run for a manual sign-in when no guest path exists
 
     def dates(self, today: date | None = None) -> dict[str, date]:
         """Target travel/stay dates: depart / check-in and return / check-out."""
@@ -143,7 +142,7 @@ class NavigatorConfig:
         }
 
     def context(self, hints: dict[str, Any] | None = None) -> dict[str, Any]:
-        """The plain dict the control loop and helpers read."""
+        """The plain dict the control loop reads."""
         return {
             "max_steps": self.max_steps,
             "default_address": self.default_address,
@@ -152,7 +151,6 @@ class NavigatorConfig:
             "dates": self.dates(),
             "hints": hints or {},
             "llm_timeout_ms": self.llm.timeout_ms,
-            "interactive": self.interactive and not self.browser.headless,
         }
 
 

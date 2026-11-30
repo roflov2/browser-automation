@@ -2,8 +2,8 @@
 
 `is_at_checkout` is deterministic (no model call): it reads payment-processor iframes, card fields and final-payment
 buttons from the page and from the observed elements. `determine_next_step` makes ONE structured model call that
-returns either a helper route or the exact atomic instruction (and, when it can, the index of the observed element
-to act on, so `cdp_act` needs no second model call).
+returns the exact atomic instruction (and, when it can, the index of the observed element to act on, so `cdp_act`
+needs no second model call). There are no helper routes: the model decides every click, keystroke and selection.
 """
 
 from __future__ import annotations
@@ -12,10 +12,11 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, Field
 
+from checkout_navigator.config import CHOSEN_PERSONA_FIELDS
 from checkout_navigator.engine.cdp_guard import Observation, safe_evaluate, with_frame_retry
 
 log = logging.getLogger(__name__)
@@ -128,44 +129,30 @@ async def is_at_checkout(page: Any, observed_elements: Observation) -> bool:
 # ---------------------------------------------------------------------------
 # What must we do to get there?
 # ---------------------------------------------------------------------------
-Route = Literal["DO_DISMISS_OVERLAY", "DO_LOCATION", "DO_CALENDAR", "DO_OPTIONS", "DO_AUTH_OR_DETAILS", "DO_ACT"]
-ROUTES: tuple[str, ...] = Route.__args__  # type: ignore[attr-defined]
-
-
 class NextActionModel(BaseModel):
-    """The schema the model fills in: one decision per step."""
+    """The schema the model fills in: one atomic action per step."""
 
-    route: Route = Field(
-        description="DO_DISMISS_OVERLAY: a cookie banner, promo/newsletter popup, app banner, region selector or age "
-        "gate covers or blocks the page. DO_LOCATION: a delivery-address modal or prompt, OR a landing-page search "
-        "bar (origin/destination, city/destination, suburb) must be filled before products, fares or listings are "
-        "shown. DO_CALENDAR: a date, departure/return or check-in/check-out picker must be filled. DO_OPTIONS: a "
-        "required choice (size, side, variant, fare bundle, ticket tier, add-on decline, insurance yes/no) blocks "
-        "progress. DO_AUTH_OR_DETAILS: a sign-in wall, a 'continue as guest' choice, or a required contact / "
-        "passenger / guest details form. DO_ACT: none of these; one plain action (usually a click) moves on."
-    )
     target_index: int | None = Field(
         default=None,
-        description="For DO_ACT: the [index] of the observed element to act on, if one of them is exactly right; "
-        "otherwise null",
+        description="The [index] of the observed element to act on, if one of them is exactly right; otherwise null",
     )
     instruction: str | None = Field(
         default=None,
-        description="For DO_ACT (required): ONE atomic action in imperative form naming the exact element, e.g. "
-        "\"Click the 'Continue to seat selection' button\" or \"Click the 'Add to cart' button\". Never a payment, "
-        "place-order or submit-payment button. Do not mention buttons you are NOT clicking. Null for other routes",
+        description="ONE atomic action in imperative form naming the exact element, e.g. \"Click the 'Accept "
+        "cookies' button\", \"Type %email% into the 'Email' field\", \"Type 'Sydney' into the 'Destination' "
+        "field\", \"Select 'Mr' in the 'Title' dropdown\" or \"Click 'Add to cart'\". Never a payment, place-order "
+        "or submit-payment button. Do not mention elements you are NOT acting on. Null only when blocked",
     )
     blocked_reason: str | None = Field(
         default=None,
-        description="Only if a CAPTCHA, 'verify you are human', access-denied or bot-check page blocks all progress: "
-        "describe it. Otherwise null",
+        description="Only if a CAPTCHA, 'verify you are human', access-denied or bot-check page, or a sign-in with "
+        "no guest path, blocks all progress: describe it. Otherwise null",
     )
     reason: str = Field(description="One short sentence: what the screen shows and why this is the next step")
 
 
 @dataclass(frozen=True)
 class NextAction:
-    route: str
     instruction: str | None = None
     target: Any = None  # the observed stagehand Action to act on directly, if the model chose one
     blocked_reason: str | None = None
@@ -178,17 +165,38 @@ DECISION_PROMPT = (
     "We stop as soon as the payment step shows, so never choose to pay, place, submit or confirm the order.\n"
     "If the store or listing page shows products, pick the first available reasonably priced item and add one "
     "to the cart; then go to the cart and checkout. On a search results page pick the first/cheapest bookable "
-    "result.\n"
-    "Choose the single next step. Prefer a helper route whenever its widget is what blocks progress; use DO_ACT "
-    "only for one plain click.\n\n"
+    "result. Close cookie banners and popups that are in the way. Fill required fields one at a time.\n\n"
+    "Test data to use:\n{data}\n"
+    "Shopper details are typed as placeholders and substituted later: write them exactly as shown, e.g. "
+    "\"Type %email% into the 'Email' field\". Choose list values (title, gender, country) by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Observed elements (use their [index] as target_index):\n{elements}\n\n"
     "Recent steps (do not repeat one that changed nothing):\n{history}"
 )
 
 
-def _decision_prompt(observed: Observation, history: Sequence[str]) -> str:
+def _data_lines(context: dict[str, Any]) -> str:
+    search = context.get("search_defaults") or {}
+    dates = context.get("dates") or {}
+    persona = context.get("persona") or {}
+    lines = [
+        f"- Delivery address: {context.get('default_address', '')}",
+        f"- Search: origin {search.get('origin')}, destination {search.get('destination')}, "
+        f"city {search.get('city')}, guests {search.get('guests')}",
+    ]
+    if dates:
+        lines.append(f"- Dates: depart / check-in {dates.get('depart')}, return / check-out {dates.get('return')}")
+    typed = [f"%{key}%" for key in persona if key not in CHOSEN_PERSONA_FIELDS]
+    chosen = [f"{key}={persona[key]}" for key in persona if key in CHOSEN_PERSONA_FIELDS]
+    lines.append(f"- Shopper (typed): {', '.join(typed)}")
+    if chosen:
+        lines.append(f"- Shopper (chosen from lists): {', '.join(chosen)}")
+    return "\n".join(lines)
+
+
+def _decision_prompt(observed: Observation, history: Sequence[str], context: dict[str, Any]) -> str:
     return DECISION_PROMPT.format(
+        data=_data_lines(context),
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
         overlay=bool(observed.dom.get("overlay")),
@@ -197,11 +205,23 @@ def _decision_prompt(observed: Observation, history: Sequence[str]) -> str:
     )
 
 
+def persona_variables(instruction: str | None, persona: dict[str, str]) -> dict[str, str]:
+    """The %name% placeholders an instruction uses, with their values (substituted by Stagehand, never prompted)."""
+    if not instruction:
+        return {}
+    return {key: value for key, value in persona.items() if f"%{key}%" in instruction}
+
+
 async def determine_next_step(
-    stagehand: Any, observed_elements: Observation, history: Sequence[str] = (), timeout_ms: int = 90_000
+    stagehand: Any,
+    observed_elements: Observation,
+    history: Sequence[str] = (),
+    context: dict[str, Any] | None = None,
 ) -> NextAction:
-    """One extract() call that returns the route (and, for DO_ACT, the exact instruction and target)."""
-    prompt = _decision_prompt(observed_elements, history)
+    """One extract() call that returns the exact atomic instruction (and, where it can, the observed target)."""
+    context = context or {}
+    timeout_ms = int(context.get("llm_timeout_ms") or 90_000)
+    prompt = _decision_prompt(observed_elements, history, context)
     try:
         result = await with_frame_retry(
             lambda: stagehand.extract(prompt, NextActionModel, timeout=timeout_ms), "decide next step"
@@ -211,34 +231,23 @@ async def determine_next_step(
         log.warning("  Decision call failed (%s); falling back to the first observed element", str(error)[:160])
         return _fallback(observed_elements, f"decision failed: {error}")
 
+    if decision.blocked_reason:
+        return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
     target = None
-    if decision.route == "DO_ACT":
-        index = decision.target_index
-        if index is not None and 0 <= index < len(observed_elements.actions):
-            target = observed_elements.actions[index]
-        if not decision.instruction:
-            if target is None:
-                return _fallback(observed_elements, decision.reason)
-            decision.instruction = f"Click {getattr(target, 'description', 'the element')}"
-    return NextAction(
-        route=decision.route,
-        instruction=decision.instruction,
-        target=target,
-        blocked_reason=decision.blocked_reason,
-        reason=decision.reason,
-    )
+    index = decision.target_index
+    if index is not None and 0 <= index < len(observed_elements.actions):
+        target = observed_elements.actions[index]
+    if not decision.instruction:
+        if target is None:
+            return _fallback(observed_elements, decision.reason)
+        decision.instruction = f"Click {getattr(target, 'description', 'the element')}"
+    return NextAction(instruction=decision.instruction, target=target, reason=decision.reason)
 
 
 def _fallback(observed: Observation, reason: str) -> NextAction:
-    """Without a decision: dismiss an overlay if one is up, else act on the first observed element."""
-    if observed.dom.get("overlay"):
-        return NextAction(route="DO_DISMISS_OVERLAY", reason=reason)
+    """Without a decision: act on the first observed element."""
     if observed.actions:
         first = observed.actions[0]
-        return NextAction(
-            route="DO_ACT", instruction=f"Click {getattr(first, 'description', 'the element')}", target=first,
-            reason=reason,
-        )  # fmt: skip
-    return NextAction(
-        route="DO_ACT", instruction="Click the primary button that continues to the next step", reason=reason
-    )
+        return NextAction(instruction=f"Click {getattr(first, 'description', 'the element')}", target=first,
+                          reason=reason)  # fmt: skip
+    return NextAction(instruction="Click the primary button that continues to the next step", reason=reason)
