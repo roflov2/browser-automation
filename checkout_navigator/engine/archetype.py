@@ -1,0 +1,156 @@
+"""Step 0: classify the landing page into an entry archetype and bind a strategy prompt for the rest of the run.
+
+Sites differ less by what they sell than by the gate that stands between the landing page and payment: a variant
+picker, a delivery address, a search form with dates, a ticket-tier stepper, or a plan / sign-in wall. One vision
+call on the first screenshot picks one of five entry archetypes; its strategy text is prepended to every routing
+decision (`determine_next_step`) as a soft prior. It is never added to observe() or to the helpers' own act()
+calls, so element discovery stays objective, and the routing prompt says the live page overrides it.
+
+If a cookie wall, age gate or similar covers the page, it is dismissed and the page classified once more, so the
+archetype reflects the storefront rather than the overlay. A domain can pin its archetype in `site_hints.yaml`
+(`archetype: DATE_BOOKING`), which skips the model call. A failed call leaves the run with no strategy, so it
+behaves exactly as it would without Step 0.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from checkout_navigator.engine.cdp_guard import settle, with_frame_retry
+from checkout_navigator.helpers.overlay import dismiss_overlay
+
+log = logging.getLogger(__name__)
+
+OVERLAY_SETTLE_MS = 800
+
+
+class SiteArchetype(StrEnum):
+    CATALOG_RETAIL = "CATALOG_RETAIL"
+    LOCATION_DELIVERY = "LOCATION_DELIVERY"
+    DATE_BOOKING = "DATE_BOOKING"
+    EVENT_TICKETING = "EVENT_TICKETING"
+    SUBSCRIPTION_OR_GATED = "SUBSCRIPTION_OR_GATED"
+
+
+class LandingPageClassification(BaseModel):
+    """The schema the vision call fills in."""
+
+    archetype: SiteArchetype = Field(
+        description="Primary e-commerce entry pattern visible above the fold. CATALOG_RETAIL: product grid, 'Shop "
+        "now' hero, category navigation, prices on product cards. LOCATION_DELIVERY: a prominent address / postcode "
+        "input, a Delivery / Pickup toggle, 'Enter your address to see stores / the menu', or a store finder. "
+        "DATE_BOOKING: a multi-field search with origin / destination, check-in / check-out or pick-up dates, "
+        "guest or passenger counters, or 'Search flights / stays / cars'. EVENT_TICKETING: event posters or cards "
+        "with venues and dates, 'Find / Get tickets' buttons, seat-map previews. SUBSCRIPTION_OR_GATED: plan or "
+        "pricing tiers (monthly / annual), 'Start free trial' / 'Get started' plan builders, or a full-screen "
+        "login or members-only gate."
+    )
+    has_blocking_overlay: bool = Field(
+        description="True if a cookie banner, age gate, newsletter modal, region selector or location popup covers "
+        "or blocks the main page"
+    )
+    reasoning: str = Field(description="One short sentence citing the visual elements that decided the archetype")
+
+
+ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
+    SiteArchetype.CATALOG_RETAIL: (
+        "STRATEGY (CATALOG_RETAIL): Browse or search for an in-stock, reasonably priced product and open it. On the "
+        "product page select every required variant (size, colour, grind...) with DO_OPTIONS, then click Add to "
+        "cart, go to the cart and proceed to guest checkout. If Add to cart changed nothing (same URL, same cart "
+        "count, an inline error), look for an unselected required option (DO_OPTIONS) instead of clicking it again."
+    ),
+    SiteArchetype.LOCATION_DELIVERY: (
+        "STRATEGY (LOCATION_DELIVERY): Resolve the delivery address or pickup store FIRST (DO_LOCATION), before "
+        "browsing or adding items. Then pick a store or item, add it, meet any minimum spend with the cheapest "
+        "items, and choose the first delivery / pickup time slot when asked (DO_OPTIONS) before checkout."
+    ),
+    SiteArchetype.DATE_BOOKING: (
+        "STRATEGY (DATE_BOOKING): There are no product pages to browse: fill the search form first. Enter origin / "
+        "destination or city (DO_LOCATION), set the dates with DO_CALENDAR, keep the default guest count, then "
+        "submit the search. Pick the first / cheapest result and its base fare or room (DO_OPTIONS), skip every "
+        "optional add-on, upsell and insurance screen ('Continue', 'No thanks', 'Continue without'), and enter "
+        "guest / passenger details (DO_AUTH_OR_DETAILS) to reach payment."
+    ),
+    SiteArchetype.EVENT_TICKETING: (
+        "STRATEGY (EVENT_TICKETING): Open an upcoming event and click 'Find tickets' / 'Get tickets'. Choose 'Best "
+        "available' or a standard ticket tier and set quantity 1 with its stepper (DO_OPTIONS) rather than clicking "
+        "a seat map. Then advance through the delivery method (the free / e-ticket option) and the contact details "
+        "(DO_AUTH_OR_DETAILS) to payment."
+    ),
+    SiteArchetype.SUBSCRIPTION_OR_GATED: (
+        "STRATEGY (SUBSCRIPTION_OR_GATED): Select the starter / lowest-tier plan or the default box configuration, "
+        "answering each required step with DO_OPTIONS. Expect an email, sign-in or account gate before payment; "
+        "route it to DO_AUTH_OR_DETAILS (guest or email-only where offered) rather than clicking around it."
+    ),
+}
+
+CLASSIFY_PROMPT = (
+    "Classify this e-commerce landing page into ONE entry archetype, judging the screenshot's above-the-fold "
+    "entry mechanics (what a shopper must do first), not the product category.\nURL: {url}"
+)
+
+
+@dataclass(frozen=True)
+class EntryClassification:
+    """The archetype the run is bound to (None when Step 0 failed) and the strategy text that goes with it."""
+
+    archetype: SiteArchetype | None
+    reasoning: str = ""
+    source: str = "model"  # model | site_hints | failed
+
+    @property
+    def strategy(self) -> str:
+        return ARCHETYPE_INSTRUCTIONS[self.archetype] if self.archetype is not None else ""
+
+
+def pinned_archetype(hints: dict[str, Any]) -> SiteArchetype | None:
+    """An `archetype:` set for this domain in `site_hints.yaml`, if it names a valid archetype."""
+    value = str(hints.get("archetype") or "").strip().upper()
+    if not value:
+        return None
+    try:
+        return SiteArchetype(value)
+    except ValueError:
+        log.warning("site_hints archetype %r is not one of %s; classifying instead", value,
+                    ", ".join(a.value for a in SiteArchetype))  # fmt: skip
+        return None
+
+
+async def classify_entry(stagehand: Any, url: str, timeout_ms: int = 90_000) -> LandingPageClassification:
+    """One structured extract() call with the viewport screenshot attached."""
+    result = await with_frame_retry(
+        lambda: stagehand.extract(
+            CLASSIFY_PROMPT.format(url=url), LandingPageClassification, screenshot=True, timeout=timeout_ms
+        ),
+        "classify landing page",
+    )
+    classification: LandingPageClassification = result.data
+    return classification
+
+
+async def classify_landing(
+    stagehand: Any, page: Any, url: str, hints: dict[str, Any] | None = None, timeout_ms: int = 90_000
+) -> EntryClassification:
+    """Step 0: classify the landing page, clearing one blocking overlay and re-classifying if one hides it."""
+    hints = hints or {}
+    if (pinned := pinned_archetype(hints)) is not None:
+        log.info("Step 0: %s | archetype %s (pinned in site_hints.yaml)", url, pinned.value)
+        return EntryClassification(pinned, "pinned in site_hints.yaml", source="site_hints")
+    try:
+        first = await classify_entry(stagehand, url, timeout_ms)
+        if first.has_blocking_overlay:
+            log.info("Step 0: %s overlay covers the page (%s); dismissing and classifying again",
+                     first.archetype.value, first.reasoning)  # fmt: skip
+            await dismiss_overlay(stagehand, page, hints)
+            await settle(page, OVERLAY_SETTLE_MS)
+            first = await classify_entry(stagehand, url, timeout_ms)
+    except Exception as error:  # noqa: BLE001 - Step 0 is a prior; the loop runs without it
+        log.warning("Step 0: %s | classification failed (%s); no strategy bound", url, str(error)[:160])
+        return EntryClassification(None, f"classification failed: {str(error)[:120]}", source="failed")
+    log.info("Step 0: %s | archetype %s | %s", url, first.archetype.value, first.reasoning)
+    return EntryClassification(first.archetype, first.reasoning)

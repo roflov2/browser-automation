@@ -1,7 +1,8 @@
 """The control loop: "Are we at checkout?" -> (no) "What must we do to get there?" -> "Do" -> repeat.
 
-Every website goes through this same loop and the same UI-capability helpers. There are no domain branches:
-the only per-site input is the optional timing / never-click data in `site_hints.yaml`.
+Every website goes through this same loop and the same UI-capability helpers. Before the loop, Step 0 classifies
+the landing page into an entry archetype (`archetype.py`) whose strategy text biases every routing decision. There
+are no domain branches: the only per-site input is the optional data in `site_hints.yaml`.
 
 The loop ends, and never goes further, as soon as:
 * `is_at_checkout` sees the payment wall                      -> status DONE
@@ -15,6 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from checkout_navigator.engine.archetype import EntryClassification, classify_landing
 from checkout_navigator.engine.cdp_guard import (
     BROWSER_ERRORS,
     ActionRefused,
@@ -94,8 +96,12 @@ async def do_step(stagehand: Any, page: Any, decision: NextAction, context: dict
     return outcome.success
 
 
-def _done(status: str, step: int, url: str, **extra: Any) -> dict[str, Any]:
-    return {"status": status, "steps": step, "url": url, **extra}
+def _done(status: str, step: int, url: str, entry: EntryClassification | None = None, **extra: Any) -> dict[str, Any]:
+    result: dict[str, Any] = {"status": status, "steps": step, "url": url}
+    if entry is not None:
+        result["archetype"] = entry.archetype.value if entry.archetype is not None else None
+        result["archetype_reasoning"] = entry.reasoning
+    return {**result, **extra}
 
 
 async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
@@ -109,6 +115,10 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         await _arrive(page, hints)
     except LoginWallBlocked as blocked:
         return _done("BLOCKED", 0, await _url(page), reason=str(blocked))
+
+    # Step 0: classify the landing page and bind its strategy for the rest of the run.
+    entry = await classify_landing(stagehand, page, await _url(page) or start_url, hints, timeout)
+    context["archetype"] = entry.archetype
     prev_state: tuple[str, str] | None = None
 
     for step in range(int(context["max_steps"])):
@@ -116,7 +126,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
 
         # 1. Are we at checkout? If yes: done.
         if await is_at_checkout(page, elements):
-            return _done("DONE", step, elements.url or await _url(page), history=history)
+            return _done("DONE", step, elements.url or await _url(page), history=history, entry=entry)
 
         # Stagnation guard: only when BOTH the URL and the interactive-DOM hash are unchanged since the last step.
         current_state = (elements.url, compute_dom_hash(elements))
@@ -128,10 +138,10 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         prev_state = current_state
 
         # 2. If no, what must we do to get there?
-        decision = await determine_next_step(stagehand, elements, history, timeout)
+        decision = await determine_next_step(stagehand, elements, history, timeout, entry.strategy)
         log.info("Step %d: %s %s | %s", step + 1, decision.route, decision.instruction or "", decision.reason)
         if decision.blocked_reason:
-            return _done("BLOCKED", step, elements.url, reason=decision.blocked_reason, history=history)
+            return _done("BLOCKED", step, elements.url, reason=decision.blocked_reason, history=history, entry=entry)
 
         # 3. Do (behind the hard payment safety brake).
         url_before = elements.url
@@ -142,9 +152,9 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         except CheckoutReachedInterrupt as brake:
             log.info("Safety brake: %s", brake)
             return _done("DONE", step, await _url(page), stopped_by="safety_brake", refused=brake.label[:200],
-                         history=history)  # fmt: skip
+                         history=history, entry=entry)  # fmt: skip
         except LoginWallBlocked as blocked:
-            return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history)
+            return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
         except ActionRefused as refused:
             log.info("  Refused: %s", refused)
             history.append(f"step {step}: {decision.route} refused ({refused}); choose a different element")
@@ -159,5 +169,5 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
     final = Observation(dom=await scan_dom(page), url=await _url(page))
     if await is_at_checkout(page, final):
-        return _done("DONE", int(context["max_steps"]), final.url, history=history)
-    return _done("MAX_STEPS_EXCEEDED", int(context["max_steps"]), final.url, history=history)
+        return _done("DONE", int(context["max_steps"]), final.url, history=history, entry=entry)
+    return _done("MAX_STEPS_EXCEEDED", int(context["max_steps"]), final.url, history=history, entry=entry)
