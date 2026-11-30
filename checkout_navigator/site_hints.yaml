@@ -15,6 +15,9 @@
 #   archetype          pin the Step-0 entry archetype and skip its vision call: CATALOG_RETAIL, LOCATION_DELIVERY,
 #                      DATE_BOOKING, EVENT_TICKETING or SUBSCRIPTION_OR_GATED
 #
+# Pinning `archetype:` for a site you run often skips Step 0 entirely: no classification call, no screenshot and
+# no overlay check, so every run of that site starts with the loop's first step.
+#
 # Example (not active):
 #
 #   example.com:

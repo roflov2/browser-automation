@@ -9,13 +9,17 @@ never added to observe() or to the act() calls. Only CATALOG_RETAIL changes what
 as deal tiles, and on a product page (`is_product_page`) its option pickers and buy button are listed instead.
 
 If a cookie wall, age gate or similar covers the page, it is dismissed and the page classified once more, so the
-archetype reflects the storefront rather than the overlay. A domain can pin its archetype in `site_hints.yaml`
+archetype reflects the storefront rather than the overlay. Both checks are the DOM scan's, not the model's alone: the
+overlay is dismissed only if the scan sees one too, and the page is re-classified only if the dismiss changed it. With
+Azure the classification is one direct call on the screenshot alone (no accessibility snapshot). A domain can pin its archetype in `site_hints.yaml`
 (`archetype: DATE_BOOKING`), which skips the model call. A failed call leaves the run with no strategy, so it
 uses the neutral `GENERIC_STRATEGY` in classifier.py, which carries no archetype's plan.
 """
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import logging
 import re
 from dataclasses import dataclass
@@ -25,6 +29,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
+from checkout_navigator.config import SYSTEM_PROMPT
 from checkout_navigator.engine.cdp_guard import (
     BROWSER_ERRORS,
     OBSERVE_CTA,
@@ -33,7 +38,11 @@ from checkout_navigator.engine.cdp_guard import (
     OBSERVE_LEAVE_OUT,
     OBSERVE_LIMIT,
     ActionRefused,
+    ActOutcome,
+    Observation,
     cdp_act,
+    compute_dom_hash,
+    scan_dom,
     settle,
     with_frame_retry,
 )
@@ -41,6 +50,8 @@ from checkout_navigator.engine.cdp_guard import (
 log = logging.getLogger(__name__)
 
 OVERLAY_SETTLE_MS = 800
+CLASSIFY_JPEG_QUALITY = 70
+CLASSIFY_SCREENSHOT_TIMEOUT_S = 10.0
 DISMISS_ERRORS: tuple[type[Exception], ...] = (ActionRefused, *BROWSER_ERRORS)
 DISMISS_INSTRUCTION = (
     "Close the cookie banner, age gate, newsletter or promo popup, region selector or location popup that covers "
@@ -239,7 +250,7 @@ def pinned_archetype(hints: dict[str, Any]) -> SiteArchetype | None:
 
 
 async def classify_entry(stagehand: Any, url: str, timeout_ms: int = 90_000) -> LandingPageClassification:
-    """One structured extract() call with the viewport screenshot attached."""
+    """One structured extract() call with the viewport screenshot attached (and Stagehand's accessibility snapshot)."""
     result = await with_frame_retry(
         lambda: stagehand.extract(
             CLASSIFY_PROMPT.format(url=url), LandingPageClassification, screenshot=True, timeout=timeout_ms
@@ -250,30 +261,91 @@ async def classify_entry(stagehand: Any, url: str, timeout_ms: int = 90_000) -> 
     return classification
 
 
-async def _dismiss(stagehand: Any, page: Any, hints: dict[str, Any], timeout_ms: int) -> None:
-    """One safety-checked act() to clear the overlay; a failure just leaves it for the loop to handle."""
+async def classify_screenshot(page: Any, llm: Any, url: str, system: str, timeout_ms: int) -> LandingPageClassification:
+    """One direct Azure call on the viewport screenshot alone: the prompt judges the screenshot's above-the-fold
+    entry mechanics, so Stagehand's accessibility snapshot (~30k tokens on a heavy homepage) is not sent. The JPEG
+    goes at `detail: "low"`, a fixed ~85 tokens."""
+    shot = await asyncio.wait_for(
+        page.screenshot(type="jpeg", quality=CLASSIFY_JPEG_QUALITY), CLASSIFY_SCREENSHOT_TIMEOUT_S
+    )
+    image = f"data:image/jpeg;base64,{base64.b64encode(shot).decode('ascii')}"
+    user = [
+        {"type": "text", "text": CLASSIFY_PROMPT.format(url=url)},
+        {"type": "image_url", "image_url": {"url": image, "detail": "low"}},
+    ]
+    classification: LandingPageClassification = await asyncio.wait_for(
+        llm.structured(system, user, LandingPageClassification, "landing_page"), timeout_ms / 1000
+    )
+    return classification
+
+
+async def _classify(
+    stagehand: Any, page: Any, url: str, timeout_ms: int, llm: Any, system: str
+) -> LandingPageClassification:
+    """The screenshot-only Azure call when there is an AzureLLM, else Stagehand's extract()."""
+    if llm is not None:
+        return await classify_screenshot(page, llm, url, system, timeout_ms)
+    return await classify_entry(stagehand, url, timeout_ms)
+
+
+async def _dismiss(stagehand: Any, page: Any, hints: dict[str, Any], timeout_ms: int) -> ActOutcome | None:
+    """One safety-checked act() to clear the overlay; a failure just leaves it for the loop to handle (None)."""
     try:
-        await cdp_act(stagehand, page, DISMISS_INSTRUCTION, hints=hints, timeout_ms=timeout_ms)
+        return await cdp_act(stagehand, page, DISMISS_INSTRUCTION, hints=hints, timeout_ms=timeout_ms)
     except DISMISS_ERRORS as error:
         log.info("  Step 0: could not dismiss the overlay (%s)", str(error)[:120])
+        return None
+
+
+def overlay_seen(dom: dict[str, Any]) -> bool:
+    """The DOM scan's own view: a visible dialog, or a popup / modal / cookie / consent element of some size."""
+    return bool(dom.get("overlay")) or int(dom.get("dialogs") or 0) > 0
+
+
+async def _clear_overlay(stagehand: Any, page: Any, hints: dict[str, Any], timeout_ms: int) -> bool:
+    """Dismiss the overlay the model reported, if the DOM scan sees one too. True only if the dismiss changed the
+    page (its DOM hash), i.e. a second classification could see something new."""
+    before = await scan_dom(page)
+    if not overlay_seen(before):
+        log.info("  Step 0: the model reported an overlay, but the DOM scan shows none (dialogs=0, overlay=False); "
+                 "not dismissing")  # fmt: skip
+        return False
+    outcome = await _dismiss(stagehand, page, hints, timeout_ms)
+    if outcome is None or not outcome.success:
+        return False
+    await settle(page, OVERLAY_SETTLE_MS)
+    after = await scan_dom(page)
+    if compute_dom_hash(Observation(dom=after)) == compute_dom_hash(Observation(dom=before)):
+        log.info("  Step 0: dismissing changed nothing on the page; keeping the first classification")
+        return False
+    return True
 
 
 async def classify_landing(
-    stagehand: Any, page: Any, url: str, hints: dict[str, Any] | None = None, timeout_ms: int = 90_000
+    stagehand: Any,
+    page: Any,
+    url: str,
+    hints: dict[str, Any] | None = None,
+    timeout_ms: int = 90_000,
+    llm: Any = None,
+    system: str = SYSTEM_PROMPT,
 ) -> EntryClassification:
-    """Step 0: classify the landing page, clearing one blocking overlay and re-classifying if one hides it."""
+    """Step 0: classify the landing page, clearing one blocking overlay and re-classifying if one hides it.
+
+    The overlay is dismissed only when the model reports one AND the DOM scan sees one, and the page is classified
+    again only when the dismiss changed the page. With `llm` (Azure) the classification reads the screenshot alone.
+    """
     hints = hints or {}
     if (pinned := pinned_archetype(hints)) is not None:
         log.info("Step 0: %s | archetype %s (pinned in site_hints.yaml)", url, pinned.value)
         return EntryClassification(pinned, "pinned in site_hints.yaml", source="site_hints")
     try:
-        first = await classify_entry(stagehand, url, timeout_ms)
+        first = await _classify(stagehand, page, url, timeout_ms, llm, system)
         if first.has_blocking_overlay:
-            log.info("Step 0: %s overlay covers the page (%s); dismissing and classifying again",
-                     first.archetype.value, first.reasoning)  # fmt: skip
-            await _dismiss(stagehand, page, hints, timeout_ms)
-            await settle(page, OVERLAY_SETTLE_MS)
-            first = await classify_entry(stagehand, url, timeout_ms)
+            log.info("Step 0: %s overlay reported (%s)", first.archetype.value, first.reasoning)
+            if await _clear_overlay(stagehand, page, hints, timeout_ms):
+                log.info("Step 0: overlay dismissed; classifying again")
+                first = await _classify(stagehand, page, url, timeout_ms, llm, system)
     except Exception as error:  # noqa: BLE001 - Step 0 is a prior; the loop runs without it
         log.warning("Step 0: %s | classification failed (%s); no strategy bound", url, str(error)[:160])
         return EntryClassification(None, f"classification failed: {str(error)[:120]}", source="failed")
