@@ -34,6 +34,7 @@ from checkout_navigator.engine.cdp_guard import (
     CheckoutReachedInterrupt,
     LoginWallBlocked,
     Observation,
+    SelfExplainedRefusal,
     UnknownPlaceholder,
     cdp_act,
     cdp_observe,
@@ -323,7 +324,7 @@ async def _act(
                      history=history, entry=entry)  # fmt: skip
     except LoginWallBlocked as blocked:
         return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
-    except UnknownPlaceholder as refused:
+    except SelfExplainedRefusal as refused:  # an unknown placeholder, a covered or off-screen target
         log.info("  Refused: %s", refused)
         history.append(f"step {step}: {decision.instruction} refused: {refused}")
         return None
