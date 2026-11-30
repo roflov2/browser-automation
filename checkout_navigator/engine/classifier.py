@@ -668,6 +668,26 @@ def target_matches_instruction(instruction: str, description: str) -> bool:
 
 CLICK_VERB = re.compile(r"^\W*(?:click|press|tap|open)\b", re.IGNORECASE)
 TYPE_VERB = re.compile(r"^\W*(?:type|enter|fill)\b", re.IGNORECASE)
+TYPED_WITH = re.compile(r"\bwith\b(?=\s*['\"‘“])", re.IGNORECASE)
+
+
+def typed_text(instruction: str | None) -> str | None:
+    """What a typing instruction types: its first placeholder (%address%) if it has one, else the first quoted string
+    after the verb ("Type 'Sydney' into ..." -> Sydney; apostrophes inside stay: 'O'Brien'), or after "with" in "Fill
+    the 'City' field with 'Sydney'". None for any other
+    instruction, or a typing one that quotes nothing."""
+    verb = TYPE_VERB.search(instruction or "")
+    if verb is None or instruction is None:
+        return None
+    rest = instruction[verb.end() :]
+    if (placeholder := PLACEHOLDER.search(rest)) is not None:
+        return placeholder.group(0)
+    if (with_ := TYPED_WITH.search(rest)) is not None:
+        rest = rest[with_.end() :]  # "Fill the 'Email' field with 'a'": the text comes after "with", not the label
+    quoted = QUOTED_LABEL.search(rest)
+    return quoted.group(1) if quoted is not None else None
+
+
 KEY_NAME = re.compile(r"^\s*(?:enter|return|escape|esc|tab|space)\s*(?:key)?\s*$", re.IGNORECASE)
 
 
