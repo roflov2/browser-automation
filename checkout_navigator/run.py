@@ -66,12 +66,13 @@ async def main_async(args: argparse.Namespace, screenshot_dir: Path | None = Non
     log.debug("  profile %s | address %s", config.browser.user_data_dir, config.default_address)
     context = config.context(load_site_hints(url))
     context["screenshot_dir"] = screenshot_dir
-    async with open_session(config) as (stagehand, page):
+    async with open_session(config) as (stagehand, page, llm):
+        context["llm"] = llm
         try:
             result = await reach_checkout(stagehand, page, url, context)
         except Exception as error:  # noqa: BLE001 - still report the tokens spent before the failure
             result = error_result(url, error)
-        tokens = await token_usage(stagehand)
+        tokens = await token_usage(stagehand, llm)
         if tokens is not None:
             result["tokens"] = tokens
         return result
@@ -83,8 +84,17 @@ def error_result(url: str, error: BaseException) -> dict[str, Any]:
     return {"status": "ERROR", "url": url, "error": f"{type(error).__name__}: {error}"}
 
 
-async def token_usage(stagehand: Any) -> dict[str, int] | None:
-    """The model tokens Stagehand counted across every act, extract and observe call in the session."""
+async def token_usage(stagehand: Any, llm: Any = None) -> dict[str, int] | None:
+    """The model tokens the session spent. With Azure, `AzureLLM`'s own count, which also covers the calls made
+    outside Stagehand (decisions, Step 0); otherwise what Stagehand counted across its act, extract and observe."""
+    if llm is not None:
+        return {
+            "input": llm.input_tokens,
+            "cached_input": 0,
+            "output": llm.output_tokens,
+            "reasoning": 0,
+            "total": llm.input_tokens + llm.output_tokens,
+        }
     try:
         metrics = await stagehand.metrics()
         # Stagehand 4.4 returns a pydantic StagehandMetrics model; accept a plain dict too.

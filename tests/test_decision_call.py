@@ -1,0 +1,103 @@
+"""Fix 1: the decision call goes straight to the Azure deployment, without Stagehand's accessibility snapshot."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+from typing import Any
+
+from checkout_navigator.config import SYSTEM_PROMPT
+from checkout_navigator.engine.azure_llm import AzureLLM
+from checkout_navigator.engine.cdp_guard import Observation
+from checkout_navigator.engine.classifier import NextAction, NextActionModel, determine_next_step
+
+
+def _response(text: str) -> Any:
+    usage = SimpleNamespace(prompt_tokens=100, completion_tokens=20, total_tokens=120)
+    message = SimpleNamespace(content=text, refusal=None)
+    return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=usage)
+
+
+class FakeCompletions:
+    """A fake `client.chat.completions` that replays canned replies and records every request."""
+
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = list(replies)
+        self.requests: list[dict[str, Any]] = []
+        self.with_raw_response = self
+
+    async def create(self, **request: Any) -> Any:
+        self.requests.append(request)
+        reply = _response(self.replies.pop(0))
+        return SimpleNamespace(parse=lambda: reply)
+
+
+def fake_llm(replies: list[str]) -> tuple[AzureLLM, FakeCompletions]:
+    completions = FakeCompletions(replies)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    return AzureLLM(client, "gpt-4o"), completions
+
+
+class NoStagehand:
+    async def extract(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("extract must not run when an AzureLLM is available")
+
+
+def observation() -> Observation:
+    button = SimpleNamespace(description="'Continue' button", method="click", selector="xpath=/html/body/button")
+    return Observation(actions=[button], dom={"controls": []}, url="https://shop.example/cart")
+
+
+def test_decision_uses_the_azure_llm_directly() -> None:
+    reply = {"target_index": 0, "instruction": "Click the 'Continue' button", "blocked_reason": None, "reason": "cart"}
+    llm, completions = fake_llm([json.dumps(reply)])
+    observed = observation()
+    decision = asyncio.run(determine_next_step(NoStagehand(), observed, [], {"llm": llm}))
+    assert decision == NextAction(instruction="Click the 'Continue' button", target=observed.actions[0], reason="cart")
+    [request] = completions.requests
+    assert request["messages"][0] == {"role": "system", "content": SYSTEM_PROMPT}
+    assert "Observed elements" in request["messages"][1]["content"]
+    assert request["response_format"]["json_schema"]["name"] == "next_action"
+    assert request["response_format"]["json_schema"]["strict"] is False
+    assert llm.calls == 1 and llm.total_tokens == 120
+
+
+def test_schema_mismatch_is_asked_again_once() -> None:
+    wrong = json.dumps({"target_index": "first", "instruction": "Click 'Continue'"})  # no reason, index not an int
+    right = json.dumps({"target_index": None, "instruction": "Click the 'Continue' button", "reason": "cart"})
+    llm, completions = fake_llm([wrong, right])
+    decision = asyncio.run(determine_next_step(NoStagehand(), observation(), [], {"llm": llm}))
+    assert decision.instruction == "Click the 'Continue' button"
+    assert len(completions.requests) == 2
+    retry = completions.requests[1]["messages"]
+    assert retry[-2] == {"role": "assistant", "content": wrong}
+    assert "did not match the schema" in retry[-1]["content"]
+
+
+def test_structured_returns_the_model() -> None:
+    llm, _ = fake_llm([json.dumps({"instruction": "Click 'Next'", "reason": "form done"})])
+    answer = asyncio.run(llm.structured("system", "user", NextActionModel, "next_action"))
+    assert answer == NextActionModel(instruction="Click 'Next'", reason="form done")
+
+
+def test_a_second_bad_answer_falls_back() -> None:
+    llm, completions = fake_llm(["{}", "{}"])  # 'reason' is required
+    observed = observation()
+    decision = asyncio.run(determine_next_step(NoStagehand(), observed, [], {"llm": llm}))
+    assert len(completions.requests) == 2
+    assert decision.target is observed.actions[0]  # _fallback: the first observed element
+    assert decision.reason.startswith("decision failed")
+
+
+def test_without_an_llm_stagehand_extract_is_used() -> None:
+    calls: list[tuple[str, Any]] = []
+
+    class Stagehand:
+        async def extract(self, prompt: str, schema: Any, **_kwargs: Any) -> Any:
+            calls.append((prompt, schema))
+            return SimpleNamespace(data=NextActionModel(instruction="Click the 'Continue' button", reason="cart"))
+
+    decision = asyncio.run(determine_next_step(Stagehand(), observation(), [], {}))
+    assert decision.instruction == "Click the 'Continue' button"
+    assert len(calls) == 1 and calls[0][1] is NextActionModel

@@ -128,6 +128,9 @@ class BrowserConfig:
     proxy_server: str | None = None
     proxy_bypass: str | None = None
     viewport: tuple[int, int] = (1440, 1000)
+    # Clear the start site's cookies and storage before the first navigation, so an earlier run's cart is gone. The
+    # rest of the profile (the Microsoft network sign-in) is kept.
+    clear_site_data: bool = True
 
 
 @dataclass(frozen=True)
@@ -162,6 +165,8 @@ class NavigatorConfig:
             "hints": hints or {},
             "llm_timeout_ms": self.llm.timeout_ms,
             "headless": self.browser.headless,
+            "system_prompt": self.system_prompt,
+            "clear_site_data": self.browser.clear_site_data,
         }
 
 
@@ -203,6 +208,7 @@ def load_config(**overrides: Any) -> NavigatorConfig:
         chrome_path=Path(chrome).expanduser() if chrome else None,
         proxy_server=_env("BROWSER_PROXY_SERVER"),
         proxy_bypass=_env("BROWSER_PROXY_BYPASS"),
+        clear_site_data=_env_bool("CLEAR_SITE_DATA", True),
     )
 
     values: dict[str, Any] = {

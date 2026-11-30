@@ -19,9 +19,14 @@ import re
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from checkout_navigator.config import AzureConfig, ConfigError
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
+
+ModelT = TypeVar("ModelT", bound="BaseModel")
 
 log = logging.getLogger(__name__)
 
@@ -460,6 +465,8 @@ class AzureLLM:
         self.limiter = limiter
         self.calls = 0
         self.total_tokens = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
 
     async def _complete(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> Any:
         self.calls += 1
@@ -500,6 +507,8 @@ class AzureLLM:
             used = getattr(usage, "total_tokens", None) if usage is not None else None
             if used is not None:
                 self.total_tokens += used
+                self.input_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
+                self.output_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
             if booking is not None:
                 RateLimiter.settle(booking, used)
             tokens = f"{used:,} tokens" if used is not None else "tokens unknown"
@@ -510,20 +519,19 @@ class AzureLLM:
             return response
         raise AssertionError("unreachable")
 
-    async def __call__(self, params: Any) -> dict[str, Any]:
-        request = as_dict(params)
-        options = completion_options(request)
-        messages = chat_messages(request)
+    async def _checked(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> tuple[Any, Any | None]:
+        """One structured completion checked against its schema, re-asked once with the errors if it does not fit.
+
+        Returns the first response and, when it was re-asked, the second one (else None). The second answer is
+        returned whatever it is: the caller's own check has the last word.
+        """
+        format_ = options["response_format"]["json_schema"]
+        schema, name = format_["schema"], format_.get("name", "answer")
         response = await self._complete(messages, options)
-        format_ = options.get("response_format")
-        if format_ is None:
-            return stagehand_result(response, structured=False)
-        schema = format_["json_schema"]["schema"]
         text = reply_text(response)
         errors = schema_errors(structured_answer(text, schema), schema)
         if not errors:
-            return stagehand_result(response, structured=True, schema=schema)
-        name = format_["json_schema"].get("name", "answer")
+            return response, None
         log.warning(
             f"  Azure OpenAI call {self.calls}: the {name} answer does not fit its schema "
             f"({'; '.join(errors[:MAX_REPORTED_ERRORS])}); asking once more"
@@ -538,10 +546,41 @@ class AzureLLM:
             },
         ]
         retried = await self._complete(again, options)
-        result = add_usage(stagehand_result(retried, structured=True, schema=schema), response.usage)
-        if still := schema_errors(result["structured_content"], schema):
+        if still := schema_errors(structured_answer(reply_text(retried), schema), schema):
             log.warning(f"  Azure OpenAI call {self.calls}: the second {name} answer does not fit either ({still[0]})")
-        return result
+        return response, retried
+
+    async def __call__(self, params: Any) -> dict[str, Any]:
+        request = as_dict(params)
+        options = completion_options(request)
+        messages = chat_messages(request)
+        format_ = options.get("response_format")
+        if format_ is None:
+            return stagehand_result(await self._complete(messages, options), structured=False)
+        schema = format_["json_schema"]["schema"]
+        response, retried = await self._checked(messages, options)
+        if retried is None:
+            return stagehand_result(response, structured=True, schema=schema)
+        return add_usage(stagehand_result(retried, structured=True, schema=schema), response.usage)
+
+    async def structured(self, system: str, user: str | list[dict[str, Any]], model: type[ModelT], name: str) -> ModelT:
+        """One direct structured call, outside Stagehand: no accessibility snapshot is attached, only `user`.
+
+        `user` is the prompt text, or a list of Chat Completions content parts (text and `image_url`). Same rate
+        limiting, retries, token counting, schema check and single re-ask as the Stagehand callback. Raises
+        pydantic's ValidationError if even the second answer does not fit `model`.
+        """
+        schema = model.model_json_schema()
+        options = {
+            "response_format": {
+                "type": "json_schema",
+                # Not strict, as in completion_options: strict mode rejects schemas with optional fields.
+                "json_schema": {"name": name, "schema": schema, "strict": False},
+            }
+        }
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        response, retried = await self._checked(messages, options)
+        return model.model_validate(structured_answer(reply_text(retried or response), schema))
 
 
 @contextlib.asynccontextmanager
