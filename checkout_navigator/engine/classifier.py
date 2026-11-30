@@ -2,8 +2,8 @@
 
 `is_at_checkout` is deterministic (no model call): it reads payment-processor iframes, card fields and final-payment
 buttons from the page and from the observed elements. `determine_next_step` makes ONE structured model call that
-returns either a helper route or the exact atomic instruction (and, when it can, the index of the observed element
-to act on, so `cdp_act` needs no second model call).
+returns the exact atomic instruction (and, when it can, the index of the observed element to act on, so `cdp_act`
+needs no second model call). There are no helper routes: the model decides every click, keystroke and selection.
 """
 
 from __future__ import annotations
@@ -12,10 +12,13 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from datetime import date
+from typing import Any
 
 from pydantic import BaseModel, Field
 
+from checkout_navigator.config import CHOSEN_PERSONA_FIELDS
+from checkout_navigator.engine.archetype import ignore_clause
 from checkout_navigator.engine.cdp_guard import Observation, safe_evaluate, with_frame_retry
 
 log = logging.getLogger(__name__)
@@ -128,81 +131,363 @@ async def is_at_checkout(page: Any, observed_elements: Observation) -> bool:
 # ---------------------------------------------------------------------------
 # What must we do to get there?
 # ---------------------------------------------------------------------------
-Route = Literal["DO_DISMISS_OVERLAY", "DO_LOCATION", "DO_CALENDAR", "DO_OPTIONS", "DO_AUTH_OR_DETAILS", "DO_ACT"]
-ROUTES: tuple[str, ...] = Route.__args__  # type: ignore[attr-defined]
-
-
 class NextActionModel(BaseModel):
-    """The schema the model fills in: one decision per step."""
+    """The schema the model fills in: one atomic action per step."""
 
-    route: Route = Field(
-        description="DO_DISMISS_OVERLAY: a cookie banner, promo/newsletter popup, app banner, region selector or age "
-        "gate covers or blocks the page. DO_LOCATION: a delivery-address modal or prompt, OR a landing-page search "
-        "bar (origin/destination, city/destination, suburb) must be filled before products, fares or listings are "
-        "shown. DO_CALENDAR: a date, departure/return or check-in/check-out picker must be filled. DO_OPTIONS: a "
-        "required choice (size, side, variant, fare bundle, ticket tier, add-on decline, insurance yes/no) blocks "
-        "progress. DO_AUTH_OR_DETAILS: a sign-in wall, a 'continue as guest' choice, or a required contact / "
-        "passenger / guest details form. DO_ACT: none of these; one plain action (usually a click) moves on."
-    )
     target_index: int | None = Field(
         default=None,
-        description="For DO_ACT: the [index] of the observed element to act on, if one of them is exactly right; "
-        "otherwise null",
+        description="The [index] of the observed element to act on. It MUST be the same element your instruction "
+        "names; if no listed element is exactly that one, null. The element at this index is the one acted on",
     )
     instruction: str | None = Field(
         default=None,
-        description="For DO_ACT (required): ONE atomic action in imperative form naming the exact element, e.g. "
-        "\"Click the 'Continue to seat selection' button\" or \"Click the 'Add to cart' button\". Never a payment, "
-        "place-order or submit-payment button. Do not mention buttons you are NOT clicking. Null for other routes",
+        description="ONE atomic action in imperative form naming the exact element, e.g. \"Click the 'Accept "
+        "cookies' button\", \"Type %email% into the 'Email' field\", \"Type 'Sydney' into the 'Destination' "
+        "field\", \"Select 'Mr' in the 'Title' dropdown\" or \"Click 'Add to cart'\". Never a payment, place-order "
+        "or submit-payment button. Do not mention elements you are NOT acting on. Null only when blocked",
     )
     blocked_reason: str | None = Field(
         default=None,
-        description="Only if a CAPTCHA, 'verify you are human', access-denied or bot-check page blocks all progress: "
-        "describe it. Otherwise null",
+        description="Only if a CAPTCHA, 'verify you are human', access-denied or bot-check page, or a sign-in with "
+        "no guest path, blocks all progress: describe it. Otherwise null",
     )
     reason: str = Field(description="One short sentence: what the screen shows and why this is the next step")
 
 
 @dataclass(frozen=True)
 class NextAction:
-    route: str
     instruction: str | None = None
     target: Any = None  # the observed stagehand Action to act on directly, if the model chose one
     blocked_reason: str | None = None
     reason: str = ""
+    stuck: bool = False  # the model saw no way forward, but nothing actually blocks the page: treat as stagnation
+    missing_label: str | None = None  # a click on a quoted label that no observed element or page control carries
+
+
+# What a genuine block (CAPTCHA, bot check, access wall, mandatory sign-in, waiting room) says. A blocked_reason
+# that says none of this ("no actionable elements", "nothing changed") is the model being stuck, not a block.
+BLOCK_PATTERN = re.compile(
+    r"captcha|robot|human|\bbot\b|access\s*denied|forbidden|verif(?:y|ication)|sign[\s-]?in|log[\s-]?in"
+    r"|account\s*required|waiting\s*room|queue",
+    re.IGNORECASE,
+)
+
+
+def is_real_block(reason: str | None) -> bool:
+    return bool(reason and BLOCK_PATTERN.search(reason))
 
 
 DECISION_PROMPT = (
     "GOAL: move this purchase or booking flow forward until the PAYMENT step is showing (card/payment details "
-    "requested), choosing the cheapest/default option at every choice, as a guest, with no optional extras. "
-    "We stop as soon as the payment step shows, so never choose to pay, place, submit or confirm the order.\n"
-    "If the store or listing page shows products, pick the first available reasonably priced item and add one "
-    "to the cart; then go to the cart and checkout. Use home delivery: never choose click and collect, in-store or "
-    "store pickup, or a collection point, and skip 'Pick up in store' / 'Check store stock' buttons. On a search results page pick the first/cheapest bookable "
-    "result.\n"
-    "Choose the single next step. Prefer a helper route whenever its widget is what blocks progress; use DO_ACT "
-    "only for one plain click.\n\n"
+    "requested), as a guest, with no optional extras. We stop as soon as the payment step shows, so never choose to "
+    "pay, place, submit or confirm the order.\n"
+    "{strategy}"
+    "Never clear or retype a field that already shows a value.\n"
+    "IGNORE: promotional banners, {ignore_extra}navigation menus, "
+    "tabs that are already active, log in / account, cart, help, language or region, and links to manage a booking, "
+    "check in, flight status or similar. They do not move a new purchase forward.\n"
+    "CHOOSING: at every choice (product, search result, variant, fare, ticket, delivery or shipping method) keep the "
+    "option that is already selected if there is one; otherwise pick the cheapest available option in the list of "
+    "results or options, and the first listed one if prices are not shown. On a store, listing or search results page add ONE such item to the "
+    "cart or select ONE such result, then go to the cart and checkout. 'Buy now' on a product page is allowed and "
+    "preferred over 'Add to cart': it goes straight to checkout.\n"
+    "DELIVERY: always home delivery. Never choose click and collect, in-store or store pickup, reserve and collect "
+    "or a collection point, even if it is free or already selected (switch it to delivery), and never click 'Pick "
+    "up in store', 'Check store stock' or a store finder.\n"
+    "Close cookie banners and popups that are in the way first. Fill required fields one at a time; a disabled "
+    "Continue button usually means a required field or choice is still empty. After typing into an address, "
+    "postcode or other lookup field, the next step is clicking the first matching suggestion in the list that "
+    "appears; the field is not set until a suggestion is chosen. Type and pick in separate steps, never in one "
+    "instruction: each instruction does exactly one thing (one click, one field typed, or one option chosen).\n"
+    "Be decisive: every step must change the form or move to the next page; never open a menu or tab just to look.\n\n"
+    "Test data to use:\n{data}\n"
+    "Shopper details (the delivery address too) are typed as placeholders and substituted later: write them "
+    "exactly as shown, e.g. \"Type %email% into the 'Email' field\". Choose list values (title, gender, country) "
+    "by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
+    "Form state (from the page itself):\n{form_state}\n"
     "Observed elements (use their [index] as target_index):\n{elements}\n\n"
     "Recent steps (do not repeat one that changed nothing):\n{history}"
 )
 
 
-def _decision_prompt(observed: Observation, history: Sequence[str]) -> str:
+# Without a Step-0 archetype (the classification failed): no archetype's plan, only what the page itself shows.
+# MAIN FORM FIRST belongs to DATE_BOOKING alone (archetype.py), so it is not here.
+GENERIC_STRATEGY = (
+    "No site type is known: follow what the page shows. Fill any required field or choice that blocks progress, "
+    "otherwise take the one action that moves the purchase forward."
+)
+STRATEGY_NOTE = (
+    "NOTE: treat the strategy above as an initial prior from the landing page. If the current page shows a "
+    "different gate (an address or store prompt, a date picker, a login prompt, a required option), handle what the "
+    "page shows first."
+)
+
+
+def _strategy_block(strategy: str) -> str:
+    """The Step-0 archetype's strategy with its soft-prior note, or the generic plan when there is none."""
+    if not strategy:
+        return f"{GENERIC_STRATEGY}\n"
+    return f"{strategy}\n{STRATEGY_NOTE}\n"
+
+
+def _day(value: Any) -> str:
+    """A date as a calendar shows it ('Tue 15 Dec 2026'), with the ISO form for typed date fields."""
+    if isinstance(value, date):
+        return f"{value:%a} {value.day} {value:%b %Y} ({value.isoformat()})"
+    return str(value)
+
+
+def _data_lines(context: dict[str, Any]) -> str:
+    search = context.get("search_defaults") or {}
+    dates = context.get("dates") or {}
+    persona = context.get("persona") or {}
+    lines = [
+        f"- Search: origin {search.get('origin')}, destination {search.get('destination')}, "
+        f"city {search.get('city')}, guests {search.get('guests')}",
+    ]
+    if dates:
+        lines.append(
+            f"- Dates: depart / check-in {_day(dates.get('depart'))}, return / check-out {_day(dates.get('return'))}"
+        )
+    typed = [f"%{key}%" for key in persona if key not in CHOSEN_PERSONA_FIELDS]
+    chosen = [f"{key}={persona[key]}" for key in persona if key in CHOSEN_PERSONA_FIELDS]
+    lines.append(f"- Shopper (typed): {', '.join(typed)}")
+    if chosen:
+        lines.append(f"- Shopper (chosen from lists): {', '.join(chosen)}")
+    return "\n".join(lines)
+
+
+FIELD_TAGS = ("input", "select", "textarea")
+CHOICE_TYPES = ("checkbox", "radio")
+CHOICE_ROLES = ("checkbox", "radio", "option", "tab")
+
+
+def _control_name(control: dict[str, Any]) -> str:
+    """A short human label for one scanned control."""
+    name = str(control.get("text") or "").strip() or str(control.get("label") or "").split(" | ")[0].strip()
+    return name[:60] or control.get("tag", "?")
+
+
+# A field that shows a prompt instead of a value: "Select travel dates", "Choose destination", "Where to?".
+PROMPT_TEXT = re.compile(
+    r"^\s*(?:(?:select|choose|pick|enter|add)\b.{0,30}\b(?:dates?|departure|return|check[\s-]?(?:in|out)|origin"
+    r"|destination|location|from|to|city|suburb|address|guests?|passengers?|travell?ers?|rooms?|time)\b"
+    r"|where\s+(?:to|from)\b|when\b)",
+    re.IGNORECASE,
+)
+
+
+def _shows_prompt(control: dict[str, Any]) -> bool:
+    if control.get("disabled") or _is_choice(control):
+        return False
+    shown = str(control.get("text") or control.get("value") or "").strip()
+    if control.get("tag") in FIELD_TAGS and not shown:
+        return False  # empty inputs are reported as empty (required or not), and their label is not a prompt
+    return bool(PROMPT_TEXT.search(shown))
+
+
+def _is_choice(control: dict[str, Any]) -> bool:
+    return control.get("type") in CHOICE_TYPES or control.get("role") in CHOICE_ROLES
+
+
+def _names(controls: Sequence[dict[str, Any]], limit: int) -> str:
+    names = list(dict.fromkeys(_control_name(c) for c in controls))  # de-duplicated, in page order
+    more = f" (+{len(names) - limit} more)" if len(names) > limit else ""
+    return "; ".join(f"'{n}'" for n in names[:limit]) + more
+
+
+SUBMIT_TEXT = re.compile(r"\b(?:search|find|continue|next|submit|go)\b", re.IGNORECASE)
+# Inputs that are not part of the form being filled in (site search, newsletter, codes), or must never be typed.
+NOT_FORM_FIELD = re.compile(
+    r"search|newsletter|subscribe|promo|coupon|voucher|gift\s*card|discount|referral|card\s*number|cvv|cvc|expir"
+    r"|security\s*code|quantity|\bqty\b",
+    re.IGNORECASE,
+)
+# Disabled buttons that say nothing about a form: carousel and scroller arrows.
+NOT_FORM_BUTTON = re.compile(r"slide|carousel|\bprev(?:ious)?\b|arrow|scroll", re.IGNORECASE)
+TEXT_FIELD_SKIP_TYPES = ("checkbox", "radio", "submit", "button", "reset", "image", "hidden", "search", "password")
+
+
+def _is_empty_text_field(control: dict[str, Any]) -> bool:
+    """A visible, enabled, empty text-like input that belongs to the form on the page (not search, codes, card)."""
+    if control.get("tag") not in ("input", "textarea") or control.get("disabled"):
+        return False
+    if str(control.get("type") or "").lower() in TEXT_FIELD_SKIP_TYPES or str(control.get("value") or "").strip():
+        return False
+    return not NOT_FORM_FIELD.search(f"{control.get('label') or ''} {control.get('text') or ''}")
+
+
+def _is_button(control: dict[str, Any]) -> bool:
+    return control.get("tag") == "button" or control.get("role") == "button" or control.get("type") == "submit"
+
+
+def _filled_value(control: dict[str, Any]) -> str:
+    """The value a visible form field shows, or '' if it shows none (empty, a prompt, or not a field at all).
+
+    Inputs count by their value. Comboboxes and picker buttons (aria-haspopup / aria-controls) count by their text,
+    when that text is a value rather than a prompt and differs from the field's own label."""
+    if control.get("disabled") or _is_choice(control):
+        return ""
+    if control.get("tag") in FIELD_TAGS:
+        if control.get("type") in ("password", "submit", "button", "reset", "image"):
+            return ""
+        return str(control.get("value") or "").strip()
+    if control.get("role") == "combobox" or (_is_button(control) and control.get("popup")):
+        text = str(control.get("text") or "").strip()
+        label = str(control.get("label") or "").split(" | ")[0].strip()
+        if text and label and text.lower() != label.lower() and not _shows_prompt(control):
+            return text
+    return ""
+
+
+def _masked(value: str, persona: dict[str, str]) -> str:
+    """Shopper details stay placeholders in the prompt, as they are when typed."""
+    for key, secret in persona.items():
+        if key not in CHOSEN_PERSONA_FIELDS and secret and str(secret).strip() and str(secret).strip() in value:
+            value = value.replace(str(secret).strip(), f"%{key}%")
+    return value
+
+
+def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None) -> str:
+    """What the DOM scan knows and the observed descriptions do not: required fields still empty, fields already
+    filled, disabled and available submit buttons, current selections and what is inside an open dialog. One line
+    per non-empty category."""
+    persona = persona or {}
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    empty_required = [
+        c for c in controls
+        if c.get("required") and not c.get("disabled")
+        and ((_is_choice(c) and not c.get("checked"))
+             or (not _is_choice(c) and (c.get("tag") in FIELD_TAGS or c.get("role") == "combobox")
+                 and not str(c.get("value") or "").strip()))
+    ]  # fmt: skip
+    disabled_buttons = [
+        c for c in controls
+        if c.get("disabled") and (c.get("tag") == "button" or c.get("role") == "button" or c.get("type") == "submit")
+    ]  # fmt: skip
+    # Empty fields that carry no required attribute (validation done in script) count once a form button is
+    # disabled: that is the sign the form is unfinished, and it keeps homepage search / newsletter boxes out.
+    form_blocked = any(
+        not NOT_FORM_BUTTON.search(f"{_control_name(c)} {c.get('label') or ''}") for c in disabled_buttons
+    )
+    empty_fields = [c for c in controls if form_blocked and _is_empty_text_field(c) and c not in empty_required]
+    # The options of an open suggestion / autocomplete list (outside a dialog): something to pick, not a selection.
+    # The highlighted one carries aria-selected, so it must not read as 'Already selected'.
+    suggestions = [
+        c for c in controls if c.get("role") == "option" and not c.get("in_dialog") and not c.get("disabled")
+    ]
+    selected = [c for c in controls if c.get("checked") and _is_choice(c) and c not in suggestions]
+    prompting = [c for c in controls if _shows_prompt(c) and c not in empty_required]
+    in_dialog = [c for c in controls if c.get("in_dialog")]
+    filled = list(dict.fromkeys(
+        f"'{str(c.get('label') or '').split(' | ')[0].strip()[:40] or _control_name(c)}' = '{_masked(v, persona)[:40]}'"
+        for c in controls if (v := _filled_value(c))
+    ))  # fmt: skip
+    submits = [c for c in controls if _is_button(c) and not c.get("disabled") and SUBMIT_TEXT.search(_control_name(c))]
+    lines = []
+    if empty_required:
+        lines.append(f"- Required but still empty: {_names(empty_required, 8)}")
+    if empty_fields:
+        lines.append(f"- Empty fields (a disabled button below likely needs them): {_names(empty_fields, 8)}")
+    if suggestions:
+        lines.append(f"- Open suggestions (pick one to set the field): {_names(suggestions, 3)}")
+    if prompting:
+        lines.append(f"- Fields still showing a prompt, not a value (unfilled): {_names(prompting, 6)}")
+    if filled:
+        more = f" (+{len(filled) - 8} more)" if len(filled) > 8 else ""
+        lines.append(f"- Fields already showing a value (keep them): {'; '.join(filled[:8])}{more}")
+    if submits:
+        lines.append(f"- Submit-like buttons available: {_names(submits, 4)}")
+    if disabled_buttons:
+        lines.append(f"- Disabled buttons: {_names(disabled_buttons, 6)}")
+    if selected:
+        lines.append(f"- Already selected: {_names(selected, 8)}")
+    if in_dialog:
+        lines.append(f"- Inside an open dialog: {_names(in_dialog, 8)}")
+    if hidden := int(dom.get("a11y_hidden_count") or 0):
+        lines.append(
+            f"- Note: {hidden} visible controls are hidden from the accessibility tree; the observed-element list may "
+            "be missing them. Trust this form state."
+        )
+    return "\n".join(lines) or "- (nothing required, disabled or selected was found)"
+
+
+def _decision_prompt(observed: Observation, history: Sequence[str], context: dict[str, Any]) -> str:
     return DECISION_PROMPT.format(
+        strategy=_strategy_block(str(context.get("strategy") or "")),
+        ignore_extra=ignore_clause(context.get("archetype")),
+        data=_data_lines(context),
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
-        overlay=bool(observed.dom.get("overlay")),
+        overlay="yes" if observed.dom.get("overlay") else "no",
+        form_state=form_state(observed.dom, context.get("persona") or {}),
         elements=observed.describe(),
         history="\n".join(f"- {h}" for h in history[-6:]) or "(none yet)",
     )
 
 
+def persona_variables(instruction: str | None, persona: dict[str, str]) -> dict[str, str]:
+    """The %name% placeholders an instruction uses, with their values (substituted by Stagehand, never prompted)."""
+    if not instruction:
+        return {}
+    return {key: value for key, value in persona.items() if f"%{key}%" in instruction}
+
+
+# A label the instruction quotes: 'Continue' or "Add to cart". The opening quote must start a word and the closing
+# one end it, so apostrophes inside a label ("Don't add") stay part of it.
+QUOTED_LABEL = re.compile(r"""(?:^|(?<=[\s(]))['"‘“](.+?)['"’”](?=$|[\s.,;:!?)])""")
+WORD = re.compile(r"[a-z0-9$]+")
+
+
+def target_matches_instruction(instruction: str, description: str) -> bool:
+    """False only when the instruction quotes labels and the chosen element's description shares too few words with
+    every one of them: then the index and the instruction point at different elements. No quoted label: no check."""
+    labels = QUOTED_LABEL.findall(instruction or "")
+    if not labels:
+        return True
+    described = set(WORD.findall(description.lower()))
+    for label in labels:
+        words = [w for w in WORD.findall(label.lower()) if len(w) > 2 or w.isdigit()] or WORD.findall(label.lower())
+        if words and sum(w in described for w in words) / len(words) >= 0.5:
+            return True
+    return False
+
+
+CLICK_VERB = re.compile(r"^\W*(?:click|press|tap|open)\b", re.IGNORECASE)
+TYPE_VERB = re.compile(r"^\W*(?:type|enter|fill)\b", re.IGNORECASE)
+KEY_NAME = re.compile(r"^\s*(?:enter|return|escape|esc|tab|space)\s*(?:key)?\s*$", re.IGNORECASE)
+
+
+def missing_click_label(instruction: str, observed: Observation) -> str | None:
+    """For a click that quotes a label: that label, if neither an observed element's description nor a scanned
+    control's text or label matches it. None when the label is there, when nothing is quoted, and for type / select
+    instructions (typing resolves its field afresh from the full instruction on purpose)."""
+    if not CLICK_VERB.search(instruction or ""):
+        return None
+    labels = QUOTED_LABEL.findall(instruction)
+    if not labels or any(KEY_NAME.match(label) for label in labels):
+        return None  # nothing quoted, or a key press ('Enter'), which no control carries
+    names = [str(getattr(a, "description", "") or "") for a in observed.actions]
+    names += [f"{_control_name(c)} {c.get('label') or ''}" for c in observed.controls if isinstance(c, dict)]
+    if any(target_matches_instruction(instruction, name) for name in names):
+        return None
+    return str(labels[0])
+
+
 async def determine_next_step(
-    stagehand: Any, observed_elements: Observation, history: Sequence[str] = (), timeout_ms: int = 90_000
+    stagehand: Any,
+    observed_elements: Observation,
+    history: Sequence[str] = (),
+    context: dict[str, Any] | None = None,
 ) -> NextAction:
-    """One extract() call that returns the route (and, for DO_ACT, the exact instruction and target)."""
-    prompt = _decision_prompt(observed_elements, history)
+    """One extract() call that returns the exact atomic instruction (and, where it can, the observed target).
+
+    `context["strategy"]` is the Step-0 archetype's text (see `archetype.py`): it biases the choice, the page wins.
+    """
+    context = context or {}
+    timeout_ms = int(context.get("llm_timeout_ms") or 90_000)
+    prompt = _decision_prompt(observed_elements, history, context)
     try:
         result = await with_frame_retry(
             lambda: stagehand.extract(prompt, NextActionModel, timeout=timeout_ms), "decide next step"
@@ -212,34 +497,37 @@ async def determine_next_step(
         log.warning("  Decision call failed (%s); falling back to the first observed element", str(error)[:160])
         return _fallback(observed_elements, f"decision failed: {error}")
 
+    if decision.blocked_reason:
+        if is_real_block(decision.blocked_reason):
+            return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
+        log.info("  blocked_reason %r names no CAPTCHA / sign-in wall; treating the step as stuck",
+                 decision.blocked_reason)  # fmt: skip
+        return NextAction(stuck=True, reason=decision.blocked_reason)
     target = None
-    if decision.route == "DO_ACT":
-        index = decision.target_index
-        if index is not None and 0 <= index < len(observed_elements.actions):
-            target = observed_elements.actions[index]
-        if not decision.instruction:
-            if target is None:
-                return _fallback(observed_elements, decision.reason)
-            decision.instruction = f"Click {getattr(target, 'description', 'the element')}"
-    return NextAction(
-        route=decision.route,
-        instruction=decision.instruction,
-        target=target,
-        blocked_reason=decision.blocked_reason,
-        reason=decision.reason,
-    )
+    index = decision.target_index
+    if index is not None and 0 <= index < len(observed_elements.actions):
+        target = observed_elements.actions[index]
+        description = str(getattr(target, "description", "") or "")
+        if decision.instruction and not target_matches_instruction(decision.instruction, description):
+            # The index and the instruction disagree: trust the instruction and let cdp_act find its element.
+            log.info("  target_index %d (%r) does not match %r; locating by instruction", index, description,
+                     decision.instruction)  # fmt: skip
+            target = None
+    if not decision.instruction:
+        if target is None:
+            return _fallback(observed_elements, decision.reason)
+        decision.instruction = f"Click {getattr(target, 'description', 'the element')}"
+    if target is None and (missing := missing_click_label(decision.instruction, observed_elements)) is not None:
+        # Acting would re-observe the page and click its first hit, whatever that is: report the miss instead.
+        log.info("  %r names %r, which is not on this page; not acting", decision.instruction, missing)
+        return NextAction(instruction=decision.instruction, reason=decision.reason, missing_label=missing)
+    return NextAction(instruction=decision.instruction, target=target, reason=decision.reason)
 
 
 def _fallback(observed: Observation, reason: str) -> NextAction:
-    """Without a decision: dismiss an overlay if one is up, else act on the first observed element."""
-    if observed.dom.get("overlay"):
-        return NextAction(route="DO_DISMISS_OVERLAY", reason=reason)
+    """Without a decision: act on the first observed element."""
     if observed.actions:
         first = observed.actions[0]
-        return NextAction(
-            route="DO_ACT", instruction=f"Click {getattr(first, 'description', 'the element')}", target=first,
-            reason=reason,
-        )  # fmt: skip
-    return NextAction(
-        route="DO_ACT", instruction="Click the primary button that continues to the next step", reason=reason
-    )
+        return NextAction(instruction=f"Click {getattr(first, 'description', 'the element')}", target=first,
+                          reason=reason)  # fmt: skip
+    return NextAction(instruction="Click the primary button that continues to the next step", reason=reason)

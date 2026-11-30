@@ -1,17 +1,17 @@
 # Optional per-domain hints: DATA, never code paths.
 #
-# The navigator runs the same loop and helpers on every site. If a site turns out to be slow or noisy in a way
+# The navigator runs the same loop on every site. If a site turns out to be slow or noisy in a way
 # no generic heuristic sees, add an entry for its domain below rather than writing code for it. A key matches the
 # page's host and every subdomain of it ("example.com" also covers "shop.example.com"). Every key is optional;
-# anything not set falls back to `default`. A domain entry's never_click, overlay_hint and dismiss_selectors are
-# added to the defaults; its other keys replace them.
+# anything not set falls back to `default`. A domain entry's never_click is added to the default;
+# its other keys replace them.
 #
 #   hydration_wait_s   seconds to wait for a client-side app to render (spinners gone, text present) after a navigation
 #   settle_ms          upper bound on the post-action quiet wait (the wait ends early once the DOM stops changing)
 #   queue_wait_s       how long to sit in a virtual waiting room / on-sale queue before giving up
-#   dismiss_selectors  CSS selectors clicked, in order, when an overlay blocks the page (before asking the model)
 #   never_click        extra regex (case-insensitive) of labels the navigator must refuse to click on this site
-#   overlay_hint       extra words appended to the generic "dismiss the overlay" instruction
+#   archetype          pin the Step-0 entry archetype and skip its vision call: CATALOG_RETAIL, LOCATION_DELIVERY,
+#                      DATE_BOOKING, EVENT_TICKETING or SUBSCRIPTION_OR_GATED
 #
 # Example (not active):
 #
@@ -24,11 +24,4 @@ default:
   hydration_wait_s: 10
   settle_ms: 1500
   queue_wait_s: 300
-  dismiss_selectors:
-    # "Accept" buttons of common consent-management tools (OneTrust, Cookiebot, Didomi, TrustArc, Klaviyo forms).
-    - "#onetrust-accept-btn-handler"
-    - "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll"
-    - "#didomi-notice-agree-button"
-    - "#truste-consent-button"
-    - "button.klaviyo-close-form"
   never_click: "create (an )?account|start (your )?(free )?trial|join now|subscribe"
