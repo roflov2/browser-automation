@@ -201,15 +201,22 @@ DECISION_PROMPT = (
     "or a collection point, even if it is free or already selected (switch it to delivery), and never click 'Pick "
     "up in store', 'Check store stock' or a store finder.\n"
     "Close cookie banners and popups that are in the way first. Fill required fields one at a time; a disabled "
-    "Continue button usually means a required field or choice is still empty. After typing into an address, "
-    "postcode or other lookup field, the next step is clicking the first matching suggestion in the list that "
-    "appears; the field is not set until a suggestion is chosen. Type and pick in separate steps, never in one "
-    "instruction: each instruction does exactly one thing (one click, one field typed, or one option chosen).\n"
+    "Continue button usually means a required field or choice is still empty.\n"
+    "ADDRESS: an address lookup (an Address / Address finder / 'Start typing your address' field, often with a "
+    "search icon) comes FIRST, before suburb, state or postcode: type %address% into it, then on the next step click "
+    "the first matching suggestion; the field is not set until a suggestion is chosen. Never type suburb, "
+    "state/territory or postcode yourself: the suggestion fills them. If the address field is not among the observed "
+    "elements, scroll to find it or fill name, email and phone first, never suburb or postcode instead. If the site "
+    "then asks 'Is this address correct?' or offers 'Use this address' / 'Yes, use this address', click it next: "
+    "that confirmation is required. Any other lookup field (a postcode or city search) also needs its suggestion "
+    "picked.\n"
+    "Type and pick in separate steps, never in one instruction: each instruction does exactly one thing (one click, "
+    "one field typed, or one option chosen).\n"
     "Be decisive: every step must change the form or move to the next page; never open a menu or tab just to look.\n\n"
     "Test data to use:\n{data}\n"
     "Shopper details (the delivery address too) are typed as placeholders and substituted later: write them "
-    "exactly as shown, e.g. \"Type %email% into the 'Email' field\". Choose list values (title, gender, country) "
-    "by their value.\n\n"
+    "exactly as shown, e.g. \"Type %email% into the 'Email' field\". Use only the placeholders listed above; never "
+    "invent one (there is no %postcode% or %suburb%). Choose list values (title, gender, country) by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Form state (from the page itself):\n{form_state}\n"
     "Observed elements (use their [index] as target_index):\n{elements}\n\n"
@@ -244,6 +251,58 @@ def _day(value: Any) -> str:
     return str(value)
 
 
+# A Stagehand variable as the model writes it: %email%, %EMAIL%, %post_code%.
+PLACEHOLDER = re.compile(r"%([A-Za-z_]+)%")
+# Placeholder names a model invents for parts of an address the address lookup fills by itself.
+ADDRESS_PART = re.compile(
+    r"suburb|post_?code|postal|zip|state|territory|province|city|town|street|unit|line_?\d|region|locality",
+    re.IGNORECASE,
+)
+
+
+def typed_placeholders(persona: dict[str, str]) -> list[str]:
+    """The %name% placeholders the model may type, in persona order (list values are chosen, not typed)."""
+    return [f"%{key}%" for key in persona if key not in CHOSEN_PERSONA_FIELDS]
+
+
+def _persona_key(name: str, persona: dict[str, str]) -> str | None:
+    """The persona key a placeholder name refers to, ignoring case; None if the persona has no such key."""
+    lowered = name.lower()
+    return next((key for key in persona if key.lower() == lowered), None)
+
+
+def unknown_placeholders(instruction: str | None, persona: dict[str, str]) -> list[str]:
+    """%name% tokens in the instruction that the persona does not define (case-insensitive), in order, once each."""
+    if not instruction:
+        return []
+    names = (m.group(1) for m in PLACEHOLDER.finditer(instruction))
+    return list(dict.fromkeys(n.lower() for n in names if _persona_key(n, persona) is None))
+
+
+def unknown_placeholder_message(unknown: Sequence[str], persona: dict[str, str]) -> str:
+    """What the model is told when it types a placeholder the persona does not define."""
+    tokens = ", ".join(f"%{name}%" for name in unknown)
+    verb = "is not a shopper detail" if len(unknown) == 1 else "are not shopper details"
+    message = f"{tokens} {verb}. The defined placeholders are {', '.join(typed_placeholders(persona))}."
+    if "address" in persona and any(ADDRESS_PART.search(name) for name in unknown):
+        message += (
+            " Don't type suburb, state or postcode: type %address% into the address lookup field, choose the matching "
+            "suggestion, and those fields fill themselves."
+        )
+    return message
+
+
+def canonical_placeholders(instruction: str, persona: dict[str, str]) -> str:
+    """The instruction with each known placeholder spelled exactly as its persona key (%EMAIL% -> %email%):
+    Stagehand replaces only exact, case-sensitive matches."""
+
+    def spell(match: re.Match[str]) -> str:
+        key = _persona_key(match.group(1), persona)
+        return f"%{key}%" if key is not None else match.group(0)
+
+    return PLACEHOLDER.sub(spell, instruction)
+
+
 def _data_lines(context: dict[str, Any]) -> str:
     search = context.get("search_defaults") or {}
     dates = context.get("dates") or {}
@@ -256,7 +315,7 @@ def _data_lines(context: dict[str, Any]) -> str:
         lines.append(
             f"- Dates: depart / check-in {_day(dates.get('depart'))}, return / check-out {_day(dates.get('return'))}"
         )
-    typed = [f"%{key}%" for key in persona if key not in CHOSEN_PERSONA_FIELDS]
+    typed = typed_placeholders(persona)
     chosen = [f"{key}={persona[key]}" for key in persona if key in CHOSEN_PERSONA_FIELDS]
     lines.append(f"- Shopper (typed): {', '.join(typed)}")
     lines.append("- Delivery address type: residential (choose Residential / Home, never Business, if asked)")
@@ -417,12 +476,37 @@ def _filled_value(control: dict[str, Any]) -> str:
     return ""
 
 
+def _field_name(control: dict[str, Any]) -> str:
+    return str(control.get("label") or "").split(" | ")[0].strip()[:40] or _control_name(control)
+
+
 def _masked(value: str, persona: dict[str, str]) -> str:
     """Shopper details stay placeholders in the prompt, as they are when typed."""
     for key, secret in persona.items():
         if key not in CHOSEN_PERSONA_FIELDS and secret and str(secret).strip() and str(secret).strip() in value:
             value = value.replace(str(secret).strip(), f"%{key}%")
     return value
+
+
+def _filled_lines(controls: Sequence[dict[str, Any]], persona: dict[str, str]) -> list[str]:
+    """The fields already showing a value, and apart from them the fields holding literal %name% text.
+
+    A raw value holding %name% was typed literally (a placeholder Stagehand did not replace): it is garbage, not a
+    value. The check reads the raw value, before masking, which turns a real email into %email% on purpose."""
+    values = [(_field_name(c), v) for c in controls if (v := _filled_value(c))]
+    garbage = list(dict.fromkeys(f"'{name}' = '{v[:40]}'" for name, v in values if PLACEHOLDER.search(v)))
+    filled = list(dict.fromkeys(
+        f"'{name}' = '{_masked(v, persona)[:40]}'" for name, v in values if not PLACEHOLDER.search(v)
+    ))  # fmt: skip
+    lines = []
+    if garbage:
+        lines.append(
+            f"- Fields holding placeholder text, not a real value (clear and refill): {'; '.join(garbage[:6])}"
+        )
+    if filled:
+        more = f" (+{len(filled) - 8} more)" if len(filled) > 8 else ""
+        lines.append(f"- Fields already showing a value (keep them): {'; '.join(filled[:8])}{more}")
+    return lines
 
 
 def _unavailable_lines(controls: Sequence[dict[str, Any]], choose_options: bool) -> list[str]:
@@ -507,10 +591,6 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: 
     ]  # fmt: skip
     prompting = [c for c in controls if _shows_prompt(c) and c not in empty_required]
     in_dialog = [c for c in controls if c.get("in_dialog")]
-    filled = list(dict.fromkeys(
-        f"'{str(c.get('label') or '').split(' | ')[0].strip()[:40] or _control_name(c)}' = '{_masked(v, persona)[:40]}'"
-        for c in controls if (v := _filled_value(c))
-    ))  # fmt: skip
     submits = [c for c in controls if _is_button(c) and not c.get("disabled") and SUBMIT_TEXT.search(_control_name(c))]
     lines = []
     if empty_required:
@@ -521,9 +601,7 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: 
         lines.append(f"- Open suggestions (pick one to set the field): {_names(suggestions, 3)}")
     if prompting:
         lines.append(f"- Fields still showing a prompt, not a value (unfilled): {_names(prompting, 6)}")
-    if filled:
-        more = f" (+{len(filled) - 8} more)" if len(filled) > 8 else ""
-        lines.append(f"- Fields already showing a value (keep them): {'; '.join(filled[:8])}{more}")
+    lines.extend(_filled_lines(controls, persona))
     if submits:
         lines.append(f"- Submit-like buttons available: {_names(submits, 4)}")
     if disabled_buttons:
@@ -559,10 +637,12 @@ def _decision_prompt(observed: Observation, history: Sequence[str], context: dic
 
 
 def persona_variables(instruction: str | None, persona: dict[str, str]) -> dict[str, str]:
-    """The %name% placeholders an instruction uses, with their values (substituted by Stagehand, never prompted)."""
+    """The %name% placeholders an instruction uses (any case), keyed by their persona key, with their values
+    (substituted by Stagehand, never prompted)."""
     if not instruction:
         return {}
-    return {key: value for key, value in persona.items() if f"%{key}%" in instruction}
+    used = {key for m in PLACEHOLDER.finditer(instruction) if (key := _persona_key(m.group(1), persona)) is not None}
+    return {key: value for key, value in persona.items() if key in used}
 
 
 # A label the instruction quotes: 'Continue' or "Add to cart". The opening quote must start a word and the closing

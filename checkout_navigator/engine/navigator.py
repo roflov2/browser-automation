@@ -33,6 +33,7 @@ from checkout_navigator.engine.cdp_guard import (
     CheckoutReachedInterrupt,
     LoginWallBlocked,
     Observation,
+    UnknownPlaceholder,
     cdp_act,
     cdp_observe,
     compute_dom_hash,
@@ -47,9 +48,12 @@ from checkout_navigator.engine.cdp_guard import (
 from checkout_navigator.engine.classifier import (
     TYPE_VERB,
     NextAction,
+    canonical_placeholders,
     determine_next_step,
     is_at_checkout,
     persona_variables,
+    unknown_placeholder_message,
+    unknown_placeholders,
 )
 
 log = logging.getLogger(__name__)
@@ -144,7 +148,12 @@ def _types_literal(instruction: str, target: Any) -> bool:
 async def do_step(stagehand: Any, page: Any, decision: NextAction, context: dict[str, Any]) -> bool:
     """Run the model's one safety-checked action. True if it did something."""
     instruction = decision.instruction or "Click the primary button that continues to the next step"
-    variables = persona_variables(instruction, context.get("persona") or {})
+    persona: dict[str, str] = context.get("persona") or {}
+    if unknown := unknown_placeholders(instruction, persona):
+        # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
+        raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
+    instruction = canonical_placeholders(instruction, persona)  # %EMAIL% -> %email%: Stagehand matches exact case
+    variables = persona_variables(instruction, persona)
     outcome = await cdp_act(
         stagehand, page, instruction,
         # An observed element's arguments are whatever the generic observe() guessed, not the text this instruction
@@ -220,6 +229,10 @@ async def _act(
                      history=history, entry=entry)  # fmt: skip
     except LoginWallBlocked as blocked:
         return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
+    except UnknownPlaceholder as refused:
+        log.info("  Refused: %s", refused)
+        history.append(f"step {step}: {decision.instruction} refused: {refused}")
+        return None
     except ActionRefused as refused:
         log.info("  Refused: %s", refused)
         history.append(f"step {step}: {decision.instruction} refused ({refused}); choose a different element")
