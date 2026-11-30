@@ -122,11 +122,15 @@ ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
 }
 
 # observe() for a store: its product cards (deal tiles elsewhere) and category links come before the search
-# box, since browsing is preferred over searching.
+# box, since browsing is preferred over searching. A checkout form comes before the product cards, so that on a
+# cart or checkout page the bag's line items (which look like product cards) do not crowd its fields out.
 OBSERVE_RETAIL = (
     f"{OBSERVE_LEAD}"
+    "Then, if the page shows a checkout, shipping, delivery or contact form, EVERY field of that form that is still "
+    "empty, and its submit button. "
     "Then product cards or product links that show a name and a price (in grids, carousels, search results), up "
-    "to 5, cheapest first. Then up to 3 category or 'Shop now' links in the page body. Then the site's search box "
+    "to 5, cheapest first; not the items already in the bag or cart. Then up to 3 category or 'Shop now' links in "
+    "the page body. Then the site's search box "
     "and its submit button. "
     f"{OBSERVE_CTA}{OBSERVE_LEAVE_OUT}promotional banners. {OBSERVE_LIMIT}"
 )

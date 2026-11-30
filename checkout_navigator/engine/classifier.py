@@ -194,7 +194,8 @@ DECISION_PROMPT = (
     "Close cookie banners and popups that are in the way first. Fill required fields one at a time; a disabled "
     "Continue button usually means a required field or choice is still empty. After typing into an address, "
     "postcode or other lookup field, the next step is clicking the first matching suggestion in the list that "
-    "appears; the field is not set until a suggestion is chosen.\n"
+    "appears; the field is not set until a suggestion is chosen. Type and pick in separate steps, never in one "
+    "instruction: each instruction does exactly one thing (one click, one field typed, or one option chosen).\n"
     "Be decisive: every step must change the form or move to the next page; never open a menu or tab just to look.\n\n"
     "Test data to use:\n{data}\n"
     "Shopper details (the delivery address too) are typed as placeholders and substituted later: write them "
@@ -279,7 +280,7 @@ def _shows_prompt(control: dict[str, Any]) -> bool:
         return False
     shown = str(control.get("text") or control.get("value") or "").strip()
     if control.get("tag") in FIELD_TAGS and not shown:
-        return False  # an empty input is covered by the required check, and its label is not a prompt
+        return False  # empty inputs are reported as empty (required or not), and their label is not a prompt
     return bool(PROMPT_TEXT.search(shown))
 
 
@@ -294,6 +295,24 @@ def _names(controls: Sequence[dict[str, Any]], limit: int) -> str:
 
 
 SUBMIT_TEXT = re.compile(r"\b(?:search|find|continue|next|submit|go)\b", re.IGNORECASE)
+# Inputs that are not part of the form being filled in (site search, newsletter, codes), or must never be typed.
+NOT_FORM_FIELD = re.compile(
+    r"search|newsletter|subscribe|promo|coupon|voucher|gift\s*card|discount|referral|card\s*number|cvv|cvc|expir"
+    r"|security\s*code|quantity|\bqty\b",
+    re.IGNORECASE,
+)
+# Disabled buttons that say nothing about a form: carousel and scroller arrows.
+NOT_FORM_BUTTON = re.compile(r"slide|carousel|\bprev(?:ious)?\b|arrow|scroll", re.IGNORECASE)
+TEXT_FIELD_SKIP_TYPES = ("checkbox", "radio", "submit", "button", "reset", "image", "hidden", "search", "password")
+
+
+def _is_empty_text_field(control: dict[str, Any]) -> bool:
+    """A visible, enabled, empty text-like input that belongs to the form on the page (not search, codes, card)."""
+    if control.get("tag") not in ("input", "textarea") or control.get("disabled"):
+        return False
+    if str(control.get("type") or "").lower() in TEXT_FIELD_SKIP_TYPES or str(control.get("value") or "").strip():
+        return False
+    return not NOT_FORM_FIELD.search(f"{control.get('label') or ''} {control.get('text') or ''}")
 
 
 def _is_button(control: dict[str, Any]) -> bool:
@@ -344,7 +363,18 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None) -> st
         c for c in controls
         if c.get("disabled") and (c.get("tag") == "button" or c.get("role") == "button" or c.get("type") == "submit")
     ]  # fmt: skip
-    selected = [c for c in controls if c.get("checked") and _is_choice(c)]
+    # Empty fields that carry no required attribute (validation done in script) count once a form button is
+    # disabled: that is the sign the form is unfinished, and it keeps homepage search / newsletter boxes out.
+    form_blocked = any(
+        not NOT_FORM_BUTTON.search(f"{_control_name(c)} {c.get('label') or ''}") for c in disabled_buttons
+    )
+    empty_fields = [c for c in controls if form_blocked and _is_empty_text_field(c) and c not in empty_required]
+    # The options of an open suggestion / autocomplete list (outside a dialog): something to pick, not a selection.
+    # The highlighted one carries aria-selected, so it must not read as 'Already selected'.
+    suggestions = [
+        c for c in controls if c.get("role") == "option" and not c.get("in_dialog") and not c.get("disabled")
+    ]
+    selected = [c for c in controls if c.get("checked") and _is_choice(c) and c not in suggestions]
     prompting = [c for c in controls if _shows_prompt(c) and c not in empty_required]
     in_dialog = [c for c in controls if c.get("in_dialog")]
     filled = list(dict.fromkeys(
@@ -355,6 +385,10 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None) -> st
     lines = []
     if empty_required:
         lines.append(f"- Required but still empty: {_names(empty_required, 8)}")
+    if empty_fields:
+        lines.append(f"- Empty fields (a disabled button below likely needs them): {_names(empty_fields, 8)}")
+    if suggestions:
+        lines.append(f"- Open suggestions (pick one to set the field): {_names(suggestions, 3)}")
     if prompting:
         lines.append(f"- Fields still showing a prompt, not a value (unfilled): {_names(prompting, 6)}")
     if filled:

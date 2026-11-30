@@ -482,7 +482,8 @@ JS_SCAN = r"""(() => {
 # the form clause and the leave-out list (`observe_instruction` in archetype.py, beside the other per-archetype text).
 OBSERVE_LEAD = (
     "Find the elements a shopper would interact with next to move this purchase or booking towards checkout. "
-    "First, the close/accept/dismiss button of any cookie banner, popup or modal covering the page. "
+    "First, the close/accept/dismiss button of any cookie banner, popup or modal covering the page. Then the "
+    "options of any open suggestion or autocomplete list under a field (the first matching one first). "
 )
 OBSERVE_FORM = (
     "Then, if the page has a main search or booking form (from/to, destination, dates, guests, passengers, "
