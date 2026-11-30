@@ -17,7 +17,8 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator
+from collections import deque
+from collections.abc import AsyncIterator, Callable
 from typing import Any, Protocol
 
 from checkout_navigator.config import AzureConfig, ConfigError
@@ -31,7 +32,9 @@ MAX_ATTEMPTS = 4  # one call plus three retries on a throttle (429), a server er
 MAX_WAIT_SECONDS = 60.0
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 RETRY_ERRORS = {"APIConnectionError", "APITimeoutError"}  # by name: openai is an optional import
-LOW_QUOTA_SHARE = 0.1  # report when less than this share of the per-minute token or request limit is left
+WINDOW_SECONDS = 60.0  # Azure's rate limits are per minute
+CHARS_PER_TOKEN = 4  # rough prompt-size estimate, used only until the reply reports the real count
+DEFAULT_REPLY_TOKENS = 1_000  # what a reply is assumed to cost before it arrives (Azure also counts max_tokens)
 MAX_REPORTED_ERRORS = 5  # schema errors quoted back to the model when it is asked again
 REASK_HINT = (
     "Reply again with JSON that matches the schema exactly: no keys the schema does not list, booleans must be "
@@ -329,26 +332,6 @@ def _int_header(headers: Any, name: str) -> int | None:
         return None
 
 
-def quota(headers: Any) -> str:
-    """What the deployment's rate-limit headers say is left this minute, e.g. 'tokens 1,200/30,000, requests 4/50'."""
-    parts = []
-    for kind in ("tokens", "requests"):
-        left = _int_header(headers, f"x-ratelimit-remaining-{kind}")
-        limit = _int_header(headers, f"x-ratelimit-limit-{kind}")
-        if left is not None:
-            parts.append(f"{kind} {left:,}/{limit:,}" if limit else f"{kind} {left:,}")
-    return f"left this minute: {', '.join(parts)}" if parts else "no rate-limit headers"
-
-
-def quota_is_low(headers: Any) -> bool:
-    for kind in ("tokens", "requests"):
-        left = _int_header(headers, f"x-ratelimit-remaining-{kind}")
-        limit = _int_header(headers, f"x-ratelimit-limit-{kind}")
-        if left is not None and limit and left < limit * LOW_QUOTA_SHARE:
-            return True
-    return False
-
-
 def retry_after(headers: Any) -> float | None:
     """How long the endpoint asked us to wait, in seconds (Azure sends retry-after-ms and/or retry-after)."""
     milliseconds = _header(headers, "retry-after-ms")
@@ -375,27 +358,112 @@ def endpoint_message(error: BaseException) -> str:
     return str(error) or type(error).__name__
 
 
+def estimate_tokens(messages: list[dict[str, Any]], options: dict[str, Any]) -> int:
+    """A request's likely token cost, before it is sent: the prompt's size plus room for the reply."""
+    prompt = len(json.dumps(messages, default=str)) + len(json.dumps(options.get("response_format", ""), default=str))
+    return prompt // CHARS_PER_TOKEN + int(options.get("max_tokens") or DEFAULT_REPLY_TOKENS)
+
+
+class RateLimiter:
+    """Keeps calls under the deployment's per-minute token and request limits, over a rolling 60-second window.
+
+    `acquire` waits until a call of the estimated size fits, then books it; `settle` swaps the estimate for the
+    tokens the reply reports. A limit of 0 is not paced. A single call bigger than the token limit is let through
+    once the window is empty, so it is never blocked forever.
+    """
+
+    def __init__(
+        self,
+        tokens_per_minute: int,
+        requests_per_minute: int,
+        sleep: Any = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.tokens_per_minute = tokens_per_minute
+        self.requests_per_minute = requests_per_minute
+        self._sleep = sleep
+        self._clock = clock
+        self._booked: deque[list[float]] = deque()  # [time, tokens] per call in the window
+        self._lock = asyncio.Lock()
+        self.waited_seconds = 0.0
+
+    def _expire(self, now: float) -> None:
+        while self._booked and self._booked[0][0] <= now - WINDOW_SECONDS:
+            self._booked.popleft()
+
+    def _wait_for(self, tokens: int, now: float) -> float:
+        """Seconds until a call of `tokens` fits in the window (0 when it fits now)."""
+        waits = [0.0]
+        if self.requests_per_minute and len(self._booked) >= self.requests_per_minute:
+            oldest = self._booked[len(self._booked) - self.requests_per_minute]
+            waits.append(oldest[0] + WINDOW_SECONDS - now)
+        if self.tokens_per_minute and self._booked:
+            excess = sum(entry[1] for entry in self._booked) + tokens - self.tokens_per_minute
+            for entry in self._booked:  # oldest first: wait until enough of them have left the window
+                if excess <= 0:
+                    break
+                excess -= entry[1]
+                waits.append(entry[0] + WINDOW_SECONDS - now)
+        return max(waits)
+
+    async def acquire(self, tokens: int, call: int) -> list[float]:
+        async with self._lock:
+            while True:
+                now = self._clock()
+                self._expire(now)
+                wait = self._wait_for(tokens, now)
+                if wait <= 0:
+                    entry = [now, float(tokens)]
+                    self._booked.append(entry)
+                    return entry
+                used = int(sum(entry[1] for entry in self._booked))
+                counts = []
+                if self.tokens_per_minute:
+                    counts.append(f"{used:,}/{self.tokens_per_minute:,} tokens")
+                if self.requests_per_minute:
+                    counts.append(f"{len(self._booked)}/{self.requests_per_minute} requests")
+                log.info(
+                    f"  Azure OpenAI call {call}: pausing {wait:.1f}s to stay under the rate limit "
+                    f"({', '.join(counts)} in the last minute; this call ~{tokens:,} tokens)"
+                )
+                self.waited_seconds += wait
+                await self._sleep(wait + 0.05)
+
+    @staticmethod
+    def settle(entry: list[float], tokens: int | None) -> None:
+        if tokens is not None:
+            entry[1] = float(tokens)
+
+
 class AzureLLM:
     """The Stagehand LLM callback: one chat completion on the Azure deployment per Stagehand model request.
 
     Throttles (429), server errors and dropped connections are retried here rather than inside the OpenAI client
-    (which retries silently), so each one is printed with the endpoint's message and the quota it reports.
+    (which retries silently), so each one is printed with the endpoint's message. Before each attempt the call waits,
+    if it must, to stay under the deployment's per-minute token and request limits (`RateLimiter`).
+    Tokens are counted across every call of the session (`total_tokens`) and the total is logged with each call.
 
     A structured answer is checked against the request's schema before Stagehand sees it (Stagehand's own check
     ends the step on any mismatch). After the safe repairs, one that still does not fit is sent back to the model
     once, with the errors; the second answer is returned whatever it is, and Stagehand's check has the last word.
     """
 
-    def __init__(self, client: Any, deployment: str, sleep: Any = asyncio.sleep) -> None:
+    def __init__(
+        self, client: Any, deployment: str, sleep: Any = asyncio.sleep, limiter: RateLimiter | None = None
+    ) -> None:
         self.client = client
         self.deployment = deployment
         self._sleep = sleep
+        self.limiter = limiter
         self.calls = 0
+        self.total_tokens = 0
 
     async def _complete(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> Any:
         self.calls += 1
         call = self.calls
+        estimate = estimate_tokens(messages, options)
         for attempt in range(1, MAX_ATTEMPTS + 1):
+            booking = await self.limiter.acquire(estimate, call) if self.limiter else None
             started = time.monotonic()
             try:
                 raw = await self.client.chat.completions.with_raw_response.create(
@@ -415,7 +483,7 @@ class AzureLLM:
                 detail = (
                     f"Azure OpenAI call {call} failed after {time.monotonic() - started:.1f}s "
                     f"(attempt {attempt}/{MAX_ATTEMPTS}): {status or type(error).__name__} {endpoint_message(error)}"
-                    f" | {quota(headers)}" + (f" | request id {request_id}" if request_id else "")
+                    + (f" | request id {request_id}" if request_id else "")
                 )
                 if not retryable or attempt == MAX_ATTEMPTS:
                     log.warning(f"  {detail} | giving up")
@@ -425,14 +493,17 @@ class AzureLLM:
                 await self._sleep(wait)
                 continue
             response = raw.parse()
-            headers = raw.headers
             usage = getattr(response, "usage", None)
-            tokens = f"{usage.total_tokens:,} tokens" if usage is not None else "tokens unknown"
-            summary = f"Azure OpenAI call {call}: {time.monotonic() - started:.1f}s, {tokens} | {quota(headers)}"
-            if quota_is_low(headers):
-                log.warning(f"  {summary} (nearly out)")
-            else:
-                log.debug(f"  {summary}")
+            used = getattr(usage, "total_tokens", None) if usage is not None else None
+            if used is not None:
+                self.total_tokens += used
+            if booking is not None:
+                RateLimiter.settle(booking, used)
+            tokens = f"{used:,} tokens" if used is not None else "tokens unknown"
+            log.debug(
+                f"  Azure OpenAI call {call}: {time.monotonic() - started:.1f}s, {tokens}"
+                f" | {self.total_tokens:,} tokens over {call} calls so far"
+            )
             return response
         raise AssertionError("unreachable")
 
@@ -497,7 +568,13 @@ async def open_azure_llm(azure: AzureConfig) -> AsyncIterator[AzureLLM]:
                 "Could not get a Microsoft Entra ID token for Azure OpenAI. Sign in with `az login`, or set "
                 f"AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_CLIENT_SECRET for a service principal.\n{error}"
             ) from error
-        yield AzureLLM(client, deployment)
+        limiter = RateLimiter(azure.tokens_per_minute, azure.requests_per_minute)
+        llm = AzureLLM(client, deployment, limiter=limiter)
+        try:
+            yield llm
+        finally:
+            paused = f", {limiter.waited_seconds:.0f}s paused for the rate limit" if limiter.waited_seconds else ""
+            log.info(f"  Azure OpenAI: {llm.total_tokens:,} tokens over {llm.calls} calls{paused}")
     finally:
         await client.close()
         credential.close()
