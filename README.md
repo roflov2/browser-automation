@@ -74,7 +74,7 @@ On each step:
 | `DO_DISMISS_OVERLAY` | A cookie banner, promo popup, app banner or age gate is in the way | Clicks a known consent button, otherwise asks the model to close it, otherwise presses Escape |
 | `DO_LOCATION` | A delivery-address prompt, or a from/to, city or suburb search bar | Types the default address or search value (key by key if the type-ahead ignores a fill), then picks the first matching suggestion |
 | `DO_CALENDAR` | A date, departure/return or check-in/check-out picker | Fills native date inputs. Otherwise opens the picker, reads the month header, pages forward to today + 14 (and today + 17 for a return or check-out), clicks the days and confirms |
-| `DO_OPTIONS` | A required size, side, variant, fare, ticket tier or quantity | Picks the free, default or cheapest option (quantity 1), declines optional extras and insurance, and clicks the confirm button |
+| `DO_OPTIONS` | A required size, side, variant, fare, ticket tier or quantity | Picks the free, default or cheapest option (quantity 1, home delivery, never click and collect or store pickup), declines optional extras and insurance, and clicks the confirm button |
 | `DO_AUTH_OR_DETAILS` | A sign-in wall, a guest choice, or a contact, passenger or guest form | Takes "Continue as guest" if offered. Otherwise fills the placeholder shopper and submits. With no guest path, a headed interactive run pauses so you can sign in by hand |
 | `DO_ACT` | Nothing special blocks the page | One safety-checked action, e.g. "Click the 'Continue to seat selection' button" |
 
@@ -100,7 +100,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Step budget | 15 | `MAX_STEPS` |
 | Delivery address | `240 City Walk, Canberra ACT 2601` | `DEFAULT_ADDRESS` |
 | Search defaults | `CBR → SYD`, city `Sydney`, 1 guest | `SEARCH_ORIGIN`, `SEARCH_DESTINATION`, `SEARCH_CITY`, `SEARCH_GUESTS` |
-| Placeholder shopper | Alex Testbooking, `alex.testbooking@example.com`, `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
+| Placeholder shopper | Alex Testbooking, `roflov3@gmail.com`, `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
 | Model | `google/gemini-3.8-flash` | `NAVIGATOR_MODEL`, `GOOGLE_GENERATIVE_AI_API_KEY` or `MODEL_API_KEY` |
 | Azure OpenAI (replaces the model) | off | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_MANAGED_IDENTITY` |
 | Browser | headed, `.chrome-profile/`, no proxy | `HEADLESS`, `CHROME_PATH`, `CHROME_PROFILE_DIR`, `BROWSER_PROXY_SERVER`, `BROWSER_PROXY_BYPASS` |

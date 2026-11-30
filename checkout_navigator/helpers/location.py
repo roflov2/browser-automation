@@ -62,7 +62,9 @@ class LocationForm(BaseModel):
 
 FORM_QUESTION = (
     "Which location inputs block progress on this screen (a delivery address prompt, or a search bar with from/to, "
-    "destination or city fields)? List each visible one with its label and role. Do not interact with the page."
+    "destination or city fields)? List each visible one with its label and role. A 'choose a store' or pickup "
+    "location search for click and collect is not one of these: report the delivery address instead, or its "
+    "opener (e.g. a 'Delivery' tab). Do not interact with the page."
 )
 
 # The visible autocomplete suggestion that best matches the typed value: inside the list the focused field
@@ -200,7 +202,7 @@ async def handle_location(stagehand: Any, page: Any, context: dict[str, Any]) ->
         outcome = await try_cdp_act(
             stagehand, page,
             "In the open address dialog, click the button that confirms the address (e.g. 'Save', 'Done', 'Confirm "
-            "address', 'Deliver here', 'Continue'). If it asks for a building type or drop-off option instead, click "
+            "address', 'Deliver here', 'Continue'). If it offers delivery or click and collect / pickup, choose delivery. If it asks for a building type or drop-off option instead, click "
             "'Skip' or 'Not now', or choose the first option and save. Never edit or delete a saved address.",
             hints=hints, timeout_ms=timeout,
         )  # fmt: skip
