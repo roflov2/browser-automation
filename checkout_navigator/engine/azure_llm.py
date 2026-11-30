@@ -88,7 +88,10 @@ def _user_part(block: dict[str, Any]) -> dict[str, Any]:
     if block["type"] == "text":
         return {"type": "text", "text": block["text"]}
     if block["type"] == "image":
-        return {"type": "image_url", "image_url": {"url": f"data:{block['mime_type']};base64,{block['data']}"}}
+        # The only screenshot the navigator sends is the Step-0 landing-page classification, which reads layout
+        # (hero search bars, product grids, address inputs): low detail is enough and costs a fixed ~85 tokens.
+        url = f"data:{block['mime_type']};base64,{block['data']}"
+        return {"type": "image_url", "image_url": {"url": url, "detail": "low"}}
     raise UnsupportedRequest(f"Azure adapter does not translate {block['type']!r} content (Stagehand agent mode)")
 
 

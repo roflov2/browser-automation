@@ -137,12 +137,12 @@ class NextActionModel(BaseModel):
 
     route: Route = Field(
         description="DO_DISMISS_OVERLAY: a cookie banner, promo/newsletter popup, app banner, region selector or age "
-        "gate covers or blocks the page. DO_LOCATION: a delivery-address modal or prompt, OR a landing-page search "
-        "bar (origin/destination, city/destination, suburb) must be filled before products, fares or listings are "
-        "shown. DO_CALENDAR: a date, departure/return or check-in/check-out picker must be filled. DO_OPTIONS: a "
-        "required choice (size, side, variant, fare bundle, ticket tier, add-on decline, insurance yes/no) blocks "
-        "progress. DO_AUTH_OR_DETAILS: a sign-in wall, a 'continue as guest' choice, or a required contact / "
-        "passenger / guest details form. DO_ACT: none of these; one plain action (usually a click) moves on."
+        "gate covers or blocks the page. DO_LOCATION: an empty delivery-address / postcode / store prompt, or an "
+        "empty origin / destination / city / suburb field of a search form. DO_CALENDAR: an empty date, "
+        "departure / return or check-in / check-out field or picker. DO_OPTIONS: a required choice (size, "
+        "variant, quantity, time slot, fare bundle, ticket tier, plan, add-on decline, insurance yes/no). "
+        "DO_AUTH_OR_DETAILS: a sign-in wall, a 'continue as guest' choice, or a required contact / passenger / "
+        "guest details form. DO_ACT: none of these; one plain action (usually a click) moves on."
     )
     target_index: int | None = Field(
         default=None,
@@ -176,19 +176,34 @@ DECISION_PROMPT = (
     "GOAL: move this purchase or booking flow forward until the PAYMENT step is showing (card/payment details "
     "requested), choosing the cheapest/default option at every choice, as a guest, with no optional extras. "
     "We stop as soon as the payment step shows, so never choose to pay, place, submit or confirm the order.\n"
-    "If the store or listing page shows products, pick the first available reasonably priced item and add one "
-    "to the cart; then go to the cart and checkout. On a search results page pick the first/cheapest bookable "
-    "result.\n"
+    "{strategy}"
     "Choose the single next step. Prefer a helper route whenever its widget is what blocks progress; use DO_ACT "
     "only for one plain click.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Observed elements (use their [index] as target_index):\n{elements}\n\n"
     "Recent steps (do not repeat one that changed nothing):\n{history}"
 )
+# Without a Step-0 archetype the loop still needs a default plan.
+GENERIC_STRATEGY = (
+    "If the page shows products, pick the first available reasonably priced item and add one to the cart, then "
+    "go to the cart and checkout. On a search results page pick the first / cheapest bookable result."
+)
+STRATEGY_NOTE = (
+    "NOTE: treat the strategy above as an initial prior from the landing page. If the current page shows a "
+    "different gate (a location modal, a date picker, a login prompt, a required option), handle what the page "
+    "shows first."
+)
 
 
-def _decision_prompt(observed: Observation, history: Sequence[str]) -> str:
+def _strategy_block(strategy: str) -> str:
+    if not strategy:
+        return f"{GENERIC_STRATEGY}\n"
+    return f"{strategy}\n{STRATEGY_NOTE}\n"
+
+
+def _decision_prompt(observed: Observation, history: Sequence[str], strategy: str = "") -> str:
     return DECISION_PROMPT.format(
+        strategy=_strategy_block(strategy),
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
         overlay=bool(observed.dom.get("overlay")),
@@ -198,10 +213,17 @@ def _decision_prompt(observed: Observation, history: Sequence[str]) -> str:
 
 
 async def determine_next_step(
-    stagehand: Any, observed_elements: Observation, history: Sequence[str] = (), timeout_ms: int = 90_000
+    stagehand: Any,
+    observed_elements: Observation,
+    history: Sequence[str] = (),
+    timeout_ms: int = 90_000,
+    strategy: str = "",
 ) -> NextAction:
-    """One extract() call that returns the route (and, for DO_ACT, the exact instruction and target)."""
-    prompt = _decision_prompt(observed_elements, history)
+    """One extract() call that returns the route (and, for DO_ACT, the exact instruction and target).
+
+    `strategy` is the Step-0 archetype's text (see `archetype.py`); it biases the choice but the page overrides it.
+    """
+    prompt = _decision_prompt(observed_elements, history, strategy)
     try:
         result = await with_frame_retry(
             lambda: stagehand.extract(prompt, NextActionModel, timeout=timeout_ms), "decide next step"

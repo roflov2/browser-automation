@@ -2,7 +2,7 @@
 
 A site-agnostic [Stagehand](https://docs.stagehand.dev) (v4, Python) navigator. From any starting URL (a shop, a store page, an event, a travel or accommodation search) it walks the purchase or booking funnel and **stops at the payment wall**. It does not read prices, never fills in payment details and never submits an order.
 
-Every website goes through the same loop and the same generic helpers. There is no per-site code. The only per-site input is optional timing and never-click data in `checkout_navigator/site_hints.yaml`.
+Every website goes through the same loop and the same generic helpers. There is no per-site code. Before the loop, a Step-0 vision call classifies the landing page into one of five entry archetypes, and that archetype's strategy steers every routing decision (see [Step 0](#step-0-landing-page-archetype)). The only per-site input is optional data in `checkout_navigator/site_hints.yaml`.
 
 ## Setup
 
@@ -34,7 +34,7 @@ python -m checkout_navigator.run --url ...          # same thing; `checkout-navi
 It prints one JSON status dictionary and exits with 0 for `DONE` and 1 for anything else:
 
 ```json
-{"status": "DONE", "steps": 7, "url": "https://.../checkout", "history": ["step 0: DO_DISMISS_OVERLAY ... -> ok", "..."]}
+{"status": "DONE", "steps": 7, "url": "https://.../checkout", "archetype": "CATALOG_RETAIL", "archetype_reasoning": "Product grid with prices and a Shop now hero", "history": ["step 0: DO_DISMISS_OVERLAY ... -> ok", "..."]}
 ```
 
 | Status | Meaning |
@@ -47,6 +47,9 @@ It prints one JSON status dictionary and exits with 0 for `DONE` and 1 for anyth
 ## How it works
 
 ```
+goto ─► Step 0: screenshot ─► classify archetype (overlay? dismiss, classify again) ─► bind strategy
+               │
+               ▼
 observe ─► Are we at checkout? ── yes ─► DONE
                │ no
                ▼
@@ -66,7 +69,7 @@ On each step:
 1. **Observe.** Stagehand's `observe()` lists the elements that matter (buttons, empty fields, pickers, popups), and one in-page script reads every visible control.
 2. **Are we at checkout?** This check needs no model call. It counts as checkout when there is a payment-provider frame (Stripe, PayPal, Adyen, Braintree, Afterpay, Klarna and others) alongside a payment button. It also counts when at least two signals are present: card number, expiry, CVV or billing-postcode fields, or "Place order", "Pay now", "Complete purchase", "Pay with card" or "Submit payment" buttons. Frames are read from the parent page, so cross-origin payment frames count.
 3. **Stuck?** If the URL and the page's controls (text, values, checked states, open dialogs) are both unchanged since the last step, the last action did nothing. The navigator scrolls to reveal off-screen buttons and sticky footers, clears any overlay, and loops.
-4. **What next?** One structured `extract()` call picks a route. For a plain action it also gives the exact atomic instruction and, where it can, the observed element to act on, so the act needs no second model call.
+4. **What next?** One structured `extract()` call picks a route, with the Step-0 strategy prepended to its prompt. For a plain action it also gives the exact atomic instruction and, where it can, the observed element to act on, so the act needs no second model call.
 5. **Do it**, then loop.
 
 | Route | When | What the helper does |
@@ -77,6 +80,25 @@ On each step:
 | `DO_OPTIONS` | A required size, side, variant, fare, ticket tier or quantity | Picks the free, default or cheapest option (quantity 1), declines optional extras and insurance, and clicks the confirm button |
 | `DO_AUTH_OR_DETAILS` | A sign-in wall, a guest choice, or a contact, passenger or guest form | Takes "Continue as guest" if offered. Otherwise fills the placeholder shopper and submits. With no guest path, a headed interactive run pauses so you can sign in by hand |
 | `DO_ACT` | Nothing special blocks the page | One safety-checked action, e.g. "Click the 'Continue to seat selection' button" |
+
+### Step 0: landing-page archetype
+
+What sits between the landing page and payment depends less on what a site sells than on its first gate. So before the loop, `checkout_navigator/engine/archetype.py` makes one structured `extract()` call with the viewport screenshot attached and picks one of five entry archetypes:
+
+| Archetype | What the landing page shows | Strategy bound to the routing prompt |
+| --- | --- | --- |
+| `CATALOG_RETAIL` | Product grid, "Shop now" hero, category nav, prices on cards | Open an in-stock product, satisfy required variants (`DO_OPTIONS`), add to cart, guest checkout. If Add to cart does nothing, look for an unselected option instead of clicking again |
+| `LOCATION_DELIVERY` | Address or postcode bar, Delivery / Pickup toggle, store finder | Resolve the address or store first (`DO_LOCATION`), then add items, meet any minimum spend, pick the first time slot |
+| `DATE_BOOKING` | Origin / destination, check-in / check-out, guest counters, "Search flights / stays / cars" | Fill the search form first (`DO_LOCATION`, then `DO_CALENDAR`), pick the base fare or room, skip upsells, enter passenger / guest details |
+| `EVENT_TICKETING` | Event cards with venues and dates, "Get tickets", seat-map previews | Open an event, use "Best available" or a ticket tier with quantity 1 instead of the seat map, free delivery method, contact details |
+| `SUBSCRIPTION_OR_GATED` | Plan or pricing tiers, "Start free trial", a full-screen login gate | Choose the lowest plan or default box (`DO_OPTIONS`); expect an email or sign-in gate (`DO_AUTH_OR_DETAILS`) before payment |
+
+- **Overlays.** If the model reports a cookie wall, age gate or similar covering the page, the overlay helper clears it and the page is classified once more.
+- **A prior, not a rule.** The routing prompt says the live page wins: a postcode modal on a retail site still goes to `DO_LOCATION`. The strategy never goes into `observe()` or into the helpers' own act() calls.
+- **Pinning.** A domain entry in `site_hints.yaml` with `archetype: DATE_BOOKING` (any of the five) skips the call.
+- **Failure.** If the call fails, the run carries on with the generic "pick a product, add to cart, check out" default, as before.
+- **Telemetry.** The log line `Step 0: <url> | archetype <X> | <reasoning>` and the `archetype` / `archetype_reasoning` keys in the result let you audit misclassifications.
+- **Cost.** One extra model call per run. With Azure OpenAI the screenshot is sent at `detail: low` (about 85 image tokens). Stagehand has no such setting for other providers, which get the viewport at normal resolution.
 
 ## Safety
 
@@ -109,7 +131,7 @@ Typed shopper details reach the page as Stagehand `%name%` variables, so they ar
 
 ### Site hints
 
-`checkout_navigator/site_hints.yaml` holds data, not code. Its `default` block sets the waits (page hydration, post-action settle, virtual-queue limit), the common consent-tool "accept" selectors, and the default never-click words. To tune one site, add an entry keyed by its domain (it also covers that domain's subdomains) with any of `hydration_wait_s`, `settle_ms`, `queue_wait_s`, `dismiss_selectors`, `never_click` or `overlay_hint`. None ship by default.
+`checkout_navigator/site_hints.yaml` holds data, not code. Its `default` block sets the waits (page hydration, post-action settle, virtual-queue limit), the common consent-tool "accept" selectors, and the default never-click words. To tune one site, add an entry keyed by its domain (it also covers that domain's subdomains) with any of `hydration_wait_s`, `settle_ms`, `queue_wait_s`, `dismiss_selectors`, `never_click`, `overlay_hint` or `archetype` (pins the Step-0 archetype). None ship by default.
 
 ### Azure OpenAI
 
@@ -143,6 +165,7 @@ checkout_navigator/
 ├── run.py                  # CLI: parse --url, open the session, run the loop, print the status
 ├── engine/
 │   ├── navigator.py        # the loop: Are we at checkout? -> what next? -> do
+│   ├── archetype.py        # Step 0: landing-page archetype (one vision call) and its strategy prompts
 │   ├── classifier.py       # is_at_checkout (no model call) and determine_next_step (one model call)
 │   ├── cdp_guard.py        # frame retries, waits, profile-lock cleanup, DOM hashing, cdp_act and the payment brake
 │   └── azure_llm.py        # Azure OpenAI as Stagehand's LLM callback
