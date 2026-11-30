@@ -23,6 +23,9 @@ if __package__ in (None, ""):  # run as a script: make the package importable
 from checkout_navigator.config import load_config
 from checkout_navigator.engine.cdp_guard import load_site_hints, open_session
 from checkout_navigator.engine.navigator import reach_checkout
+from checkout_navigator.run_log import DEFAULT_LOG_DIR, RunLog
+
+log = logging.getLogger(__name__)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -32,7 +35,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--headless", action="store_true", default=None, help="Run Chrome without a window")
     parser.add_argument("--profile-dir", type=Path, default=None, help="Persistent Chrome userDataDir")
     parser.add_argument("--address", default=None, help="Delivery address to use (default: the Canberra address)")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Debug logging")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Debug logging on the console too")
+    parser.add_argument(
+        "--log-dir", type=Path, default=DEFAULT_LOG_DIR, help="Where each run's folder (<site>/<timestamp>/) is written"
+    )
     return parser.parse_args(argv)
 
 
@@ -45,10 +51,17 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         user_data_dir=args.profile_dir,
     )
     if config.llm.azure is None and not config.llm.api_key:
-        logging.getLogger(__name__).warning(
+        log.warning(
             "No model API key found (MODEL_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY / ANTHROPIC_API_KEY); "
             "Stagehand will rely on its own environment lookup"
         )
+    llm = config.llm
+    model = f"Azure deployment {llm.azure.deployment} ({llm.azure.endpoint})" if llm.azure else llm.model
+    log.info("Run: %s", url)
+    log.info(
+        "  model %s | max steps %d | %s", model, config.max_steps, "headless" if config.browser.headless else "headed"
+    )
+    log.debug("  profile %s | address %s", config.browser.user_data_dir, config.default_address)
     context = config.context(load_site_hints(url))
     async with open_session(config) as (stagehand, page):
         try:
@@ -62,7 +75,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def error_result(url: str, error: BaseException) -> dict[str, Any]:
-    logging.getLogger(__name__).debug("Run failed", exc_info=error)
+    log.error("Run failed: %s: %s", type(error).__name__, error)
+    log.debug("Traceback", exc_info=error)
     return {"status": "ERROR", "url": url, "error": f"{type(error).__name__}: {error}"}
 
 
@@ -82,13 +96,14 @@ async def token_usage(stagehand: Any) -> dict[str, int] | None:
             "total": prompt + completion,
         }
     except Exception as error:  # noqa: BLE001 - the count is a nice-to-have; never let it replace the run's result
-        logging.getLogger(__name__).debug("Could not read Stagehand metrics: %s", error)
+        log.debug("Could not read Stagehand metrics: %s", error)
         return None
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(message)s")
+    run_log = RunLog(args.url, verbose=args.verbose, log_dir=args.log_dir)
+    log.info("Logging to %s", run_log.directory)
     result: dict[str, Any]
     try:
         result = asyncio.run(main_async(args))
@@ -97,8 +112,12 @@ def main(argv: list[str] | None = None) -> None:
     except Exception as error:  # noqa: BLE001 - any failure becomes the ERROR status
         result = error_result(args.url, error)
     print(json.dumps(result, indent=2, default=str))
+    summary = f"Finished: {result.get('status')} after {result.get('steps', '?')} steps in {run_log.elapsed():.0f}s"
     if tokens := result.get("tokens"):
-        print(f"Tokens: {tokens['total']:,} ({tokens['input']:,} in, {tokens['output']:,} out)", file=sys.stderr)
+        summary += f" | tokens {tokens['total']:,} ({tokens['input']:,} in, {tokens['output']:,} out)"
+    log.info(summary)
+    log.info("Log: %s", run_log.path)
+    run_log.close(result)
     sys.exit(0 if result.get("status") == "DONE" else 1)
 
 
