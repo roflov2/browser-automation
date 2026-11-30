@@ -52,6 +52,7 @@ from checkout_navigator.engine.classifier import (
     determine_next_step,
     is_at_checkout,
     persona_variables,
+    typed_text,
     unknown_placeholder_message,
     unknown_placeholders,
 )
@@ -138,11 +139,29 @@ async def recover_from_stagnation(page: Any, hints: dict[str, Any] | None = None
     log.info("  Stagnation: scrolled down")
 
 
-def _types_literal(instruction: str, target: Any) -> bool:
-    """A typing instruction (no placeholder) aimed at an observed fill / type element, whose own arguments would
-    drop the instruction's text."""
-    method = str(getattr(target, "method", "") or "").lower() if target is not None else ""
-    return method in ("fill", "type") and bool(TYPE_VERB.search(instruction))
+FILL_METHODS = ("fill", "type")
+
+
+def typing_action(instruction: str, target: Any) -> Any:
+    """The observed field, set to type what the instruction types, so `cdp_act` needs no resolving observe() (a
+    second model call with the whole accessibility snapshot). None when the instruction is not a typing step, the
+    target is not a fill / type element, or the text cannot be read from the instruction: then cdp_act resolves the
+    element from the instruction as before.
+
+    A placeholder stays a placeholder (["%address%"]): Stagehand 4.4 replaces it from `variables` when it acts on a
+    given action (takeDeterministicAction), with no model call, so the value still never reaches a prompt. Literal
+    text is taken from the instruction's quotes.
+    """
+    if target is None or str(getattr(target, "method", "") or "").lower() not in FILL_METHODS:
+        return None
+    if not TYPE_VERB.search(instruction) or (text := typed_text(instruction)) is None:
+        return None
+    update = {"method": "fill", "arguments": [text]}
+    if hasattr(target, "model_copy"):
+        return target.model_copy(update=update)
+    if isinstance(target, dict):
+        return {**target, **update}
+    return None
 
 
 async def do_step(stagehand: Any, page: Any, decision: NextAction, context: dict[str, Any]) -> bool:
@@ -154,12 +173,16 @@ async def do_step(stagehand: Any, page: Any, decision: NextAction, context: dict
         raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
     instruction = canonical_placeholders(instruction, persona)  # %EMAIL% -> %email%: Stagehand matches exact case
     variables = persona_variables(instruction, persona)
+    action = decision.target
+    if TYPE_VERB.search(instruction):
+        # An observed element's arguments are whatever the generic observe() guessed, not the text this instruction
+        # types: set them from the instruction, or (when that cannot be done) let cdp_act resolve the element afresh.
+        action = typing_action(instruction, decision.target)
+    elif variables:
+        action = None
     outcome = await cdp_act(
         stagehand, page, instruction,
-        # An observed element's arguments are whatever the generic observe() guessed, not the text this instruction
-        # types: placeholders and literal text both need a fresh resolve from the full instruction.
-        action=None if variables or _types_literal(instruction, decision.target) else decision.target,
-        variables=variables or None, hints=context.get("hints") or {},
+        action=action, variables=variables or None, hints=context.get("hints") or {},
         timeout_ms=int(context.get("llm_timeout_ms") or 90_000),
     )  # fmt: skip
     return outcome.success
