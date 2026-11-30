@@ -102,7 +102,7 @@ PAYMENT_FIELD = re.compile(
     r"|\bmm\s*/\s*yy\b|cc-(number|exp|csc|name)",
     re.IGNORECASE,
 )
-# Wording in which the model or a helper tells us what NOT to do; stripped before the keyword check so that a
+# Wording in which the model tells us what NOT to do; stripped before the keyword check so that a
 # sentence like "Click Continue (do not click Place Order)" is not mistaken for a purchase.
 NEGATED_CLAUSE = re.compile(
     r"\b(never|do\s*not|don'?t|without|avoid|not|instead\s*of|rather\s*than)\b[^.;:()\n]*", re.IGNORECASE
@@ -154,11 +154,8 @@ def load_site_hints(url: str, path: Path = SITE_HINTS_PATH) -> dict[str, Any]:
         domain = str(key).lower().removeprefix("www.")
         if host == domain or host.endswith("." + domain):
             for name, value in hints.items():
-                if name in ("never_click", "overlay_hint") and merged.get(name):
-                    joiner = "|" if name == "never_click" else " "
-                    merged[name] = f"{merged[name]}{joiner}{value}"
-                elif name == "dismiss_selectors":
-                    merged[name] = [*(merged.get(name) or []), *(value or [])]
+                if name == "never_click" and merged.get(name):
+                    merged[name] = f"{merged[name]}|{value}"
                 else:
                     merged[name] = value
     if merged.get("never_click"):
@@ -706,55 +703,3 @@ def _outcome(result: Any, action: Any) -> ActOutcome:
         str(getattr(data, "action_description", "") or getattr(action, "description", "")),
         str(getattr(action, "selector", "") or ""),
     )
-
-
-async def try_cdp_act(stagehand: Any, page: Any, instruction: str, **kwargs: Any) -> ActOutcome | None:
-    """cdp_act for a best-effort step: ordinary failures and refusals return None. The brake still propagates."""
-    try:
-        return await cdp_act(stagehand, page, instruction, **kwargs)
-    except CheckoutReachedInterrupt:
-        raise
-    except ActionRefused as refused:
-        log.info("  Refused: %s", refused)
-        return None
-    except BROWSER_ERRORS as error:
-        log.debug("Optional action failed (%r): %s", instruction, error)
-        return None
-
-
-async def click_point(page: Any, x: float, y: float) -> None:
-    """A real mouse click at a viewport point, for controls that ignore DOM clicks (React/Angular widgets)."""
-    await page.click(x, y)
-
-
-async def guarded_click_point(page: Any, target: dict[str, Any], hints: dict[str, Any] | None = None) -> None:
-    """Click a DOM-located target ({text, x, y}) after the same keyword brake cdp_act applies."""
-    text = str(target.get("text") or "")
-    matched = final_purchase_match(text, strip_negations=False)
-    if matched:
-        raise CheckoutReachedInterrupt(text, matched)
-    refused = never_click_match(text, (hints or {}).get("never_click_re"))
-    if refused:
-        raise ActionRefused(f"{text[:120]!r} is on the never-click list ({refused!r})")
-    await click_point(page, float(target["x"]), float(target["y"]))
-
-
-async def cdp_extract(stagehand: Any, instruction: str, schema: Any, timeout_ms: int = 90_000) -> Any:
-    """extract() with frame-retry; returns the parsed model (result.data)."""
-    result = await with_frame_retry(lambda: stagehand.extract(instruction, schema, timeout=timeout_ms), "extract")
-    return result.data
-
-
-async def press_key(page: Any, key: str) -> None:
-    with contextlib.suppress(*BROWSER_ERRORS):
-        await page.key_press(key)
-
-
-async def dom_click(page: Any, js_finder: str, arg: Any, hints: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    """Run a finder snippet returning {text, x, y} (or null) and mouse-click it behind the brake. The target or None."""
-    found = await safe_evaluate(page, f"({js_finder})({json.dumps(arg)})", default=None)
-    if not isinstance(found, dict) or "x" not in found:
-        return None
-    await guarded_click_point(page, found, hints)
-    await settle(page, int((hints or {}).get("settle_ms") or 1500))
-    return found
