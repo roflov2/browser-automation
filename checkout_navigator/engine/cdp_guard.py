@@ -367,9 +367,52 @@ def _websocket_url(cdp_url: str) -> str:
         return str(json.loads(response.read())["webSocketDebuggerUrl"])
 
 
-async def _clear_origins(cdp_url: str, origins: list[str]) -> None:
-    """Storage.clearDataForOrigin for each origin, sent in a session on one page target (Chrome answers 'Internal
-    error' when it is sent to the browser target itself)."""
+CDPCall = Callable[..., Awaitable[dict[str, Any]]]
+
+
+def _pick_target(targets: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """A target that takes Storage.clearDataForOrigin in its session: a page (a site's tab before Stagehand's own
+    chrome-extension blank tab, which is often the only one before the first navigation), else a tab target (newer
+    Chrome lists a `tab` that owns each page)."""
+    pages = [t for t in targets if t.get("type") == "page"]
+    pages.sort(key=lambda t: str(t.get("url") or "").startswith("chrome-extension:"))
+    tabs = [t for t in targets if t.get("type") == "tab"]
+    return next(iter(pages + tabs), None)
+
+
+async def _clear_in_session(call: CDPCall, origins: list[str]) -> int:
+    """Storage.clearDataForOrigin for each origin, in a session on one page or tab target (Chrome answers 'Internal
+    error' when it is sent to the browser target itself). With no such target, a blank one is opened for it and
+    closed afterwards. Returns how many origins were cleared."""
+    targets = (await call("Target.getTargets", {"filter": [{}]})).get("targetInfos") or []
+    for target in targets:
+        log.debug("  CDP target: %s %s", target.get("type"), str(target.get("url") or "")[:120])
+    target = _pick_target(targets)
+    created = None
+    if target is None:
+        created = (await call("Target.createTarget", {"url": "about:blank", "background": True}))["targetId"]
+        target = {"targetId": created, "type": "page", "url": "about:blank"}
+        log.debug("  No page or tab target; opened a blank one to clear site data through")
+    session = (await call("Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}))["sessionId"]
+    cleared = 0
+    try:
+        for origin in origins:  # one origin Chrome refuses does not keep the others from being cleared
+            try:
+                await call("Storage.clearDataForOrigin", {"origin": origin, "storageTypes": SITE_DATA_TYPES}, session)
+                cleared += 1
+            except RuntimeError as error:
+                log.debug("  Could not clear %s: %s", origin, error)
+    finally:
+        with contextlib.suppress(Exception):
+            await call("Target.detachFromTarget", {"sessionId": session})
+        if created is not None:
+            with contextlib.suppress(Exception):
+                await call("Target.closeTarget", {"targetId": created})
+    return cleared
+
+
+async def _clear_origins(cdp_url: str, origins: list[str]) -> int:
+    """`_clear_in_session` over a DevTools websocket of our own (Stagehand's page objects send no raw CDP)."""
     import websockets  # noqa: PLC0415 - Stagehand's own dependency, only needed here
 
     ws_url = await asyncio.to_thread(_websocket_url, cdp_url)
@@ -388,25 +431,7 @@ async def _clear_origins(cdp_url: str, origins: list[str]) -> None:
                         raise RuntimeError(f"{method}: {reply['error'].get('message')}")
                     return dict(reply.get("result") or {})
 
-        targets = (await call("Target.getTargets", {})).get("targetInfos") or []
-        page = next(
-            (t for t in targets if t.get("type") == "page" and not str(t.get("url")).startswith("chrome-extension:")),
-            None,
-        )
-        if page is None:
-            raise RuntimeError("no page target to clear site data from")
-        session = (await call("Target.attachToTarget", {"targetId": page["targetId"], "flatten": True}))["sessionId"]
-        try:
-            for origin in origins:  # one origin Chrome refuses does not keep the others from being cleared
-                try:
-                    await call(
-                        "Storage.clearDataForOrigin", {"origin": origin, "storageTypes": SITE_DATA_TYPES}, session
-                    )
-                except RuntimeError as error:
-                    log.debug("  Could not clear %s: %s", origin, error)
-        finally:
-            with contextlib.suppress(Exception):
-                await call("Target.detachFromTarget", {"sessionId": session})
+        return await _clear_in_session(call, origins)
 
 
 async def clear_site_data(stagehand: Any, url: str) -> None:
@@ -417,23 +442,26 @@ async def clear_site_data(stagehand: Any, url: str) -> None:
     for the domain and every subdomain of it (a cart cookie set for .<domain> or on checkout.<domain>). Storage
     kept on any other host (a checkout.<domain> or shop.<domain> origin, a third-party cart service) is NOT
     cleared. The rest of the persistent profile, including the Microsoft (Azure) network sign-in, is kept.
-    Best effort: a failure is logged and the run goes on.
+    The storage and the cookie clears are tried separately (most carts live in cookies, so the cookie clear alone
+    often empties the cart). Best effort: a failure is logged and the run goes on.
     """
     domain, origins = site_domain(url), site_origins(url)
-    if not domain:
-        return
     browser = getattr(stagehand, "browser", None)
-    if browser is None:
+    if not domain or browser is None:
         return
     cdp_url = getattr(browser, "cdp_url", None)
     try:
-        if cdp_url:
-            await _clear_origins(str(cdp_url), origins)
-        await browser.context.clear_cookies(domain=re.compile(rf"(^|\.){re.escape(domain)}$", re.IGNORECASE))
+        if not cdp_url:
+            raise RuntimeError("the browser has no DevTools endpoint")
+        cleared = await _clear_origins(str(cdp_url), origins)
+        log.info("  Cleared %s's storage (%d of %d origins: %s)", domain, cleared, len(origins), ", ".join(origins))
     except Exception as error:  # noqa: BLE001 - a clean start is a nicety; never let it stop the run
-        log.warning("  Could not clear %s's data before the run (%s); an earlier cart may remain", domain, error)
-        return
-    log.info("  Cleared %s's cookies and storage (%s)", domain, ", ".join(origins))
+        log.warning("  Could not clear %s's storage before the run (%s); an earlier cart may remain", domain, error)
+    try:
+        await browser.context.clear_cookies(domain=re.compile(rf"(^|\.){re.escape(domain)}$", re.IGNORECASE))
+        log.info("  Cleared %s's cookies (the domain and its subdomains)", domain)
+    except Exception as error:  # noqa: BLE001 - as above
+        log.warning("  Could not clear %s's cookies before the run (%s); an earlier cart may remain", domain, error)
 
 
 # ---------------------------------------------------------------------------

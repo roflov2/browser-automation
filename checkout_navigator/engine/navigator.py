@@ -262,9 +262,31 @@ def _done(status: str, step: int, url: str, entry: EntryClassification | None = 
     return {**result, **extra}
 
 
+CART_WORD = re.compile(r"\b(?:cart|bag|basket|trolley)\b", re.IGNORECASE)
+ADDED_TO = re.compile(r"\badd(?:ed)?\s+to\b", re.IGNORECASE)
+CART_COUNT = re.compile(r"(?<![\d$.,])(\d{1,3})(?![\d.,])")
+
+
+def cart_badge(dom: dict[str, Any]) -> tuple[int, str] | None:
+    """The item count the header cart / bag link shows ('Cart 2', 'My bag (1 item)'), with the text it was read
+    from; None if no cart control shows a number. Only logged: an earlier run's cart should be gone by Step 0."""
+    for control in dom.get("controls") or []:
+        if not isinstance(control, dict) or not (
+            control.get("tag") in ("a", "button") or control.get("role") == "button"
+        ):
+            continue
+        text = f"{control.get('text') or ''} {control.get('label') or ''}".strip()
+        count = CART_COUNT.search(text) if CART_WORD.search(text) and not ADDED_TO.search(text) else None
+        if count is not None:
+            return int(count.group(1)), text[:60]
+    return None
+
+
 async def _step_zero(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> EntryClassification:
     """Classify the landing page and bind its strategy into `context` for the rest of the run."""
     await snapshot(page, context, "step-00_landing")
+    badge = cart_badge(await scan_dom(page))
+    log.info("  Cart at the start: %s", f"{badge[0]} (header shows {badge[1]!r})" if badge else "no item count shown")
     url = await _url(page) or start_url
     timeout = int(context.get("llm_timeout_ms") or 90_000)
     entry = await classify_landing(
