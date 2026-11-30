@@ -3,7 +3,8 @@
 `is_at_checkout` is deterministic (no model call): it reads payment-processor iframes, card fields and final-payment
 buttons from the page and from the observed elements. `determine_next_step` makes ONE structured model call that
 returns the exact atomic instruction (and, when it can, the index of the observed element to act on, so `cdp_act`
-needs no second model call). With Azure that call is made directly, without Stagehand's accessibility snapshot. There are no helper routes: the model decides every click, keystroke and selection.
+needs no second model call). With Azure that call is made directly, without Stagehand's accessibility snapshot.
+There are no helper routes: the model decides every click, keystroke and selection.
 """
 
 from __future__ import annotations
@@ -695,7 +696,7 @@ KEY_NAME = re.compile(r"^\s*(?:enter|return|escape|esc|tab|space)\s*(?:key)?\s*$
 def missing_click_label(instruction: str, observed: Observation) -> str | None:
     """For a click that quotes a label: that label, if neither an observed element's description nor a scanned
     control's text or label matches it. None when the label is there, when nothing is quoted, and for type / select
-    instructions (typing resolves its field afresh from the full instruction on purpose)."""
+    instructions (a typing step without a matching target resolves its field from the full instruction)."""
     if not CLICK_VERB.search(instruction or ""):
         return None
     labels = QUOTED_LABEL.findall(instruction)
