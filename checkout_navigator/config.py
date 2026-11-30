@@ -161,6 +161,7 @@ class NavigatorConfig:
             "dates": self.dates(),
             "hints": hints or {},
             "llm_timeout_ms": self.llm.timeout_ms,
+            "headless": self.browser.headless,
         }
 
 

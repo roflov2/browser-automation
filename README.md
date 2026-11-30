@@ -50,7 +50,7 @@ Every run also gets its own folder, `logs/<site>/<date>_<time>/` (e.g. `logs/www
 | Status | Meaning |
 | --- | --- |
 | `DONE` | The payment page was detected, or the safety brake refused a final-purchase action (`"stopped_by": "safety_brake"`) |
-| `BLOCKED` | A CAPTCHA or bot check, a virtual queue that never let it through, or a sign-in with no guest path |
+| `BLOCKED` | A CAPTCHA or bot check, a virtual queue that never let it through, a sign-in with no guest path, or a Microsoft (Azure) network sign-in that a headless run cannot complete (a headed run waits for you to sign in; automatic SSO bounces are waited out) |
 | `MAX_STEPS_EXCEEDED` | The step budget ran out |
 | `ERROR` | The browser or the model failed outright (the message is in `error`) |
 
@@ -143,7 +143,7 @@ Typed shopper details reach the page as Stagehand `%name%` variables, so they ar
 
 ### Site hints
 
-`checkout_navigator/site_hints.yaml` holds data, not code. Its `default` block sets the waits (page hydration, post-action settle, virtual-queue limit) and the default never-click words. To tune one site, add an entry keyed by its domain (it also covers that domain's subdomains) with any of `hydration_wait_s`, `settle_ms`, `queue_wait_s`, `never_click` or `archetype` (pins the Step-0 archetype). None ship by default.
+`checkout_navigator/site_hints.yaml` holds data, not code. Its `default` block sets the waits (page hydration, post-action settle, virtual-queue limit, Microsoft sign-in) and the default never-click words. To tune one site, add an entry keyed by its domain (it also covers that domain's subdomains) with any of `hydration_wait_s`, `settle_ms`, `queue_wait_s`, `sso_wait_s`, `sso_login_wait_s`, `never_click` or `archetype` (pins the Step-0 archetype). None ship by default.
 
 ### Azure OpenAI
 

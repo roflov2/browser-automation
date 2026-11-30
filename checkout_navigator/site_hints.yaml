@@ -9,6 +9,8 @@
 #   hydration_wait_s   seconds to wait for a client-side app to render (spinners gone, text present) after a navigation
 #   settle_ms          upper bound on the post-action quiet wait (the wait ends early once the DOM stops changing)
 #   queue_wait_s       how long to sit in a virtual waiting room / on-sale queue before giving up
+#   sso_wait_s         how long an automatic Microsoft (Azure) sign-in bounce gets to return to the site
+#   sso_login_wait_s   how long a headed run waits for the operator to finish a Microsoft (Azure) sign-in
 #   never_click        extra regex (case-insensitive) of labels the navigator must refuse to click on this site
 #   archetype          pin the Step-0 entry archetype and skip its vision call: CATALOG_RETAIL, LOCATION_DELIVERY,
 #                      DATE_BOOKING, EVENT_TICKETING or SUBSCRIPTION_OR_GATED
@@ -24,4 +26,6 @@ default:
   hydration_wait_s: 10
   settle_ms: 1500
   queue_wait_s: 300
+  sso_wait_s: 5
+  sso_login_wait_s: 300
   never_click: "create (an )?account|start (your )?(free )?trial|join now|subscribe"
