@@ -22,7 +22,8 @@ DEFAULT_MODEL = "google/gemini-3.8-flash"
 DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
 LLM_TIMEOUT_MS = 90_000  # Stagehand timeouts are in milliseconds
 
-# Placeholder shopper typed into contact / passenger / guest forms. Typed values reach the page as Stagehand
+# Placeholder shopper typed into contact / passenger / guest forms. The email is a real-looking mailbox on a
+# common provider: many sites reject reserved test domains such as example.com. Typed values reach the page as Stagehand
 # `%name%` variables, so they are substituted after the model answers and never appear in a prompt.
 # The mobile number is in ACMA's reserved range for fictional use (0491 570 xxx).
 DEFAULT_PERSONA: dict[str, str] = {
@@ -32,7 +33,7 @@ DEFAULT_PERSONA: dict[str, str] = {
     "full_name": "Alex Testbooking",
     "gender": "Male",
     "date_of_birth": "15/06/1988",
-    "email": "alex.testbooking@example.com",
+    "email": "roflov3@gmail.com",
     "phone": "0491 570 156",
     "country": "Australia",
 }
@@ -49,7 +50,9 @@ SYSTEM_PROMPT = (
     "booking (e.g. 'Pay now', 'Place order', 'Complete purchase', 'Confirm and pay', 'Submit payment', 'Buy now' on "
     "a payment page). Never create an account, join a membership or loyalty program, or start a free trial. Prefer "
     "guest checkout. Decline every optional extra, add-on, upgrade and insurance; where a choice is mandatory, pick "
-    "the free, default or cheapest option. Buttons such as 'Continue', 'Next', 'Checkout', 'Confirm details' and "
+    "the free, default or cheapest option. For a retail order always choose home delivery: never choose click and "
+    "collect, in-store pickup, store pickup, reserve and collect or a collection point, even when it is free or "
+    "pre-selected, and never pick a store for collection. Buttons such as 'Continue', 'Next', 'Checkout', 'Confirm details' and "
     "'Accept' (terms or fare rules) are allowed: they are not purchases."
 )
 

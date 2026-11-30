@@ -2,7 +2,8 @@
 
 1. In code, no model call: every radio group with nothing chosen gets its free / default / cheapest option (a 'No',
    'No thanks', '$0', 'Included' or 'Standard' label wins, else the first option without a '+$' surcharge), and every
-   empty required native <select> its first real option. Payment-method groups are never touched.
+   empty required native <select> its first real option. Payment-method groups are never touched, and click and
+   collect / store pickup options are never picked (a group with only those is left to the model).
 2. One extraction finds what is still unmet, the optional extras to decline, and the confirm button.
 3. Safety-checked acts choose each unmet option, decline each extra, then click the confirm button.
 """
@@ -30,6 +31,8 @@ JS_SELECT_DEFAULTS = r"""(() => {
     const PAYMENT = /card|paypal|afterpay|klarna|zip ?pay|apple ?pay|google ?pay|bank|payment|gift/i;
     const FREE = /^(no\b|no,|no thanks|none|not now|decline|skip|i don'?t)|\$\s*0(\.00)?\b|\bfree\b|\bincluded\b|\bstandard\b|\bregular\b|\bsmall\b/i;
     const SURCHARGE = /\+\s*(A?\$|AUD|£|€)\s*\d/i;
+    // Click and collect / store pickup is never chosen when any other option exists (it is often the '$0' one).
+    const PICKUP = /click\s*(&|and|\+|n|'n')\s*collect|\bpick\s*-?\s*up\b|\bpickup\b|\bcollect\b|collection point|store collection|\bin[- ]?store (pick|collect)|\bdrive\s*(up|thru|through)\b|\blocker\b/i;
     const labelOf = r => clean(txt(r.closest('label') || r.parentElement?.parentElement || r.parentElement || r));
     const txt = el => (el && el.innerText) || '';
     const chosen = [];
@@ -44,7 +47,9 @@ JS_SELECT_DEFAULTS = r"""(() => {
         if (list.some(r => r.checked) || list.every(r => r.disabled)) continue;
         const groupText = clean(txt(list[0].closest('fieldset, [role="radiogroup"]') || list[0].closest('div')?.parentElement));
         if (PAYMENT.test(groupText.slice(0, 300))) continue;
-        const usable = list.filter(r => !r.disabled);
+        const enabled = list.filter(r => !r.disabled);
+        const usable = enabled.filter(r => !PICKUP.test(labelOf(r)));
+        if (!usable.length) continue;  // only pickup options: leave it to the model
         const best = usable.find(r => FREE.test(labelOf(r))) || usable.find(r => !SURCHARGE.test(labelOf(r))) || usable[0];
         const target = best.closest('label') || best;
         target.scrollIntoView({ block: 'center', behavior: 'instant' });
@@ -70,7 +75,8 @@ class RequiredGroup(BaseModel):
     name: str = Field(description="The heading of the required choice, e.g. 'Choose your size', 'Select a fare'")
     option: str = Field(
         description="The option to choose: the free, default, smallest or cheapest one (for a quantity, 1); "
-        "for travel insurance or protection, the 'No' / decline option"
+        "for travel insurance or protection, the 'No' / decline option; for a delivery method, home delivery "
+        "(standard), never click and collect, store pickup or a collection point"
     )
 
 
@@ -91,8 +97,9 @@ class OptionsState(BaseModel):
 
 QUESTION = (
     "Look at the choices on this screen (item options, sizes, sides, variants, fare bundles, ticket types, "
-    "quantities, optional extras, insurance). Report which required choices are still unmet and what to choose for "
-    "each (free/default/cheapest, quantity 1, decline insurance), which controls decline optional paid extras, and "
+    "quantities, delivery methods, optional extras, insurance). Report which required choices are still unmet and "
+    "what to choose for each (free/default/cheapest, quantity 1, decline insurance, home delivery rather than click "
+    "and collect or store pickup, even if pickup is free or pre-selected), which controls decline optional paid extras, and "
     "the button that confirms and moves on. Do not interact with the page."
 )
 
