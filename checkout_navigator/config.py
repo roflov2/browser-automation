@@ -20,6 +20,8 @@ SITE_HINTS_PATH = PACKAGE_DIR / "site_hints.yaml"
 
 DEFAULT_MODEL = "google/gemini-3.8-flash"
 DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
+DEFAULT_AZURE_TPM = 150_000  # the deployment's rate limit (tokens per minute)
+DEFAULT_AZURE_RPM = 900  # the deployment's rate limit (requests per minute)
 LLM_TIMEOUT_MS = 90_000  # Stagehand timeouts are in milliseconds
 
 # Placeholder shopper typed into contact / passenger / guest forms. Typed values reach the page as Stagehand
@@ -89,6 +91,8 @@ class AzureConfig:
     deployment: str
     api_version: str = DEFAULT_AZURE_API_VERSION
     managed_identity: bool = False  # let DefaultAzureCredential also try the host's managed identity
+    tokens_per_minute: int = DEFAULT_AZURE_TPM  # the deployment's rate limits; calls are paced to stay under them
+    requests_per_minute: int = DEFAULT_AZURE_RPM  # 0 turns that limit's pacing off
 
     def __post_init__(self) -> None:
         if not self.endpoint.startswith("https://"):
@@ -124,7 +128,7 @@ class BrowserConfig:
 
 @dataclass(frozen=True)
 class NavigatorConfig:
-    max_steps: int = 15
+    max_steps: int = 30
     default_address: str = "240 City Walk, Canberra ACT 2601"
     search_defaults: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SEARCH))
     persona: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PERSONA))
@@ -133,7 +137,6 @@ class NavigatorConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     browser: BrowserConfig = field(default_factory=BrowserConfig)
     system_prompt: str = SYSTEM_PROMPT
-    interactive: bool = True  # may pause a headed run for a manual sign-in when no guest path exists
 
     def dates(self, today: date | None = None) -> dict[str, date]:
         """Target travel/stay dates: depart / check-in and return / check-out."""
@@ -144,7 +147,7 @@ class NavigatorConfig:
         }
 
     def context(self, hints: dict[str, Any] | None = None) -> dict[str, Any]:
-        """The plain dict the control loop and helpers read."""
+        """The plain dict the control loop reads."""
         return {
             "max_steps": self.max_steps,
             "default_address": self.default_address,
@@ -153,7 +156,6 @@ class NavigatorConfig:
             "dates": self.dates(),
             "hints": hints or {},
             "llm_timeout_ms": self.llm.timeout_ms,
-            "interactive": self.interactive and not self.browser.headless,
         }
 
 
@@ -180,6 +182,8 @@ def load_config(**overrides: Any) -> NavigatorConfig:
             deployment=_env("AZURE_OPENAI_DEPLOYMENT") or "",
             api_version=_env("AZURE_OPENAI_API_VERSION", DEFAULT_AZURE_API_VERSION) or DEFAULT_AZURE_API_VERSION,
             managed_identity=_env_bool("AZURE_OPENAI_MANAGED_IDENTITY", False),
+            tokens_per_minute=int(_env("AZURE_OPENAI_TPM_LIMIT", str(DEFAULT_AZURE_TPM)) or 0),
+            requests_per_minute=int(_env("AZURE_OPENAI_RPM_LIMIT", str(DEFAULT_AZURE_RPM)) or 0),
         )
         if endpoint
         else None
@@ -196,7 +200,7 @@ def load_config(**overrides: Any) -> NavigatorConfig:
     )
 
     values: dict[str, Any] = {
-        "max_steps": int(_env("MAX_STEPS", "15") or 15),
+        "max_steps": int(_env("MAX_STEPS", "30") or 30),
         "default_address": _env("DEFAULT_ADDRESS", NavigatorConfig.default_address),
         "search_defaults": search,
         "persona": persona,
