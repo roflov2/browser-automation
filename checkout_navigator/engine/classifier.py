@@ -628,6 +628,18 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: 
     return "\n".join(lines) or "- (nothing required, disabled or selected was found)"
 
 
+def overlay_line(dom: dict[str, Any]) -> str:
+    """The decision prompt's 'Overlay visible' value: no, yes, or yes with the popup's text when the scan found one
+    by its geometry (a fixed box with a close control that no popup / modal / cookie selector names)."""
+    if not dom.get("overlay"):
+        return "no"
+    text = " ".join(str(dom.get("overlay_text") or "").split())
+    if not text:
+        return "yes"
+    shown = f"{text[:40]}…" if len(text) > 40 else text
+    return f"yes ('{shown}'; close it before clicking anything under it)"
+
+
 def _decision_prompt(observed: Observation, history: Sequence[str], context: dict[str, Any]) -> str:
     return DECISION_PROMPT.format(
         strategy=_strategy_block(str(context.get("strategy") or "")),
@@ -635,7 +647,7 @@ def _decision_prompt(observed: Observation, history: Sequence[str], context: dic
         data=_data_lines(context),
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
-        overlay="yes" if observed.dom.get("overlay") else "no",
+        overlay=overlay_line(observed.dom),
         form_state=form_state(observed.dom, context.get("persona") or {}, observed.url),
         elements=observed.describe(),
         history="\n".join(f"- {h}" for h in history[-6:]) or "(none yet)",

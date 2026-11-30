@@ -31,4 +31,4 @@ default:
   queue_wait_s: 300
   sso_wait_s: 5
   sso_login_wait_s: 300
-  never_click: "create (an )?account|start (your )?(free )?trial|join now|subscribe"
+  never_click: "create (an )?account|start (your )?(free )?trial|join now|join (&|and) get|get my \\$ ?\\d|subscribe"
