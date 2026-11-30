@@ -434,7 +434,7 @@ JS_SCAN = r"""(() => {
         return clean(parts.filter(Boolean).join(' | ')).slice(0, 160);
     };
     const out = { url: location.href, title: document.title, iframes: [], controls: [], dialogs: 0, overlay: false,
-                  headings: [], text_len: 0 };
+                  headings: [], text_len: 0, a11y_hidden_count: 0 };
     const docs = [document];
     for (const f of document.querySelectorAll('iframe, frame')) {
         out.iframes.push({ src: f.src || f.getAttribute('src') || '', name: f.name || '', title: f.title || '',
@@ -455,8 +455,13 @@ JS_SCAN = r"""(() => {
                 checked: !!(el.checked || el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true'),
                 disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'),
                 required: !!(el.required || el.getAttribute('aria-required') === 'true'),
-                in_dialog: !!el.closest('[role="dialog"], [aria-modal="true"]') };
+                in_dialog: !!el.closest('[role="dialog"], [aria-modal="true"]'),
+                popup: el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-controls'),
+                // Visible but removed from the accessibility tree (a closed modal can leave this behind), so
+                // observe(), which reads that tree, cannot see it.
+                a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]') };
             if (!control.text && !control.label) continue;
+            if (control.a11y_hidden) out.a11y_hidden_count++;
             out.controls.push(control);
         }
     }
@@ -528,6 +533,11 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
         url = await page.url()
     except BROWSER_ERRORS:
         url = str(dom.get("url") or "")
+    log.debug(
+        "  observe: %d actions, %d DOM controls, a11y_hidden_count=%s, dialogs=%s, overlay=%s",
+        len(actions), len(dom.get("controls") or []), dom.get("a11y_hidden_count"), dom.get("dialogs"),
+        dom.get("overlay"),
+    )  # fmt: skip
     return Observation(actions=actions, dom=dom, url=url)
 
 
@@ -542,7 +552,7 @@ def compute_dom_hash(observed: Observation | list[Any]) -> str:
     parts: list[str] = []
     if isinstance(observed, Observation) and observed.dom:
         dom = observed.dom
-        for c in dom.get("controls") or []:
+        for c in dom.get("controls") or []:  # a11y_hidden is diagnostic only: not hashed
             parts.append(
                 "|".join(str(c.get(k, "")) for k in ("tag", "role", "text", "label", "value", "checked", "disabled"))
             )

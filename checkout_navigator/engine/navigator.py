@@ -103,6 +103,24 @@ async def do_step(stagehand: Any, page: Any, decision: NextAction, context: dict
     return outcome.success
 
 
+def _outcome_note(done: bool, before: Observation, after: dict[str, Any], url_after: str) -> str:
+    """The history suffix for a step, saying what the action did to the page, so that a click that only opened a
+    picker does not read as 'search done'. Uses one cheap DOM scan taken after the step; no model call."""
+    if not done:
+        return "no effect"
+    if url_after and before.url and url_after != before.url:
+        return "ok (new page)"
+    if not after:
+        return "ok"
+    dialogs_before, dialogs_after = int(before.dom.get("dialogs") or 0), int(after.get("dialogs") or 0)
+    overlay_before, overlay_after = bool(before.dom.get("overlay")), bool(after.get("overlay"))
+    if dialogs_after > dialogs_before or (overlay_after and not overlay_before):
+        return "ok (opened a dialog; same page)"
+    if dialogs_after < dialogs_before or (overlay_before and not overlay_after):
+        return "ok (closed a dialog; same page)"
+    return "ok"
+
+
 def _done(status: str, step: int, url: str, **extra: Any) -> dict[str, Any]:
     return {"status": status, "steps": step, "url": url, **extra}
 
@@ -142,9 +160,16 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         # 2. If no, what must we do to get there?
         decision = await determine_next_step(stagehand, elements, history, context)
         log.info("Step %d: %s | %s", step + 1, decision.instruction or "", decision.reason)
-        await snapshot(page, context, f"step-{step + 1:02d}_{decision.instruction or 'blocked'}")
+        await snapshot(page, context, f"step-{step + 1:02d}_{decision.instruction or ('stuck' if decision.stuck else 'blocked')}")
         if decision.blocked_reason:
             return _done("BLOCKED", step, elements.url, reason=decision.blocked_reason, history=history)
+        if decision.stuck:
+            # Not a CAPTCHA or sign-in wall: the model just saw no way forward. Recover as for stagnation; the step
+            # budget still bounds the loop, so a truly stuck run ends as MAX_STEPS_EXCEEDED.
+            history.append(f"step {step}: model saw no way forward ({decision.reason[:100]}); scrolled to recover")
+            await recover_from_stagnation(page, hints)
+            prev_state = None
+            continue
 
         # 3. Do (behind the hard payment safety brake).
         url_before = elements.url
@@ -168,7 +193,9 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
             history.append(f"step {step}: {decision.instruction} failed: {str(error)[:120]}")
             continue
 
-        history.append(f"step {step}: {decision.instruction} -> {'ok' if done else 'no effect'}")
+        url_after = await _url(page)
+        after = await scan_dom(page) if done and url_after == url_before else {}
+        history.append(f"step {step}: {decision.instruction} -> {_outcome_note(done, elements, after, url_after)}")
 
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
     final = Observation(dom=await scan_dom(page), url=await _url(page))
