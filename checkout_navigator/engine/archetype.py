@@ -77,13 +77,14 @@ class LandingPageClassification(BaseModel):
 
 ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
     SiteArchetype.CATALOG_RETAIL: (
-        "STRATEGY (CATALOG_RETAIL): Browse or search for an in-stock, reasonably priced product and open it. On the "
-        "product page select every required variant (size, colour, grind...), then 'Buy now' or 'Add to cart', go "
-        "to the cart and proceed to guest checkout. If 'Add to cart' changed nothing (same URL, same cart count, an "
-        "inline error), look for an unselected required option instead of clicking it again. On a homepage or "
-        "category page, product cards ARE the way forward: open the cheapest product card in the observed elements. "
-        "If none is listed, type a short generic term (e.g. 'socks') into the site search, then press its Search "
-        "button or Enter on the very next step. Click 'Add to cart' or 'Buy now' only on a product page, or on a "
+        "STRATEGY (CATALOG_RETAIL): BROWSE, DON'T SEARCH. Open an in-stock, reasonably priced product by browsing: "
+        "on a homepage or category page, product cards ARE the way forward, so open the cheapest product card in the "
+        "observed elements. If none is listed, open a category or 'Shop now' link from the page body. Use the site "
+        "search only as a last resort, when the page shows neither: type a short generic term (e.g. 'socks'), then "
+        "press its Search button or Enter on the very next step. On the product page select every required variant "
+        "(size, colour, grind...), then 'Buy now' or 'Add to cart', go to the cart and proceed to guest checkout. If "
+        "'Add to cart' changed nothing (same URL, same cart count, an inline error), look for an unselected required "
+        "option instead of clicking it again. Click 'Add to cart' or 'Buy now' only on a product page, or on a "
         "product card's own button listed in the observed elements; never the header cart or bag icon."
     ),
     SiteArchetype.LOCATION_DELIVERY: (
@@ -120,11 +121,13 @@ ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
     ),
 }
 
-# observe() for a store: its product cards (deal tiles elsewhere) are what moves the purchase forward.
+# observe() for a store: its product cards (deal tiles elsewhere) and category links come before the search
+# box, since browsing is preferred over searching.
 OBSERVE_RETAIL = (
     f"{OBSERVE_LEAD}"
-    "Then the site's search box and its submit button. Then product cards or product links that show a name and "
-    "a price (in grids, carousels, search results), up to 5, cheapest first. "
+    "Then product cards or product links that show a name and a price (in grids, carousels, search results), up "
+    "to 5, cheapest first. Then up to 3 category or 'Shop now' links in the page body. Then the site's search box "
+    "and its submit button. "
     f"{OBSERVE_CTA}{OBSERVE_LEAVE_OUT}promotional banners. {OBSERVE_LIMIT}"
 )
 
