@@ -37,7 +37,13 @@ from checkout_navigator.engine.cdp_guard import (
     wait_for_hydration,
     wait_out_queue,
 )
-from checkout_navigator.engine.classifier import NextAction, determine_next_step, is_at_checkout, persona_variables
+from checkout_navigator.engine.classifier import (
+    TYPE_VERB,
+    NextAction,
+    determine_next_step,
+    is_at_checkout,
+    persona_variables,
+)
 
 log = logging.getLogger(__name__)
 
@@ -98,14 +104,22 @@ async def recover_from_stagnation(page: Any, hints: dict[str, Any] | None = None
     log.info("  Stagnation: scrolled down")
 
 
+def _types_literal(instruction: str, target: Any) -> bool:
+    """A typing instruction (no placeholder) aimed at an observed fill / type element, whose own arguments would
+    drop the instruction's text."""
+    method = str(getattr(target, "method", "") or "").lower() if target is not None else ""
+    return method in ("fill", "type") and bool(TYPE_VERB.search(instruction))
+
+
 async def do_step(stagehand: Any, page: Any, decision: NextAction, context: dict[str, Any]) -> bool:
     """Run the model's one safety-checked action. True if it did something."""
     instruction = decision.instruction or "Click the primary button that continues to the next step"
     variables = persona_variables(instruction, context.get("persona") or {})
     outcome = await cdp_act(
         stagehand, page, instruction,
-        # An observed element carries the model's own arguments, so typed placeholders need a fresh resolve.
-        action=None if variables else decision.target,
+        # An observed element's arguments are whatever the generic observe() guessed, not the text this instruction
+        # types: placeholders and literal text both need a fresh resolve from the full instruction.
+        action=None if variables or _types_literal(instruction, decision.target) else decision.target,
         variables=variables or None, hints=context.get("hints") or {},
         timeout_ms=int(context.get("llm_timeout_ms") or 90_000),
     )  # fmt: skip
