@@ -2,14 +2,14 @@
 
 Sites differ less by what they sell than by the gate that stands between the landing page and payment: a variant
 picker, a delivery address, a search form with dates, a ticket-tier stepper, or a plan / sign-in wall. One vision
-call on the first screenshot picks one of five entry archetypes; its strategy text is prepended to every routing
-decision (`determine_next_step`) as a soft prior. It is never added to observe() or to the helpers' own act()
-calls, so element discovery stays objective, and the routing prompt says the live page overrides it.
+call on the first screenshot picks one of five entry archetypes; its strategy text goes into every decision prompt
+(`determine_next_step`) as a soft prior. It is never added to observe() or to the act() calls, so element
+discovery stays objective, and the decision prompt says the live page overrides it.
 
 If a cookie wall, age gate or similar covers the page, it is dismissed and the page classified once more, so the
 archetype reflects the storefront rather than the overlay. A domain can pin its archetype in `site_hints.yaml`
 (`archetype: DATE_BOOKING`), which skips the model call. A failed call leaves the run with no strategy, so it
-behaves exactly as it would without Step 0.
+uses the generic strategy (`GENERIC_STRATEGY` in classifier.py), as it did before Step 0 existed.
 """
 
 from __future__ import annotations
@@ -21,12 +21,16 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from checkout_navigator.engine.cdp_guard import settle, with_frame_retry
-from checkout_navigator.helpers.overlay import dismiss_overlay
+from checkout_navigator.engine.cdp_guard import BROWSER_ERRORS, ActionRefused, cdp_act, settle, with_frame_retry
 
 log = logging.getLogger(__name__)
 
 OVERLAY_SETTLE_MS = 800
+DISMISS_INSTRUCTION = (
+    "Close the cookie banner, age gate, newsletter or promo popup, region selector or location popup that covers "
+    "the page: click its 'Accept', 'Close', 'X', 'No thanks' or 'Continue to site' control (for an age gate, the "
+    "'Yes, I am over 18' / 'Enter' button). Never click Subscribe, Sign up or Join"
+)
 
 
 class SiteArchetype(StrEnum):
@@ -60,32 +64,40 @@ class LandingPageClassification(BaseModel):
 ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
     SiteArchetype.CATALOG_RETAIL: (
         "STRATEGY (CATALOG_RETAIL): Browse or search for an in-stock, reasonably priced product and open it. On the "
-        "product page select every required variant (size, colour, grind...) with DO_OPTIONS, then click Add to "
-        "cart, go to the cart and proceed to guest checkout. If Add to cart changed nothing (same URL, same cart "
-        "count, an inline error), look for an unselected required option (DO_OPTIONS) instead of clicking it again."
+        "product page select every required variant (size, colour, grind...), then 'Buy now' or 'Add to cart', go "
+        "to the cart and proceed to guest checkout. If 'Add to cart' changed nothing (same URL, same cart count, an "
+        "inline error), look for an unselected required option instead of clicking it again."
     ),
     SiteArchetype.LOCATION_DELIVERY: (
-        "STRATEGY (LOCATION_DELIVERY): Resolve the delivery address or pickup store FIRST (DO_LOCATION), before "
-        "browsing or adding items. Then pick a store or item, add it, meet any minimum spend with the cheapest "
-        "items, and choose the first delivery / pickup time slot when asked (DO_OPTIONS) before checkout."
+        "STRATEGY (LOCATION_DELIVERY): Set the delivery address or pickup store FIRST, before browsing or adding "
+        "items: type the test delivery address into the address / postcode field and pick the first matching "
+        "suggestion. Then pick a store or item, add it, meet any minimum spend with the cheapest items, and choose "
+        "the first available delivery / pickup time slot when asked before checkout."
     ),
     SiteArchetype.DATE_BOOKING: (
-        "STRATEGY (DATE_BOOKING): There are no product pages to browse: fill the search form first. Enter origin / "
-        "destination or city (DO_LOCATION), set the dates with DO_CALENDAR, keep the default guest count, then "
-        "submit the search. Pick the first / cheapest result and its base fare or room (DO_OPTIONS), skip every "
-        "optional add-on, upsell and insurance screen ('Continue', 'No thanks', 'Continue without'), and enter "
-        "guest / passenger details (DO_AUTH_OR_DETAILS) to reach payment."
+        "STRATEGY (DATE_BOOKING): There are no product pages to browse: the search form IS the way forward. Work "
+        "through it in order: act on its first field that is still unfilled (an empty input, or a field showing a "
+        "prompt such as 'Select dates' or 'Where to?'), and once every field shows a value, press its submit button "
+        "('Search', 'Find', 'Search flights'...). Values already in the form are fine: keep them and use the test "
+        "data only for empty fields. Until the form is submitted, do not click anything else. If a picker or popup "
+        "has just closed and every field is filled, press the submit button again, even if you pressed it before: "
+        "the earlier press may only have opened that picker. A date picker takes several steps: open it, click the "
+        "depart / check-in date (move to the next month if it is not shown), click the return / check-out date if "
+        "asked, then press its 'Done' / 'Confirm' button if it has one. After the search, pick the first / cheapest "
+        "result and its base fare or room, skip every optional add-on, upsell and insurance screen ('Continue', 'No "
+        "thanks', 'Continue without'), and fill the guest / passenger details to reach payment."
     ),
     SiteArchetype.EVENT_TICKETING: (
         "STRATEGY (EVENT_TICKETING): Open an upcoming event and click 'Find tickets' / 'Get tickets'. Choose 'Best "
-        "available' or a standard ticket tier and set quantity 1 with its stepper (DO_OPTIONS) rather than clicking "
-        "a seat map. Then advance through the delivery method (the free / e-ticket option) and the contact details "
-        "(DO_AUTH_OR_DETAILS) to payment."
+        "available' or a standard ticket tier and set quantity 1 with its '+' stepper rather than clicking a seat "
+        "map. Then advance through the delivery method (the free / e-ticket option) and the contact details to "
+        "payment."
     ),
     SiteArchetype.SUBSCRIPTION_OR_GATED: (
         "STRATEGY (SUBSCRIPTION_OR_GATED): Select the starter / lowest-tier plan or the default box configuration, "
-        "answering each required step with DO_OPTIONS. Expect an email, sign-in or account gate before payment; "
-        "route it to DO_AUTH_OR_DETAILS (guest or email-only where offered) rather than clicking around it."
+        "answering each required step with its default or cheapest choice. Expect an email or sign-in gate before "
+        "payment: take a guest or email-only path where offered (type the test email); if only a sign-in or account "
+        "creation remains, report it as blocked."
     ),
 }
 
@@ -133,6 +145,14 @@ async def classify_entry(stagehand: Any, url: str, timeout_ms: int = 90_000) -> 
     return classification
 
 
+async def _dismiss(stagehand: Any, page: Any, hints: dict[str, Any], timeout_ms: int) -> None:
+    """One safety-checked act() to clear the overlay; a failure just leaves it for the loop to handle."""
+    try:
+        await cdp_act(stagehand, page, DISMISS_INSTRUCTION, hints=hints, timeout_ms=timeout_ms)
+    except (ActionRefused, *BROWSER_ERRORS) as error:
+        log.info("  Step 0: could not dismiss the overlay (%s)", str(error)[:120])
+
+
 async def classify_landing(
     stagehand: Any, page: Any, url: str, hints: dict[str, Any] | None = None, timeout_ms: int = 90_000
 ) -> EntryClassification:
@@ -146,7 +166,7 @@ async def classify_landing(
         if first.has_blocking_overlay:
             log.info("Step 0: %s overlay covers the page (%s); dismissing and classifying again",
                      first.archetype.value, first.reasoning)  # fmt: skip
-            await dismiss_overlay(stagehand, page, hints)
+            await _dismiss(stagehand, page, hints, timeout_ms)
             await settle(page, OVERLAY_SETTLE_MS)
             first = await classify_entry(stagehand, url, timeout_ms)
     except Exception as error:  # noqa: BLE001 - Step 0 is a prior; the loop runs without it

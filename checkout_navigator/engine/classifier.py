@@ -2,8 +2,8 @@
 
 `is_at_checkout` is deterministic (no model call): it reads payment-processor iframes, card fields and final-payment
 buttons from the page and from the observed elements. `determine_next_step` makes ONE structured model call that
-returns either a helper route or the exact atomic instruction (and, when it can, the index of the observed element
-to act on, so `cdp_act` needs no second model call).
+returns the exact atomic instruction (and, when it can, the index of the observed element to act on, so `cdp_act`
+needs no second model call). There are no helper routes: the model decides every click, keystroke and selection.
 """
 
 from __future__ import annotations
@@ -12,10 +12,12 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from datetime import date
+from typing import Any
 
 from pydantic import BaseModel, Field
 
+from checkout_navigator.config import CHOSEN_PERSONA_FIELDS
 from checkout_navigator.engine.cdp_guard import Observation, safe_evaluate, with_frame_retry
 
 log = logging.getLogger(__name__)
@@ -128,102 +130,308 @@ async def is_at_checkout(page: Any, observed_elements: Observation) -> bool:
 # ---------------------------------------------------------------------------
 # What must we do to get there?
 # ---------------------------------------------------------------------------
-Route = Literal["DO_DISMISS_OVERLAY", "DO_LOCATION", "DO_CALENDAR", "DO_OPTIONS", "DO_AUTH_OR_DETAILS", "DO_ACT"]
-ROUTES: tuple[str, ...] = Route.__args__  # type: ignore[attr-defined]
-
-
 class NextActionModel(BaseModel):
-    """The schema the model fills in: one decision per step."""
+    """The schema the model fills in: one atomic action per step."""
 
-    route: Route = Field(
-        description="DO_DISMISS_OVERLAY: a cookie banner, promo/newsletter popup, app banner, region selector or age "
-        "gate covers or blocks the page. DO_LOCATION: an empty delivery-address / postcode / store prompt, or an "
-        "empty origin / destination / city / suburb field of a search form. DO_CALENDAR: an empty date, "
-        "departure / return or check-in / check-out field or picker. DO_OPTIONS: a required choice (size, "
-        "variant, quantity, time slot, fare bundle, ticket tier, plan, add-on decline, insurance yes/no). "
-        "DO_AUTH_OR_DETAILS: a sign-in wall, a 'continue as guest' choice, or a required contact / passenger / "
-        "guest details form. DO_ACT: none of these; one plain action (usually a click) moves on."
-    )
     target_index: int | None = Field(
         default=None,
-        description="For DO_ACT: the [index] of the observed element to act on, if one of them is exactly right; "
-        "otherwise null",
+        description="The [index] of the observed element to act on. It MUST be the same element your instruction "
+        "names; if no listed element is exactly that one, null. The element at this index is the one acted on",
     )
     instruction: str | None = Field(
         default=None,
-        description="For DO_ACT (required): ONE atomic action in imperative form naming the exact element, e.g. "
-        "\"Click the 'Continue to seat selection' button\" or \"Click the 'Add to cart' button\". Never a payment, "
-        "place-order or submit-payment button. Do not mention buttons you are NOT clicking. Null for other routes",
+        description="ONE atomic action in imperative form naming the exact element, e.g. \"Click the 'Accept "
+        "cookies' button\", \"Type %email% into the 'Email' field\", \"Type 'Sydney' into the 'Destination' "
+        "field\", \"Select 'Mr' in the 'Title' dropdown\" or \"Click 'Add to cart'\". Never a payment, place-order "
+        "or submit-payment button. Do not mention elements you are NOT acting on. Null only when blocked",
     )
     blocked_reason: str | None = Field(
         default=None,
-        description="Only if a CAPTCHA, 'verify you are human', access-denied or bot-check page blocks all progress: "
-        "describe it. Otherwise null",
+        description="Only if a CAPTCHA, 'verify you are human', access-denied or bot-check page, or a sign-in with "
+        "no guest path, blocks all progress: describe it. Otherwise null",
     )
     reason: str = Field(description="One short sentence: what the screen shows and why this is the next step")
 
 
 @dataclass(frozen=True)
 class NextAction:
-    route: str
     instruction: str | None = None
     target: Any = None  # the observed stagehand Action to act on directly, if the model chose one
     blocked_reason: str | None = None
     reason: str = ""
+    stuck: bool = False  # the model saw no way forward, but nothing actually blocks the page: treat as stagnation
+
+
+# What a genuine block (CAPTCHA, bot check, access wall, mandatory sign-in, waiting room) says. A blocked_reason
+# that says none of this ("no actionable elements", "nothing changed") is the model being stuck, not a block.
+BLOCK_PATTERN = re.compile(
+    r"captcha|robot|human|\bbot\b|access\s*denied|forbidden|verif(?:y|ication)|sign[\s-]?in|log[\s-]?in"
+    r"|account\s*required|waiting\s*room|queue",
+    re.IGNORECASE,
+)
+
+
+def is_real_block(reason: str | None) -> bool:
+    return bool(reason and BLOCK_PATTERN.search(reason))
 
 
 DECISION_PROMPT = (
     "GOAL: move this purchase or booking flow forward until the PAYMENT step is showing (card/payment details "
-    "requested), choosing the cheapest/default option at every choice, as a guest, with no optional extras. "
-    "We stop as soon as the payment step shows, so never choose to pay, place, submit or confirm the order.\n"
+    "requested), as a guest, with no optional extras. We stop as soon as the payment step shows, so never choose to "
+    "pay, place, submit or confirm the order.\n"
     "{strategy}"
-    "Choose the single next step. Prefer a helper route whenever its widget is what blocks progress; use DO_ACT "
-    "only for one plain click.\n\n"
+    "Never clear or retype a field that already shows a value.\n"
+    "IGNORE: promotional banners, deal or destination tiles and their prices, 'from $X' offers, navigation menus, "
+    "tabs that are already active, log in / account, cart, help, language or region, and links to manage a booking, "
+    "check in, flight status or similar. They do not move a new purchase forward.\n"
+    "CHOOSING: at every choice (product, search result, variant, fare, ticket, delivery or shipping method) keep the "
+    "option that is already selected if there is one; otherwise pick the cheapest available option in the list of "
+    "results or options, and the first listed one if prices are not shown. On a store, listing or search results page add ONE such item to the "
+    "cart or select ONE such result, then go to the cart and checkout. 'Buy now' on a product page is allowed and "
+    "preferred over 'Add to cart': it goes straight to checkout.\n"
+    "Close cookie banners and popups that are in the way first. Fill required fields one at a time; a disabled "
+    "Continue button usually means a required field or choice is still empty.\n"
+    "Be decisive: every step must change the form or move to the next page; never open a menu or tab just to look.\n\n"
+    "Test data to use:\n{data}\n"
+    "Shopper details are typed as placeholders and substituted later: write them exactly as shown, e.g. "
+    "\"Type %email% into the 'Email' field\". Choose list values (title, gender, country) by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
+    "Form state (from the page itself):\n{form_state}\n"
     "Observed elements (use their [index] as target_index):\n{elements}\n\n"
     "Recent steps (do not repeat one that changed nothing):\n{history}"
 )
-# Without a Step-0 archetype the loop still needs a default plan.
+
+
+# Without a Step-0 archetype (the classification failed) the prompt keeps the form-first plan it always had.
 GENERIC_STRATEGY = (
-    "If the page shows products, pick the first available reasonably priced item and add one to the cart, then "
-    "go to the cart and checkout. On a search results page pick the first / cheapest bookable result."
+    "MAIN FORM FIRST: if the page has a search or booking form (from/to, destination, dates, guests, passengers, "
+    "location), that form IS the way forward. Work through it in order: act on its first field that is still "
+    "unfilled (an empty input, or a field showing a prompt such as 'Select dates' or 'Where to?'), and once every "
+    "field shows a value, press its submit button ('Search', 'Find', 'Search flights'...). Values already in the form "
+    "are fine: keep them and use the test data only for fields that are empty. Until the form is submitted, do not "
+    "click anything else. If a picker, calendar or popup has just closed and you are back at the search form with "
+    "every field filled, press the form's submit button again, even if you pressed it before: the earlier press may "
+    "only have opened that picker. A date picker takes several steps: open it, click the depart / check-in date "
+    "(move to the next month if it is not shown), click the return / check-out date if asked, then press its "
+    "'Done' / 'Confirm' button if it has one."
 )
 STRATEGY_NOTE = (
     "NOTE: treat the strategy above as an initial prior from the landing page. If the current page shows a "
-    "different gate (a location modal, a date picker, a login prompt, a required option), handle what the page "
-    "shows first."
+    "different gate (an address or store prompt, a date picker, a login prompt, a required option), handle what the "
+    "page shows first."
 )
 
 
 def _strategy_block(strategy: str) -> str:
+    """The Step-0 archetype's strategy with its soft-prior note, or the generic plan when there is none."""
     if not strategy:
         return f"{GENERIC_STRATEGY}\n"
     return f"{strategy}\n{STRATEGY_NOTE}\n"
 
 
-def _decision_prompt(observed: Observation, history: Sequence[str], strategy: str = "") -> str:
+def _day(value: Any) -> str:
+    """A date as a calendar shows it ('Tue 15 Dec 2026'), with the ISO form for typed date fields."""
+    if isinstance(value, date):
+        return f"{value:%a} {value.day} {value:%b %Y} ({value.isoformat()})"
+    return str(value)
+
+
+def _data_lines(context: dict[str, Any]) -> str:
+    search = context.get("search_defaults") or {}
+    dates = context.get("dates") or {}
+    persona = context.get("persona") or {}
+    lines = [
+        f"- Delivery address: {context.get('default_address', '')}",
+        f"- Search: origin {search.get('origin')}, destination {search.get('destination')}, "
+        f"city {search.get('city')}, guests {search.get('guests')}",
+    ]
+    if dates:
+        lines.append(
+            f"- Dates: depart / check-in {_day(dates.get('depart'))}, return / check-out {_day(dates.get('return'))}"
+        )
+    typed = [f"%{key}%" for key in persona if key not in CHOSEN_PERSONA_FIELDS]
+    chosen = [f"{key}={persona[key]}" for key in persona if key in CHOSEN_PERSONA_FIELDS]
+    lines.append(f"- Shopper (typed): {', '.join(typed)}")
+    if chosen:
+        lines.append(f"- Shopper (chosen from lists): {', '.join(chosen)}")
+    return "\n".join(lines)
+
+
+FIELD_TAGS = ("input", "select", "textarea")
+CHOICE_TYPES = ("checkbox", "radio")
+CHOICE_ROLES = ("checkbox", "radio", "option", "tab")
+
+
+def _control_name(control: dict[str, Any]) -> str:
+    """A short human label for one scanned control."""
+    name = str(control.get("text") or "").strip() or str(control.get("label") or "").split(" | ")[0].strip()
+    return name[:60] or control.get("tag", "?")
+
+
+# A field that shows a prompt instead of a value: "Select travel dates", "Choose destination", "Where to?".
+PROMPT_TEXT = re.compile(
+    r"^\s*(?:(?:select|choose|pick|enter|add)\b.{0,30}\b(?:dates?|departure|return|check[\s-]?(?:in|out)|origin"
+    r"|destination|location|from|to|city|suburb|address|guests?|passengers?|travell?ers?|rooms?|time)\b"
+    r"|where\s+(?:to|from)\b|when\b)",
+    re.IGNORECASE,
+)
+
+
+def _shows_prompt(control: dict[str, Any]) -> bool:
+    if control.get("disabled") or _is_choice(control):
+        return False
+    shown = str(control.get("text") or control.get("value") or "").strip()
+    if control.get("tag") in FIELD_TAGS and not shown:
+        return False  # an empty input is covered by the required check, and its label is not a prompt
+    return bool(PROMPT_TEXT.search(shown))
+
+
+def _is_choice(control: dict[str, Any]) -> bool:
+    return control.get("type") in CHOICE_TYPES or control.get("role") in CHOICE_ROLES
+
+
+def _names(controls: Sequence[dict[str, Any]], limit: int) -> str:
+    names = list(dict.fromkeys(_control_name(c) for c in controls))  # de-duplicated, in page order
+    more = f" (+{len(names) - limit} more)" if len(names) > limit else ""
+    return "; ".join(f"'{n}'" for n in names[:limit]) + more
+
+
+SUBMIT_TEXT = re.compile(r"\b(?:search|find|continue|next|submit|go)\b", re.IGNORECASE)
+
+
+def _is_button(control: dict[str, Any]) -> bool:
+    return control.get("tag") == "button" or control.get("role") == "button" or control.get("type") == "submit"
+
+
+def _filled_value(control: dict[str, Any]) -> str:
+    """The value a visible form field shows, or '' if it shows none (empty, a prompt, or not a field at all).
+
+    Inputs count by their value. Comboboxes and picker buttons (aria-haspopup / aria-controls) count by their text,
+    when that text is a value rather than a prompt and differs from the field's own label."""
+    if control.get("disabled") or _is_choice(control):
+        return ""
+    if control.get("tag") in FIELD_TAGS:
+        if control.get("type") in ("password", "submit", "button", "reset", "image"):
+            return ""
+        return str(control.get("value") or "").strip()
+    if control.get("role") == "combobox" or (_is_button(control) and control.get("popup")):
+        text = str(control.get("text") or "").strip()
+        label = str(control.get("label") or "").split(" | ")[0].strip()
+        if text and label and text.lower() != label.lower() and not _shows_prompt(control):
+            return text
+    return ""
+
+
+def _masked(value: str, persona: dict[str, str]) -> str:
+    """Shopper details stay placeholders in the prompt, as they are when typed."""
+    for key, secret in persona.items():
+        if key not in CHOSEN_PERSONA_FIELDS and secret and str(secret).strip() and str(secret).strip() in value:
+            value = value.replace(str(secret).strip(), f"%{key}%")
+    return value
+
+
+def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None) -> str:
+    """What the DOM scan knows and the observed descriptions do not: required fields still empty, fields already
+    filled, disabled and available submit buttons, current selections and what is inside an open dialog. One line
+    per non-empty category."""
+    persona = persona or {}
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    empty_required = [
+        c for c in controls
+        if c.get("required") and not c.get("disabled")
+        and ((_is_choice(c) and not c.get("checked"))
+             or (not _is_choice(c) and (c.get("tag") in FIELD_TAGS or c.get("role") == "combobox")
+                 and not str(c.get("value") or "").strip()))
+    ]  # fmt: skip
+    disabled_buttons = [
+        c for c in controls
+        if c.get("disabled") and (c.get("tag") == "button" or c.get("role") == "button" or c.get("type") == "submit")
+    ]  # fmt: skip
+    selected = [c for c in controls if c.get("checked") and _is_choice(c)]
+    prompting = [c for c in controls if _shows_prompt(c) and c not in empty_required]
+    in_dialog = [c for c in controls if c.get("in_dialog")]
+    filled = list(dict.fromkeys(
+        f"'{str(c.get('label') or '').split(' | ')[0].strip()[:40] or _control_name(c)}' = '{_masked(v, persona)[:40]}'"
+        for c in controls if (v := _filled_value(c))
+    ))  # fmt: skip
+    submits = [c for c in controls if _is_button(c) and not c.get("disabled") and SUBMIT_TEXT.search(_control_name(c))]
+    lines = []
+    if empty_required:
+        lines.append(f"- Required but still empty: {_names(empty_required, 8)}")
+    if prompting:
+        lines.append(f"- Fields still showing a prompt, not a value (unfilled): {_names(prompting, 6)}")
+    if filled:
+        more = f" (+{len(filled) - 8} more)" if len(filled) > 8 else ""
+        lines.append(f"- Fields already showing a value (keep them): {'; '.join(filled[:8])}{more}")
+    if submits:
+        lines.append(f"- Submit-like buttons available: {_names(submits, 4)}")
+    if disabled_buttons:
+        lines.append(f"- Disabled buttons: {_names(disabled_buttons, 6)}")
+    if selected:
+        lines.append(f"- Already selected: {_names(selected, 8)}")
+    if in_dialog:
+        lines.append(f"- Inside an open dialog: {_names(in_dialog, 8)}")
+    if hidden := int(dom.get("a11y_hidden_count") or 0):
+        lines.append(
+            f"- Note: {hidden} visible controls are hidden from the accessibility tree; the observed-element list may "
+            "be missing them. Trust this form state."
+        )
+    return "\n".join(lines) or "- (nothing required, disabled or selected was found)"
+
+
+def _decision_prompt(observed: Observation, history: Sequence[str], context: dict[str, Any]) -> str:
     return DECISION_PROMPT.format(
-        strategy=_strategy_block(strategy),
+        strategy=_strategy_block(str(context.get("strategy") or "")),
+        data=_data_lines(context),
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
-        overlay=bool(observed.dom.get("overlay")),
+        overlay="yes" if observed.dom.get("overlay") else "no",
+        form_state=form_state(observed.dom, context.get("persona") or {}),
         elements=observed.describe(),
         history="\n".join(f"- {h}" for h in history[-6:]) or "(none yet)",
     )
+
+
+def persona_variables(instruction: str | None, persona: dict[str, str]) -> dict[str, str]:
+    """The %name% placeholders an instruction uses, with their values (substituted by Stagehand, never prompted)."""
+    if not instruction:
+        return {}
+    return {key: value for key, value in persona.items() if f"%{key}%" in instruction}
+
+
+# A label the instruction quotes: 'Continue' or "Add to cart". The opening quote must start a word and the closing
+# one end it, so apostrophes inside a label ("Don't add") stay part of it.
+QUOTED_LABEL = re.compile(r"""(?:^|(?<=[\s(]))['"‘“](.+?)['"’”](?=$|[\s.,;:!?)])""")
+WORD = re.compile(r"[a-z0-9$]+")
+
+
+def target_matches_instruction(instruction: str, description: str) -> bool:
+    """False only when the instruction quotes labels and the chosen element's description shares too few words with
+    every one of them: then the index and the instruction point at different elements. No quoted label: no check."""
+    labels = QUOTED_LABEL.findall(instruction or "")
+    if not labels:
+        return True
+    described = set(WORD.findall(description.lower()))
+    for label in labels:
+        words = [w for w in WORD.findall(label.lower()) if len(w) > 2 or w.isdigit()] or WORD.findall(label.lower())
+        if words and sum(w in described for w in words) / len(words) >= 0.5:
+            return True
+    return False
 
 
 async def determine_next_step(
     stagehand: Any,
     observed_elements: Observation,
     history: Sequence[str] = (),
-    timeout_ms: int = 90_000,
-    strategy: str = "",
+    context: dict[str, Any] | None = None,
 ) -> NextAction:
-    """One extract() call that returns the route (and, for DO_ACT, the exact instruction and target).
+    """One extract() call that returns the exact atomic instruction (and, where it can, the observed target).
 
-    `strategy` is the Step-0 archetype's text (see `archetype.py`); it biases the choice but the page overrides it.
+    `context["strategy"]` is the Step-0 archetype's text (see `archetype.py`): it biases the choice, the page wins.
     """
-    prompt = _decision_prompt(observed_elements, history, strategy)
+    context = context or {}
+    timeout_ms = int(context.get("llm_timeout_ms") or 90_000)
+    prompt = _decision_prompt(observed_elements, history, context)
     try:
         result = await with_frame_retry(
             lambda: stagehand.extract(prompt, NextActionModel, timeout=timeout_ms), "decide next step"
@@ -233,34 +441,33 @@ async def determine_next_step(
         log.warning("  Decision call failed (%s); falling back to the first observed element", str(error)[:160])
         return _fallback(observed_elements, f"decision failed: {error}")
 
+    if decision.blocked_reason:
+        if is_real_block(decision.blocked_reason):
+            return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
+        log.info("  blocked_reason %r names no CAPTCHA / sign-in wall; treating the step as stuck",
+                 decision.blocked_reason)  # fmt: skip
+        return NextAction(stuck=True, reason=decision.blocked_reason)
     target = None
-    if decision.route == "DO_ACT":
-        index = decision.target_index
-        if index is not None and 0 <= index < len(observed_elements.actions):
-            target = observed_elements.actions[index]
-        if not decision.instruction:
-            if target is None:
-                return _fallback(observed_elements, decision.reason)
-            decision.instruction = f"Click {getattr(target, 'description', 'the element')}"
-    return NextAction(
-        route=decision.route,
-        instruction=decision.instruction,
-        target=target,
-        blocked_reason=decision.blocked_reason,
-        reason=decision.reason,
-    )
+    index = decision.target_index
+    if index is not None and 0 <= index < len(observed_elements.actions):
+        target = observed_elements.actions[index]
+        description = str(getattr(target, "description", "") or "")
+        if decision.instruction and not target_matches_instruction(decision.instruction, description):
+            # The index and the instruction disagree: trust the instruction and let cdp_act find its element.
+            log.info("  target_index %d (%r) does not match %r; locating by instruction", index, description,
+                     decision.instruction)  # fmt: skip
+            target = None
+    if not decision.instruction:
+        if target is None:
+            return _fallback(observed_elements, decision.reason)
+        decision.instruction = f"Click {getattr(target, 'description', 'the element')}"
+    return NextAction(instruction=decision.instruction, target=target, reason=decision.reason)
 
 
 def _fallback(observed: Observation, reason: str) -> NextAction:
-    """Without a decision: dismiss an overlay if one is up, else act on the first observed element."""
-    if observed.dom.get("overlay"):
-        return NextAction(route="DO_DISMISS_OVERLAY", reason=reason)
+    """Without a decision: act on the first observed element."""
     if observed.actions:
         first = observed.actions[0]
-        return NextAction(
-            route="DO_ACT", instruction=f"Click {getattr(first, 'description', 'the element')}", target=first,
-            reason=reason,
-        )  # fmt: skip
-    return NextAction(
-        route="DO_ACT", instruction="Click the primary button that continues to the next step", reason=reason
-    )
+        return NextAction(instruction=f"Click {getattr(first, 'description', 'the element')}", target=first,
+                          reason=reason)  # fmt: skip
+    return NextAction(instruction="Click the primary button that continues to the next step", reason=reason)
