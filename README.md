@@ -45,6 +45,7 @@ Every run also gets its own folder, `logs/<site>/<date>_<time>/` (e.g. `logs/www
 
 - `run.log`: every log line at DEBUG level, with timestamps and the module that wrote it, plus Stagehand's own `[stagehand]` lines and the per-request HTTP lines that the console leaves out. A failed run's traceback is here.
 - `result.json`: the final status dictionary.
+- `screenshots/`: one JPEG of the viewport per step, taken after the model decides and before it acts, named after the action (e.g. `step-03_click-the-continue-button.jpg`), plus `final.jpg` or one for how the run ended (`checkout-reached`, `safety-brake`, `no-change`).
 
 | Status | Meaning |
 | --- | --- |

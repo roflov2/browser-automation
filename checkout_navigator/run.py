@@ -42,7 +42,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-async def main_async(args: argparse.Namespace) -> dict[str, Any]:
+async def main_async(args: argparse.Namespace, screenshot_dir: Path | None = None) -> dict[str, Any]:
     url = args.url if args.url.startswith(("http://", "https://")) else f"https://{args.url}"
     config = load_config(
         max_steps=args.max_steps,
@@ -63,6 +63,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     )
     log.debug("  profile %s | address %s", config.browser.user_data_dir, config.default_address)
     context = config.context(load_site_hints(url))
+    context["screenshot_dir"] = screenshot_dir
     async with open_session(config) as (stagehand, page):
         try:
             result = await reach_checkout(stagehand, page, url, context)
@@ -106,7 +107,7 @@ def main(argv: list[str] | None = None) -> None:
     log.info("Logging to %s", run_log.directory)
     result: dict[str, Any]
     try:
-        result = asyncio.run(main_async(args))
+        result = asyncio.run(main_async(args, run_log.directory / "screenshots"))
     except KeyboardInterrupt:
         result = {"status": "INTERRUPTED", "url": args.url}
     except Exception as error:  # noqa: BLE001 - any failure becomes the ERROR status
