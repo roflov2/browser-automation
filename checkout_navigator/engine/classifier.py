@@ -221,7 +221,8 @@ DECISION_PROMPT = (
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Form state (from the page itself):\n{form_state}\n"
     "Observed elements (use their [index] as target_index):\n{elements}\n\n"
-    "Recent steps (do not repeat one that changed nothing):\n{history}"
+    "Recent steps (do not repeat one that changed nothing; if clicking a product card left you on the same page, "
+    "click its title link or price instead, or pick another card; never click the same card twice):\n{history}"
 )
 
 

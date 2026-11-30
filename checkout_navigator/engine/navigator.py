@@ -47,12 +47,15 @@ from checkout_navigator.engine.cdp_guard import (
     wait_out_queue,
 )
 from checkout_navigator.engine.classifier import (
+    CLICK_VERB,
+    QUOTED_LABEL,
     TYPE_VERB,
     NextAction,
     canonical_placeholders,
     determine_next_step,
     is_at_checkout,
     persona_variables,
+    target_matches_instruction,
     typed_text,
     unknown_placeholder_message,
     unknown_placeholders,
@@ -189,9 +192,47 @@ async def do_step(stagehand: Any, page: Any, decision: NextAction, context: dict
     return outcome.success
 
 
-def _outcome_note(done: bool, before: Observation, after: dict[str, Any], url_after: str) -> str:
+# A click meant to open another page: a product card, tile or link. Clicks meant to stay on the page (option
+# swatches, size, quantity, accordions, tabs, 'show more') are told apart by NOT_NAVIGATION.
+PRODUCT_CARD = re.compile(r"\bproduct\s*(?:card|tile|link|image|title|name)\b", re.IGNORECASE)
+OPENS_PAGE = re.compile(r"\blink\b", re.IGNORECASE)
+NOT_NAVIGATION = re.compile(
+    r"swatch|colou?r|\bsize\b|quantity|\bqty\b|accordion|\btab\b|expand|collapse|show\s*more|read\s*more|"
+    r"\bview\s*more\b|toggle|dropdown|\bmenu\b|filter|sort|\bclose\b|dismiss|cookie",
+    re.IGNORECASE,
+)
+LINK_XPATH = re.compile(r"/a(?:\[\d+\])?$", re.IGNORECASE)
+
+
+def _clicks_a_link(decision: NextAction | None, before: Observation) -> bool:
+    """True for a click step that should open another page: the instruction or target names a product card or a
+    link, the target is an <a> element, or the label it quotes belongs to a scanned <a> control."""
+    if decision is None or not decision.instruction or not CLICK_VERB.search(decision.instruction):
+        return False
+    target = decision.target
+    description = str(getattr(target, "description", "") or "") if target is not None else ""
+    if PRODUCT_CARD.search(f"{decision.instruction} {description}"):
+        return True  # before NOT_NAVIGATION: a product's own name may say 'colour' or 'size'
+    if NOT_NAVIGATION.search(f"{decision.instruction} {description}"):
+        return False
+    if OPENS_PAGE.search(f"{decision.instruction} {description}"):
+        return True
+    xpath = str(getattr(target, "selector", "") or "").removeprefix("xpath=") if target is not None else ""
+    if LINK_XPATH.search(xpath):
+        return True
+    if not QUOTED_LABEL.search(decision.instruction):
+        return False
+    links = [c for c in before.controls if c.get("tag") == "a"]
+    return any(target_matches_instruction(decision.instruction, f"{c.get('text') or ''} {c.get('label') or ''}")
+               for c in links)  # fmt: skip
+
+
+def _outcome_note(
+    done: bool, before: Observation, after: dict[str, Any], url_after: str, decision: NextAction | None = None
+) -> str:
     """The history suffix for a step, saying what the action did to the page, so that a click that only opened a
-    picker does not read as 'search done'. Uses one cheap DOM scan taken after the step; no model call."""
+    picker does not read as 'search done', and a product card that did not open does not read as 'ok'. Uses one
+    cheap DOM scan taken after the step; no model call."""
     if not done:
         return "no effect"
     if url_after and before.url and url_after != before.url:
@@ -204,6 +245,9 @@ def _outcome_note(done: bool, before: Observation, after: dict[str, Any], url_af
         return "ok (opened a dialog; same page)"
     if dialogs_after < dialogs_before or (overlay_before and not overlay_after):
         return "ok (closed a dialog; same page)"
+    if _clicks_a_link(decision, before):
+        # A carousel rotating on its own changes the page, so a changed DOM is no proof the click did anything.
+        return "ok (same page: the link did not open)"
     if compute_dom_hash(Observation(dom=after, url=url_after)) == compute_dom_hash(before):
         return "no visible effect (same page)"
     return "ok"
@@ -275,7 +319,8 @@ async def _act(
 
     url_after = await _url(page)
     after = await scan_dom(page) if done and url_after == url_before else {}
-    history.append(f"step {step}: {decision.instruction} -> {_outcome_note(done, elements, after, url_after)}")
+    note = _outcome_note(done, elements, after, url_after, decision)
+    history.append(f"step {step}: {decision.instruction} -> {note}")
     return None
 
 

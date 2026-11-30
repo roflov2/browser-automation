@@ -571,6 +571,11 @@ JS_SCAN = (
     };
     const sel = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
         + '[role="checkbox"], [role="combobox"], input:not([type="hidden"]), select, textarea';
+    // Auto-rotating carousels change the page on their own; their controls, headings and text are kept out of the
+    // stagnation hash (in_carousel, headings_stable, text_len_stable).
+    const CAROUSEL = '[aria-roledescription="carousel" i], [role="region"][aria-live]:has([aria-roledescription="slide" i]), '
+        + '.swiper, .slick-slider, .splide, .flickity-enabled, .glide, .owl-carousel';
+    const inCarousel = el => { try { return !!el.closest(CAROUSEL); } catch (e) { return false; } };
     const out = { url: location.href, title: document.title, iframes: [], controls: [], dialogs: 0, overlay: false,
                   headings: [], text_len: 0, a11y_hidden_count: 0 };
     const docs = [document];
@@ -597,7 +602,7 @@ JS_SCAN = (
                 popup: el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-controls'),
                 // Visible but removed from the accessibility tree (a closed modal can leave this behind), so
                 // observe(), which reads that tree, cannot see it.
-                a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]') };
+                a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]'), in_carousel: inCarousel(el) };
             if (tag === 'select') {
                 const opts = dropdownOptions(el), bad = opts.filter(o => o.reason);
                 if (bad.length) {
@@ -619,9 +624,17 @@ JS_SCAN = (
         const r = el.getBoundingClientRect();
         if (vis(el) && r.width > 120 && r.height > 50) { out.overlay = true; if (el.matches('[role="dialog"], [aria-modal="true"]')) out.dialogs++; }
     }
-    out.headings = Array.from(document.querySelectorAll('h1, h2, [role="heading"]')).filter(vis)
-        .map(h => clean(h.innerText).slice(0, 80)).filter(Boolean).slice(0, 8);
+    const headings = Array.from(document.querySelectorAll('h1, h2, [role="heading"]')).filter(vis);
+    out.headings = headings.map(h => clean(h.innerText).slice(0, 80)).filter(Boolean).slice(0, 8);
+    out.headings_stable = headings.filter(h => !inCarousel(h)).map(h => clean(h.innerText).slice(0, 80))
+        .filter(Boolean).slice(0, 8);
     out.text_len = document.body ? document.body.innerText.length : 0;
+    let carouselText = 0;
+    try {
+        for (const c of document.querySelectorAll(CAROUSEL))
+            if (!c.parentElement || !inCarousel(c.parentElement)) carouselText += (c.innerText || '').length;
+    } catch (e) {}
+    out.text_len_stable = Math.max(0, out.text_len - carouselText);
     return out;
 })()"""
 )
@@ -726,17 +739,20 @@ def compute_dom_hash(observed: Observation | list[Any]) -> str:
 
     Built from the deterministic DOM scan (control text, label, value, checked/disabled state, dialogs, headings) so
     that the same screen always hashes the same even when the model's observe() returns a different subset. Filling
-    a field, opening a drawer or ticking a box changes it. A bare list of observed actions is hashed by their
+    a field, opening a drawer or ticking a box changes it. Controls, headings and text inside an auto-rotating
+    carousel are left out (the scan's `in_carousel`, `headings_stable`, `text_len_stable`): the carousel changes them
+    on its own, and that is not the page responding to a step. A bare list of observed actions is hashed by their
     normalised descriptions and selectors.
     """
     parts: list[str] = []
     if isinstance(observed, Observation) and observed.dom:
         dom = observed.dom
         for c in dom.get("controls") or []:
-            parts.append("|".join(str(c.get(k, "")) for k in HASHED_CONTROL_KEYS))
+            if not c.get("in_carousel"):
+                parts.append("|".join(str(c.get(k, "")) for k in HASHED_CONTROL_KEYS))
         parts.append(f"dialogs={dom.get('dialogs')}|overlay={dom.get('overlay')}")
-        parts.extend(dom.get("headings") or [])
-        parts.append(f"text≈{int(dom.get('text_len') or 0) // 50}")
+        parts.extend(dom.get("headings_stable", dom.get("headings")) or [])
+        parts.append(f"text≈{int(dom.get('text_len_stable', dom.get('text_len')) or 0) // 50}")
     else:
         actions = observed.actions if isinstance(observed, Observation) else observed
         for action in actions:
