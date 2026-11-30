@@ -29,7 +29,8 @@ python -m checkout_navigator.run --url ...          # same thing; `checkout-navi
 | `--headless` | off (`HEADLESS`) | Run Chrome without a window |
 | `--profile-dir` | `.chrome-profile/` (`CHROME_PROFILE_DIR`) | Persistent Chrome profile, so a sign-in is kept between runs |
 | `--address` | `240 City Walk, Canberra ACT 2601` (`DEFAULT_ADDRESS`) | Delivery address to use |
-| `-v` | off | Debug logging |
+| `-v` | off | Debug logging on the console too (the log file always has it) |
+| `--log-dir` | `logs/` | Where each run's log folder is written |
 
 It prints one JSON status dictionary and exits with 0 for `DONE` and 1 for anything else:
 
@@ -38,7 +39,12 @@ It prints one JSON status dictionary and exits with 0 for `DONE` and 1 for anyth
  "tokens": {"input": 84210, "cached_input": 0, "output": 3120, "reasoning": 0, "total": 87330}}
 ```
 
-`tokens` adds up every model call in the run, as Stagehand counts them (Azure calls included). It is followed by a one-line total on stderr, e.g. `Tokens: 87,330 (84,210 in, 3,120 out)`.
+`tokens` adds up every model call in the run, as Stagehand counts them (Azure calls included). It is followed by a one-line summary, e.g. `Finished: DONE after 7 steps in 94s | tokens 87,330 (84,210 in, 3,120 out)`.
+
+Every run also gets its own folder, `logs/<site>/<date>_<time>/` (e.g. `logs/www.qantas.com/2026-11-30_14-05-09/`), holding:
+
+- `run.log`: every log line at DEBUG level, with timestamps and the module that wrote it, plus Stagehand's own `[stagehand]` lines and the per-request HTTP lines that the console leaves out. A failed run's traceback is here.
+- `result.json`: the final status dictionary.
 
 | Status | Meaning |
 | --- | --- |
