@@ -423,13 +423,24 @@ async def with_frame_retry(call: Callable[[], Awaitable[T]], what: str) -> T:
 # Signals: disabled / aria-disabled; 'sold out', 'out of stock', 'unavailable', 'notify me' in the text or labels;
 # availability data attributes; disabled/unavailable/sold-out CSS classes; a greyed-out look (faded opacity,
 # not-allowed cursor); a struck-through label (a struck PRICE is a sale's was-price, not unavailability); and the
-# diagonal line many swatches draw across themselves with a thin rotated ::before/::after.
+# diagonal line many swatches draw across themselves with a thin rotated ::before/::after. A native <select>'s own
+# options are checked one by one (`dropdownOptions`): disabled (or in a disabled <optgroup>), sold-out wording in the
+# text, label or title, or an unavailable class; the 'Select a size' placeholder is not an option.
 JS_UNAVAILABLE = r"""
     const SOLD_OUT = /\b(sold\s*out|out\s*of\s*stock|unavailable|not\s*available|no\s*stock|notify\s*me|email\s*me\s*when)\b/i;
+    const UNAVAILABLE_CLASS = /(^|[\s_-])(disabled|unavailable|not-?available|sold-?out|soldout|out-?of-?stock|oos|crossed(-?out)?|strike(-?through)?|struck)($|[\s_-])/i;
+    const optionReason = o => {
+        if (o.disabled || (o.parentElement && o.parentElement.tagName === 'OPTGROUP' && o.parentElement.disabled)) return 'disabled';
+        if (SOLD_OUT.test([o.text, o.label, o.title, o.getAttribute('data-availability')].filter(Boolean).join(' '))) return 'sold out';
+        if (UNAVAILABLE_CLASS.test(o.getAttribute('class') || '')) return 'greyed out';
+        return '';
+    };
+    const dropdownOptions = s => Array.from(s.options)
+        .filter((o, i) => !(i === 0 && (!o.value || /^\s*(-+|select|choose|please|pick)\b/i.test(o.text))))
+        .map(o => ({ text: (o.text || '').replace(/\s+/g, ' ').trim().slice(0, 40), value: o.value, reason: optionReason(o) }));
     const unavailableReason = el => {
         if (!el || el.nodeType !== 1) return '';
         const doc = el.ownerDocument, view = doc.defaultView;
-        const UNAVAILABLE_CLASS = /(^|[\s_-])(disabled|unavailable|not-?available|sold-?out|soldout|out-?of-?stock|oos|crossed(-?out)?|strike(-?through)?|struck)($|[\s_-])/i;
         const PRICE = /[$£€¥]\s*\d|\b\d+[.,]\d{2}\b/;
         let label = el.closest('label');
         if (!label && el.id) { try { label = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); } catch (e) {} }
@@ -549,6 +560,14 @@ JS_SCAN = (
                 // Visible but removed from the accessibility tree (a closed modal can leave this behind), so
                 // observe(), which reads that tree, cannot see it.
                 a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]') };
+            if (tag === 'select') {
+                const opts = dropdownOptions(el), bad = opts.filter(o => o.reason);
+                if (bad.length) {
+                    control.unavailable_options = bad.slice(0, 10).map(o => `${o.text} (${o.reason})`);
+                    control.all_options_unavailable = bad.length === opts.length;
+                    control.options_sold_out = bad.some(o => o.reason === 'sold out');
+                }
+            }
             if (isChoice(el)) { control.choice = true; control.group = groupOf(el, doc); control.option = optionOf(el, doc); }
             if (!control.text && !control.label && !control.option) continue;
             if (control.a11y_hidden) out.a11y_hidden_count++;
@@ -658,6 +677,12 @@ async def actions_unavailable(page: Any, actions: list[Any]) -> dict[int, str]:
     return {i: str(r) for i, r in enumerate(reasons) if r}
 
 
+# What makes two scans of the same screen differ; a11y_hidden is diagnostic only, not hashed.
+HASHED_CONTROL_KEYS = (
+    "tag", "role", "text", "label", "value", "checked", "disabled", "unavailable", "unavailable_options",
+)  # fmt: skip
+
+
 def compute_dom_hash(observed: Observation | list[Any]) -> str:
     """A stable hash of what the user can interact with, for stagnation detection on SPAs.
 
@@ -669,13 +694,8 @@ def compute_dom_hash(observed: Observation | list[Any]) -> str:
     parts: list[str] = []
     if isinstance(observed, Observation) and observed.dom:
         dom = observed.dom
-        for c in dom.get("controls") or []:  # a11y_hidden is diagnostic only: not hashed
-            parts.append(
-                "|".join(
-                    str(c.get(k, ""))
-                    for k in ("tag", "role", "text", "label", "value", "checked", "disabled", "unavailable")
-                )
-            )
+        for c in dom.get("controls") or []:
+            parts.append("|".join(str(c.get(k, "")) for k in HASHED_CONTROL_KEYS))
         parts.append(f"dialogs={dom.get('dialogs')}|overlay={dom.get('overlay')}")
         parts.extend(dom.get("headings") or [])
         parts.append(f"text≈{int(dom.get('text_len') or 0) // 50}")
@@ -715,6 +735,23 @@ JS_ELEMENTS_UNAVAILABLE = (
         const control = el.closest('button, a, [role="button"], [role="option"], [role="radio"], input, select, label') || el;
         return unavailableReason(control) || (control !== el ? unavailableReason(el) : '');
     });
+})"""
+)
+# Whether the option a dropdown choice names (by text or value) is unavailable: its reason, '' if not or not found.
+JS_DROPDOWN_OPTION_UNAVAILABLE = (
+    "((xpath, choice) => {"
+    + JS_UNAVAILABLE
+    + r"""
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return ''; }
+    const select = el && el.nodeType === 1 ? (el.tagName === 'SELECT' ? el : el.closest('select') || el.querySelector('select')) : null;
+    if (!select) return '';
+    const want = String(choice || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const opts = dropdownOptions(select);
+    const hit = opts.find(o => o.text.toLowerCase() === want || String(o.value).toLowerCase() === want)
+        || opts.find(o => want && o.text.toLowerCase().startsWith(want));
+    return hit ? hit.reason : '';
 })"""
 )
 JS_PAGE_STATE = r"""(() => {
@@ -769,6 +806,8 @@ async def brake_check(page: Any, action: Any, instruction: str | None, never_cli
         refused = never_click_match(text, never_click)
         if refused:
             raise ActionRefused(f"{text[:120]!r} is on the never-click list ({refused!r})")
+    if method == "selectOptionFromDropdown":
+        await _dropdown_check(page, action, description)
     if action is not None and method not in TYPING_METHODS:
         reason = (await actions_unavailable(page, [action])).get(0)
         if reason:
@@ -776,6 +815,23 @@ async def brake_check(page: Any, action: Any, instruction: str | None, never_cli
                 f"{(description or live)[:120]!r} is unavailable ({reason}); greyed-out, crossed-out and sold-out "
                 "options cannot be chosen, pick an available one"
             )
+
+
+async def _dropdown_check(page: Any, action: Any, description: str) -> None:
+    """ActionRefused if a native dropdown choice names an option that is disabled, sold out or greyed out."""
+    xpath = _xpath(str(getattr(action, "selector", "") or ""))
+    arguments = list(getattr(action, "arguments", None) or [])
+    if not xpath or not arguments:
+        return
+    choice = str(arguments[0])
+    reason = await safe_evaluate(
+        page, f"{JS_DROPDOWN_OPTION_UNAVAILABLE}({json.dumps(xpath)}, {json.dumps(choice)})", default=""
+    )
+    if reason:
+        raise ActionRefused(
+            f"dropdown option {choice[:60]!r} in {description[:80]!r} is unavailable ({reason}); choose an available "
+            "option from the list"
+        )
 
 
 @dataclass(frozen=True)
