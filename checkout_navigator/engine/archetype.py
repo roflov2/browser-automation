@@ -6,7 +6,7 @@ call on the first screenshot picks one of five entry archetypes; its strategy te
 (`determine_next_step`) as a soft prior, and the decision prompt says the live page overrides it. The strategy is
 never added to observe() or to the act() calls. Only CATALOG_RETAIL changes what observe() looks for
 (`observe_instruction`): on a store its product cards are the way forward, so they are listed instead of left out
-as deal tiles.
+as deal tiles, and on a product page (`is_product_page`) its option pickers and buy button are listed instead.
 
 If a cookie wall, age gate or similar covers the page, it is dismissed and the page classified once more, so the
 archetype reflects the storefront rather than the overlay. A domain can pin its archetype in `site_hints.yaml`
@@ -17,9 +17,11 @@ uses the neutral `GENERIC_STRATEGY` in classifier.py, which carries no archetype
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
@@ -81,11 +83,15 @@ ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
         "on a homepage or category page, product cards ARE the way forward, so open the cheapest product card in the "
         "observed elements. If none is listed, open a category or 'Shop now' link from the page body. Use the site "
         "search only as a last resort, when the page shows neither: type a short generic term (e.g. 'socks'), then "
-        "press its Search button or Enter on the very next step. On the product page select every required variant "
-        "(size, colour, grind...), then 'Buy now' or 'Add to cart', go to the cart and proceed to guest checkout. If "
-        "'Add to cart' changed nothing (same URL, same cart count, an inline error), look for an unselected required "
-        "option instead of clicking it again. Click 'Add to cart' or 'Buy now' only on a product page, or on a "
-        "product card's own button listed in the observed elements; never the header cart or bag icon."
+        "press its Search button or Enter on the very next step. Once a product page is open, that product is "
+        "chosen: don't open other products, colours or 'similar' items, even cheaper ones. Before 'Add to cart', "
+        "choose every option listed under 'Options not chosen yet' (size, colour, grind...), one per step; scroll "
+        "down if the size picker isn't listed. Never change an option shown under 'Already selected'. Then click "
+        "'Buy now' or 'Add to cart'. If 'Add to cart' changed nothing (same URL, same cart count, an inline error), "
+        "look for an unselected required option instead of clicking it again. After 'Add to cart' succeeds, go "
+        "straight to the cart or checkout (a 'Checkout' / 'View bag' button in an open panel counts) and proceed to "
+        "guest checkout. Click 'Add to cart' or 'Buy now' only on a product page, or on a product card's own button "
+        "listed in the observed elements; never the header cart or bag icon."
     ),
     SiteArchetype.LOCATION_DELIVERY: (
         "STRATEGY (LOCATION_DELIVERY): Set the delivery address FIRST, before browsing or adding "
@@ -136,14 +142,60 @@ OBSERVE_RETAIL = (
     f"{OBSERVE_CTA}{OBSERVE_LEAVE_OUT}promotional banners. {OBSERVE_LIMIT}"
 )
 
+# observe() on a store's product page: the product is chosen, so its option pickers and buy button get the element
+# budget, not the swatches, 'similar' carousels and other priced links around them.
+OBSERVE_PRODUCT = (
+    f"{OBSERVE_LEAD}"
+    "Then every option group of this product that must be chosen before buying (size, colour, fit, quantity...), "
+    "listing each group's options, the ones not yet chosen first. Then its 'Add to cart' / 'Add to bag' / 'Buy now' "
+    "button. Then, if a cart or bag panel is open, its 'Checkout' or 'View bag' button. Leave out other products: "
+    "similar, related, recommended, 'picked for you' or recently-viewed items, and links to other colours that open "
+    f"a different product page. {OBSERVE_LEAVE_OUT}promotional banners. {OBSERVE_LIMIT}"
+)
+
+# A product's own buy button ('Add to bag', 'Added to cart', 'Buy now'). "added" keeps a product page recognised
+# after the add, while its bag panel is open.
+ADD_TO_CART = re.compile(
+    r"\badd(?:ed)?\s+to\s+(?:my\s+|your\s+|the\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)\b|\bbuy\s+(?:it\s+)?now\b",
+    re.IGNORECASE,
+)
+# A cart, bag or checkout page: whole path segments only, so a product slug such as 'tote-bag' does not count.
+CART_PATH = re.compile(r"(?:^|/)(?:shopping[-_]?)?(?:cart|basket|bag|trolley)(?:[/?#.;]|$)|checkout", re.IGNORECASE)
+# A grid with a buy button on every card is a category page, not a product page.
+MAX_PRODUCT_BUY_BUTTONS = 2
+
+
+def _is_buy_button(control: dict[str, Any]) -> bool:
+    is_button = (
+        control.get("tag") == "button"
+        or control.get("role") == "button"
+        or (control.get("tag") == "input" and str(control.get("type") or "").lower() in ("submit", "button"))
+    )
+    name = f"{control.get('text') or ''} {str(control.get('label') or '').split(' | ')[0]}"
+    return is_button and not control.get("in_dialog") and bool(ADD_TO_CART.search(name))
+
+
+def is_product_page(dom: dict[str, Any], url: str = "") -> bool:
+    """True when the DOM scan shows one product's own buy button: one or two visible 'Add to cart' / 'Buy now'
+    buttons outside any dialog (disabled ones count), on a page whose URL path is not a cart or checkout."""
+    path = urlsplit(url or str(dom.get("url") or "")).path
+    if CART_PATH.search(path):
+        return False
+    buttons = [c for c in dom.get("controls") or [] if isinstance(c, dict) and _is_buy_button(c)]
+    return 1 <= len(buttons) <= MAX_PRODUCT_BUY_BUTTONS
+
+
 # The decision prompt's IGNORE list leaves out deal tiles for every archetype but CATALOG_RETAIL, whose product
 # cards look just like them.
 IGNORE_DEAL_TILES = "deal or destination tiles and their prices, 'from $X' offers, "
 
 
-def observe_instruction(archetype: SiteArchetype | None) -> str:
-    """The observe() instruction for the run's archetype; the default one for every archetype but CATALOG_RETAIL."""
-    return OBSERVE_RETAIL if archetype == SiteArchetype.CATALOG_RETAIL else OBSERVE_INSTRUCTION
+def observe_instruction(archetype: SiteArchetype | None, dom: dict[str, Any] | None = None) -> str:
+    """The observe() instruction for the run's archetype and, for CATALOG_RETAIL, the current page (`dom` is a fresh
+    `scan_dom`): its product page gets `OBSERVE_PRODUCT`. Every other archetype gets the default instruction."""
+    if archetype != SiteArchetype.CATALOG_RETAIL:
+        return OBSERVE_INSTRUCTION
+    return OBSERVE_PRODUCT if dom and is_product_page(dom) else OBSERVE_RETAIL
 
 
 def ignore_clause(archetype: SiteArchetype | None) -> str:

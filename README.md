@@ -28,7 +28,7 @@ python -m checkout_navigator.run --url ...          # same thing; `checkout-navi
 | `--max-steps` | 30 (`MAX_STEPS`) | Step budget |
 | `--headless` | off (`HEADLESS`) | Run Chrome without a window |
 | `--profile-dir` | `.chrome-profile/` (`CHROME_PROFILE_DIR`) | Persistent Chrome profile, so a sign-in is kept between runs |
-| `--address` | `240 City Walk, Canberra ACT 2601` (`DEFAULT_ADDRESS`) | Delivery address to use |
+| `--address` | `3 Jeffcott Place, Latham ACT 2615` (`DEFAULT_ADDRESS`) | Delivery address to use |
 | `-v` | off | Debug logging on the console too (the log file always has it) |
 | `--log-dir` | `logs/` | Where each run's log folder is written |
 
@@ -119,7 +119,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Setting | Default | Variables |
 | --- | --- | --- |
 | Step budget | 30 | `MAX_STEPS` |
-| Delivery address | `240 City Walk, Canberra ACT 2601` | `DEFAULT_ADDRESS` |
+| Delivery address | `3 Jeffcott Place, Latham ACT 2615` | `DEFAULT_ADDRESS` |
 | Search defaults | `CBR → SYD`, city `Sydney`, 1 guest | `SEARCH_ORIGIN`, `SEARCH_DESTINATION`, `SEARCH_CITY`, `SEARCH_GUESTS` |
 | Placeholder shopper | Alex Testbooking, `roflov3@gmail.com`, `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
 | Model | `google/gemini-3.8-flash` | `NAVIGATOR_MODEL`, `GOOGLE_GENERATIVE_AI_API_KEY` or `MODEL_API_KEY` |
