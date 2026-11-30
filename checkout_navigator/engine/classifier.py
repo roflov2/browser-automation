@@ -3,11 +3,12 @@
 `is_at_checkout` is deterministic (no model call): it reads payment-processor iframes, card fields and final-payment
 buttons from the page and from the observed elements. `determine_next_step` makes ONE structured model call that
 returns the exact atomic instruction (and, when it can, the index of the observed element to act on, so `cdp_act`
-needs no second model call). There are no helper routes: the model decides every click, keystroke and selection.
+needs no second model call). With Azure that call is made directly, without Stagehand's accessibility snapshot. There are no helper routes: the model decides every click, keystroke and selection.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Sequence
@@ -17,7 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from checkout_navigator.config import CHOSEN_PERSONA_FIELDS
+from checkout_navigator.config import CHOSEN_PERSONA_FIELDS, SYSTEM_PROMPT
 from checkout_navigator.engine.archetype import ADD_TO_CART, ignore_clause, is_product_page
 from checkout_navigator.engine.cdp_guard import Observation, safe_evaluate, with_frame_retry
 
@@ -692,18 +693,31 @@ async def determine_next_step(
     history: Sequence[str] = (),
     context: dict[str, Any] | None = None,
 ) -> NextAction:
-    """One extract() call that returns the exact atomic instruction (and, where it can, the observed target).
+    """One model call that returns the exact atomic instruction (and, where it can, the observed target).
+
+    With Azure (`context["llm"]`) the call goes to the deployment directly, without the accessibility snapshot;
+    otherwise it is Stagehand's extract().
 
     `context["strategy"]` is the Step-0 archetype's text (see `archetype.py`): it biases the choice, the page wins.
     """
     context = context or {}
     timeout_ms = int(context.get("llm_timeout_ms") or 90_000)
     prompt = _decision_prompt(observed_elements, history, context)
+    llm = context.get("llm")
     try:
-        result = await with_frame_retry(
-            lambda: stagehand.extract(prompt, NextActionModel, timeout=timeout_ms), "decide next step"
-        )
-        decision: NextActionModel = result.data
+        if llm is not None:
+            # Straight to the model: the prompt already carries the observed elements, form state, headings and
+            # history, so Stagehand's extract() would only add the page's whole accessibility snapshot (~30k tokens
+            # on a heavy homepage) and a second metadata call.
+            system = str(context.get("system_prompt") or SYSTEM_PROMPT)
+            decision = await asyncio.wait_for(
+                llm.structured(system, prompt, NextActionModel, "next_action"), timeout_ms / 1000
+            )
+        else:
+            result = await with_frame_retry(
+                lambda: stagehand.extract(prompt, NextActionModel, timeout=timeout_ms), "decide next step"
+            )
+            decision = result.data
     except Exception as error:  # noqa: BLE001 - any failed decision falls back to a safe default step
         log.warning("  Decision call failed (%s); falling back to the first observed element", str(error)[:160])
         return _fallback(observed_elements, f"decision failed: {error}")

@@ -269,8 +269,12 @@ def keep_loopback_off_proxy() -> None:
 
 
 @contextlib.asynccontextmanager
-async def open_session(config: NavigatorConfig) -> AsyncIterator[tuple[Any, Any]]:
-    """Launch local Chrome on the persistent profile and a Stagehand client on it. Yields (stagehand, page)."""
+async def open_session(config: NavigatorConfig) -> AsyncIterator[tuple[Any, Any, Any]]:
+    """Launch local Chrome on the persistent profile and a Stagehand client on it. Yields (stagehand, page, llm).
+
+    `llm` is the session's `AzureLLM` when Azure OpenAI is configured (the decision and Step-0 calls go to it
+    directly, without Stagehand's accessibility snapshot), else None.
+    """
     keep_loopback_off_proxy()
     browser_cfg = config.browser
     options: dict[str, Any] = {
@@ -290,13 +294,13 @@ async def open_session(config: NavigatorConfig) -> AsyncIterator[tuple[Any, Any]
 
     with cdp_noise_filtered():
         async with contextlib.AsyncExitStack() as stack:  # closed in reverse: Stagehand, Chrome, then Azure
-            model = await _model_options(config, stack)  # an Azure sign-in failure stops before Chrome opens
+            model, llm = await _model_options(config, stack)  # an Azure sign-in failure stops before Chrome opens
             browser = await local_browser.launch(**options)
             stack.push_async_callback(_close_quietly, browser)
             stagehand = await Stagehand.create(browser=browser, system_prompt=config.system_prompt, **model)
             stack.push_async_callback(_close_quietly, stagehand)
             page = await _fresh_tab(browser)
-            yield stagehand, page
+            yield stagehand, page, llm
 
 
 async def _close_quietly(resource: Any) -> None:
@@ -304,17 +308,18 @@ async def _close_quietly(resource: Any) -> None:
         await resource.close()
 
 
-async def _model_options(config: NavigatorConfig, stack: contextlib.AsyncExitStack) -> dict[str, Any]:
-    """Stagehand's model arguments: the Azure OpenAI callback when AZURE_OPENAI_ENDPOINT is set, else a model name."""
+async def _model_options(config: NavigatorConfig, stack: contextlib.AsyncExitStack) -> tuple[dict[str, Any], Any]:
+    """Stagehand's model arguments: the Azure OpenAI callback when AZURE_OPENAI_ENDPOINT is set, else a model name.
+    Also returns the `AzureLLM` itself (None without Azure), for the calls made outside Stagehand."""
     azure = config.llm.azure
     if azure is None:
-        return config.llm.stagehand_kwargs
+        return config.llm.stagehand_kwargs, None
     from checkout_navigator.engine.azure_llm import open_azure_llm  # noqa: PLC0415 - optional extras
 
     llm = await stack.enter_async_context(open_azure_llm(azure))
     log.info("Model: Azure OpenAI deployment %s", azure.deployment)
     # AzureLLM returns plain dicts shaped like Stagehand's result TypedDicts; Stagehand validates them.
-    return {"model": cast(LLMGenerateCallback, llm)}
+    return {"model": cast(LLMGenerateCallback, llm)}, llm
 
 
 async def _fresh_tab(browser: Any) -> Any:
