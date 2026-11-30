@@ -95,7 +95,7 @@ What sits between the landing page and payment depends less on what a site sells
 - **Overlays.** If the model reports a cookie wall, age gate or similar covering the page, one safety-checked act clears it and the page is classified once more.
 - **A prior, not a rule.** The prompt says the live page wins: a postcode modal on a retail site is still handled first. The strategy never goes into `observe()` or into the act calls.
 - **Pinning.** A domain entry in `site_hints.yaml` with `archetype: DATE_BOOKING` (any of the five) skips the call.
-- **Failure.** If the call fails, the prompt falls back to the generic "main form first" plan it used before Step 0.
+- **Failure.** If the call fails, the prompt gets a neutral "follow what the page shows" line. "Main form first" is only ever given to `DATE_BOOKING`.
 - **Telemetry.** The log line `Step 0: <url> | archetype <X> | <reasoning>` and the `archetype` / `archetype_reasoning` result keys let you audit misclassifications.
 - **Cost.** One extra model call per run (two with an overlay). With Azure OpenAI the screenshot is sent at `detail: low` (about 85 image tokens). Stagehand has no such setting for other providers, which get the viewport at normal resolution.
 

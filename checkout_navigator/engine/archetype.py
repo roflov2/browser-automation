@@ -9,7 +9,7 @@ discovery stays objective, and the decision prompt says the live page overrides 
 If a cookie wall, age gate or similar covers the page, it is dismissed and the page classified once more, so the
 archetype reflects the storefront rather than the overlay. A domain can pin its archetype in `site_hints.yaml`
 (`archetype: DATE_BOOKING`), which skips the model call. A failed call leaves the run with no strategy, so it
-uses the generic strategy (`GENERIC_STRATEGY` in classifier.py), as it did before Step 0 existed.
+uses the neutral `GENERIC_STRATEGY` in classifier.py, which carries no archetype's plan.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from checkout_navigator.engine.cdp_guard import BROWSER_ERRORS, ActionRefused, c
 log = logging.getLogger(__name__)
 
 OVERLAY_SETTLE_MS = 800
+DISMISS_ERRORS: tuple[type[Exception], ...] = (ActionRefused, *BROWSER_ERRORS)
 DISMISS_INSTRUCTION = (
     "Close the cookie banner, age gate, newsletter or promo popup, region selector or location popup that covers "
     "the page: click its 'Accept', 'Close', 'X', 'No thanks' or 'Continue to site' control (for an age gate, the "
@@ -75,7 +76,8 @@ ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
         "the first available delivery / pickup time slot when asked before checkout."
     ),
     SiteArchetype.DATE_BOOKING: (
-        "STRATEGY (DATE_BOOKING): There are no product pages to browse: the search form IS the way forward. Work "
+        "STRATEGY (DATE_BOOKING): MAIN FORM FIRST. There are no product pages to browse: the search form IS the "
+        "way forward. Work "
         "through it in order: act on its first field that is still unfilled (an empty input, or a field showing a "
         "prompt such as 'Select dates' or 'Where to?'), and once every field shows a value, press its submit button "
         "('Search', 'Find', 'Search flights'...). Values already in the form are fine: keep them and use the test "
@@ -149,7 +151,7 @@ async def _dismiss(stagehand: Any, page: Any, hints: dict[str, Any], timeout_ms:
     """One safety-checked act() to clear the overlay; a failure just leaves it for the loop to handle."""
     try:
         await cdp_act(stagehand, page, DISMISS_INSTRUCTION, hints=hints, timeout_ms=timeout_ms)
-    except (ActionRefused, *BROWSER_ERRORS) as error:
+    except DISMISS_ERRORS as error:
         log.info("  Step 0: could not dismiss the overlay (%s)", str(error)[:120])
 
 

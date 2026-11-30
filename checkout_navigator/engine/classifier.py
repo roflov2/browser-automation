@@ -202,18 +202,11 @@ DECISION_PROMPT = (
 )
 
 
-# Without a Step-0 archetype (the classification failed) the prompt keeps the form-first plan it always had.
+# Without a Step-0 archetype (the classification failed): no archetype's plan, only what the page itself shows.
+# MAIN FORM FIRST belongs to DATE_BOOKING alone (archetype.py), so it is not here.
 GENERIC_STRATEGY = (
-    "MAIN FORM FIRST: if the page has a search or booking form (from/to, destination, dates, guests, passengers, "
-    "location), that form IS the way forward. Work through it in order: act on its first field that is still "
-    "unfilled (an empty input, or a field showing a prompt such as 'Select dates' or 'Where to?'), and once every "
-    "field shows a value, press its submit button ('Search', 'Find', 'Search flights'...). Values already in the form "
-    "are fine: keep them and use the test data only for fields that are empty. Until the form is submitted, do not "
-    "click anything else. If a picker, calendar or popup has just closed and you are back at the search form with "
-    "every field filled, press the form's submit button again, even if you pressed it before: the earlier press may "
-    "only have opened that picker. A date picker takes several steps: open it, click the depart / check-in date "
-    "(move to the next month if it is not shown), click the return / check-out date if asked, then press its "
-    "'Done' / 'Confirm' button if it has one."
+    "No site type is known: follow what the page shows. Fill any required field or choice that blocks progress, "
+    "otherwise take the one action that moves the purchase forward."
 )
 STRATEGY_NOTE = (
     "NOTE: treat the strategy above as an initial prior from the landing page. If the current page shows a "
