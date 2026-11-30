@@ -54,9 +54,10 @@ CLASSIFY_JPEG_QUALITY = 70
 CLASSIFY_SCREENSHOT_TIMEOUT_S = 10.0
 DISMISS_ERRORS: tuple[type[Exception], ...] = (ActionRefused, *BROWSER_ERRORS)
 DISMISS_INSTRUCTION = (
-    "Close the cookie banner, age gate, newsletter or promo popup, region selector or location popup that covers "
-    "the page: click its 'Accept', 'Close', 'X', 'No thanks' or 'Continue to site' control (for an age gate, the "
-    "'Yes, I am over 18' / 'Enter' button). Never click Subscribe, Sign up or Join"
+    "Close the cookie banner, age gate, newsletter, promo, sign-up, join, coupon, perks or rewards popup, region "
+    "selector or location popup that covers the page: click its 'Accept', 'Close', '×' / 'X', 'No thanks', 'Not now', "
+    "'Maybe later' or 'Continue to site' control (for an age gate, the 'Yes, I am over 18' / 'Enter' button). Never "
+    "click Subscribe, Sign up, Join, or a button that claims a coupon or reward such as 'Join & get my $10'"
 )
 
 

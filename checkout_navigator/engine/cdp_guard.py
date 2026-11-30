@@ -658,6 +658,55 @@ JS_UNAVAILABLE = r"""
     };
 """
 
+# Popups that no class, id or role names, found by geometry (used by JS_SCAN; `findPopups(doc)` returns the text of
+# each). The viewport is sampled on a grid with elementFromPoint; the nearest fixed (or high z-index sticky)
+# ancestor of each hit is a candidate when it is visible, at least 15% of the viewport or 300x200 px, and holds a
+# close control (a multiplication-sign x, Close, Dismiss, No thanks, Not now, Maybe later, or an aria-label with "close"). The site's own
+# chrome is left out: a box touching the top edge across 90% of the width (sticky header, promo bar), or one holding
+# the search box or the cart link.
+JS_POPUP = r"""
+    const CLOSE_TEXT = /^(×|✕|✖|x|close|dismiss|no thanks|not now|maybe later)$/i;
+    const isCloseControl = el => {
+        const own = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
+        const label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+        return CLOSE_TEXT.test(own) || CLOSE_TEXT.test(label) || /close/i.test(el.getAttribute('aria-label') || '');
+    };
+    const SEARCH_BOX = 'input[type="search"], [role="search"], [role="searchbox"], input[name*="search" i], input[placeholder*="search" i]';
+    const CART_LINK = /\b(cart|bag|basket|trolley)\b/i;
+    const isSiteChrome = (box, view) => {
+        const r = box.getBoundingClientRect();
+        if (r.top <= 1 && r.width >= 0.9 * view.innerWidth) return true;
+        if (box.querySelector(SEARCH_BOX)) return true;
+        return Array.from(box.querySelectorAll('a, button')).some(a =>
+            CART_LINK.test(`${a.getAttribute('aria-label') || ''} ${a.getAttribute('href') || ''} ${(a.innerText || '').slice(0, 40)}`));
+    };
+    const popupBox = (hit, view) => {
+        for (let n = hit; n && n.nodeType === 1 && n !== n.ownerDocument.body; n = n.parentElement) {
+            const s = view.getComputedStyle(n);
+            if (s.position === 'fixed' || (s.position === 'sticky' && (parseInt(s.zIndex, 10) || 0) >= 10)) return n;
+        }
+        return null;
+    };
+    const isPopup = (box, view) => {
+        const r = box.getBoundingClientRect(), s = view.getComputedStyle(box);
+        if (s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05 || r.width < 2 || r.height < 2) return false;
+        const big = r.width * r.height >= 0.15 * view.innerWidth * view.innerHeight || (r.width >= 300 && r.height >= 200);
+        if (!big || isSiteChrome(box, view)) return false;
+        return Array.from(box.querySelectorAll('button, [role="button"], a, [aria-label]')).some(isCloseControl);
+    };
+    const findPopups = doc => {
+        const view = doc.defaultView, seen = new Set(), found = [];
+        for (let i = 1; i < 8; i++) for (let j = 1; j < 6; j++) {
+            const hit = doc.elementFromPoint(view.innerWidth * i / 8, view.innerHeight * j / 6);
+            const box = hit ? popupBox(hit, view) : null;
+            if (!box || seen.has(box)) continue;
+            seen.add(box);
+            if (isPopup(box, view)) found.push((box.innerText || box.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60));
+        }
+        return found;
+    };
+"""
+
 # Everything the classifier and the stagnation guard need, read in one evaluate. Iframes are read from their
 # parent (src/name/title work across origins); same-origin frames are descended into for controls.
 JS_SCAN = (
@@ -665,6 +714,9 @@ JS_SCAN = (
     + JS_UNAVAILABLE
     + r"""
     const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+"""
+    + JS_POPUP
+    + r"""
     const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
         return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05; };
     const labelOf = (el, doc) => {
@@ -763,6 +815,9 @@ JS_SCAN = (
         const r = el.getBoundingClientRect();
         if (vis(el) && r.width > 120 && r.height > 50) { out.overlay = true; if (el.matches('[role="dialog"], [aria-modal="true"]')) out.dialogs++; }
     }
+    // A popup no selector above names (a 'PERKS $10 coupon' box fixed in a corner): found by where it sits.
+    const popups = findPopups(document);
+    if (popups.length) { out.overlay = true; out.overlay_text = popups[0]; }
     const headings = Array.from(document.querySelectorAll('h1, h2, [role="heading"]')).filter(vis);
     out.headings = headings.map(h => clean(h.innerText).slice(0, 80)).filter(Boolean).slice(0, 8);
     out.headings_stable = headings.filter(h => !inCarousel(h)).map(h => clean(h.innerText).slice(0, 80))
