@@ -13,7 +13,10 @@ The loop ends, and never goes further, as soon as:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
+from pathlib import Path
 from typing import Any
 
 from checkout_navigator.engine.cdp_guard import (
@@ -34,6 +37,26 @@ from checkout_navigator.engine.cdp_guard import (
 from checkout_navigator.engine.classifier import NextAction, determine_next_step, is_at_checkout, persona_variables
 
 log = logging.getLogger(__name__)
+
+SCREENSHOT_TIMEOUT_S = 10.0
+SCREENSHOT_QUALITY = 70  # JPEG: a viewport shot is ~100-200 KB
+
+
+async def snapshot(page: Any, context: dict[str, Any], name: str) -> None:
+    """Save the viewport as <screenshot_dir>/<name>.jpg. Best effort: a failed screenshot never stops the run."""
+    directory: Path | None = context.get("screenshot_dir")
+    if directory is None:
+        return
+    slug = re.sub(r"[^a-z0-9_]+", "-", name.lower()).strip("-_")[:80] or "page"
+    path = directory / f"{slug}.jpg"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        await asyncio.wait_for(
+            page.screenshot(path=path, type="jpeg", quality=SCREENSHOT_QUALITY), SCREENSHOT_TIMEOUT_S
+        )
+        log.debug("  Screenshot: %s", path)
+    except Exception as error:  # noqa: BLE001 - screenshots are a debugging aid only
+        log.debug("  Screenshot %s failed: %s", path.name, repr(error))
 
 
 async def _url(page: Any) -> str:
@@ -94,6 +117,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     try:
         await _arrive(page, hints)
     except LoginWallBlocked as blocked:
+        await snapshot(page, context, "step-00_blocked")
         return _done("BLOCKED", 0, await _url(page), reason=str(blocked))
     prev_state: tuple[str, str] | None = None
 
@@ -102,12 +126,14 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
 
         # 1. Are we at checkout? If yes: done.
         if await is_at_checkout(page, elements):
+            await snapshot(page, context, f"step-{step + 1:02d}_checkout-reached")
             return _done("DONE", step, elements.url or await _url(page), history=history)
 
         # Stagnation guard: only when BOTH the URL and the interactive-DOM hash are unchanged since the last step.
         current_state = (elements.url, compute_dom_hash(elements))
         if current_state == prev_state:
             history.append(f"step {step}: no visible change after the last action; scrolled to recover")
+            await snapshot(page, context, f"step-{step + 1:02d}_no-change")
             await recover_from_stagnation(page, hints)
             prev_state = None
             continue
@@ -116,6 +142,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         # 2. If no, what must we do to get there?
         decision = await determine_next_step(stagehand, elements, history, context)
         log.info("Step %d: %s | %s", step + 1, decision.instruction or "", decision.reason)
+        await snapshot(page, context, f"step-{step + 1:02d}_{decision.instruction or 'blocked'}")
         if decision.blocked_reason:
             return _done("BLOCKED", step, elements.url, reason=decision.blocked_reason, history=history)
 
@@ -127,6 +154,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
                 await _arrive(page, hints)  # a navigation: queue, hydration
         except CheckoutReachedInterrupt as brake:
             log.info("Safety brake: %s", brake)
+            await snapshot(page, context, f"step-{step + 1:02d}_safety-brake")
             return _done("DONE", step, await _url(page), stopped_by="safety_brake", refused=brake.label[:200],
                          history=history)  # fmt: skip
         except LoginWallBlocked as blocked:
@@ -144,6 +172,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
 
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
     final = Observation(dom=await scan_dom(page), url=await _url(page))
+    await snapshot(page, context, "final")
     if await is_at_checkout(page, final):
         return _done("DONE", int(context["max_steps"]), final.url, history=history)
     return _done("MAX_STEPS_EXCEEDED", int(context["max_steps"]), final.url, history=history)
