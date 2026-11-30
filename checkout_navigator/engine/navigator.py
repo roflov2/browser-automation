@@ -1,8 +1,9 @@
 """The control loop: "Are we at checkout?" -> (no) "What must we do to get there?" -> "Do" -> repeat.
 
-Every website goes through this same loop and the same UI-capability helpers. Before the loop, Step 0 classifies
-the landing page into an entry archetype (`archetype.py`) whose strategy text biases every routing decision. There
-are no domain branches: the only per-site input is the optional data in `site_hints.yaml`.
+Every website goes through this same loop. There are no helpers and no domain branches: each step the model picks
+one atomic action (click, type or select) and `cdp_act` runs it behind the payment brake. Before the loop, Step 0
+classifies the landing page into an entry archetype (`archetype.py`) whose strategy goes into every decision prompt.
+The only per-site input is the optional data in `site_hints.yaml`.
 
 The loop ends, and never goes further, as soon as:
 * `is_at_checkout` sees the payment wall                      -> status DONE
@@ -13,7 +14,10 @@ The loop ends, and never goes further, as soon as:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
+from pathlib import Path
 from typing import Any
 
 from checkout_navigator.engine.archetype import EntryClassification, classify_landing
@@ -32,14 +36,29 @@ from checkout_navigator.engine.cdp_guard import (
     wait_for_hydration,
     wait_out_queue,
 )
-from checkout_navigator.engine.classifier import NextAction, determine_next_step, is_at_checkout
-from checkout_navigator.helpers.auth import handle_auth_or_details
-from checkout_navigator.helpers.calendar import handle_calendar
-from checkout_navigator.helpers.location import handle_location
-from checkout_navigator.helpers.options import handle_options
-from checkout_navigator.helpers.overlay import dismiss_overlay
+from checkout_navigator.engine.classifier import NextAction, determine_next_step, is_at_checkout, persona_variables
 
 log = logging.getLogger(__name__)
+
+SCREENSHOT_TIMEOUT_S = 10.0
+SCREENSHOT_QUALITY = 70  # JPEG: a viewport shot is ~100-200 KB
+
+
+async def snapshot(page: Any, context: dict[str, Any], name: str) -> None:
+    """Save the viewport as <screenshot_dir>/<name>.jpg. Best effort: a failed screenshot never stops the run."""
+    directory: Path | None = context.get("screenshot_dir")
+    if directory is None:
+        return
+    slug = re.sub(r"[^a-z0-9_]+", "-", name.lower()).strip("-_")[:80] or "page"
+    path = directory / f"{slug}.jpg"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        await asyncio.wait_for(
+            page.screenshot(path=path, type="jpeg", quality=SCREENSHOT_QUALITY), SCREENSHOT_TIMEOUT_S
+        )
+        log.debug("  Screenshot: %s", path)
+    except Exception as error:  # noqa: BLE001 - screenshots are a debugging aid only
+        log.debug("  Screenshot %s failed: %s", path.name, repr(error))
 
 
 async def _url(page: Any) -> str:
@@ -57,9 +76,8 @@ async def _arrive(page: Any, hints: dict[str, Any]) -> None:
     await wait_for_hydration(page, float(hints.get("hydration_wait_s") or 10))
 
 
-async def recover_from_stagnation(stagehand: Any, page: Any, hints: dict[str, Any] | None = None) -> None:
-    """Nothing changed since the last step: scroll to reveal off-screen Continue/Checkout buttons and sticky footers,
-    and clear any overlay that may be swallowing clicks."""
+async def recover_from_stagnation(page: Any, hints: dict[str, Any] | None = None) -> None:
+    """Nothing changed since the last step: scroll to reveal off-screen Continue/Checkout buttons and sticky footers."""
     hints = hints or {}
     size = await safe_evaluate(page, "({ w: window.innerWidth, h: window.innerHeight })", default={})
     width = float((size or {}).get("w") or 1280)
@@ -70,30 +88,39 @@ async def recover_from_stagnation(stagehand: Any, page: Any, hints: dict[str, An
         log.debug("Wheel scroll failed (%s); scrolling with script", error)
         await safe_evaluate(page, f"window.scrollBy(0, {int(height * 0.8)})")
     await settle(page, int(hints.get("settle_ms") or 1500))
-    overlay = bool((await scan_dom(page)).get("overlay"))
-    if overlay:
-        await dismiss_overlay(stagehand, page, hints)
-    log.info("  Stagnation: scrolled down%s", " and tried to dismiss an overlay" if overlay else "")
+    log.info("  Stagnation: scrolled down")
 
 
 async def do_step(stagehand: Any, page: Any, decision: NextAction, context: dict[str, Any]) -> bool:
-    """Run the helper the decision routes to, or the single safety-checked act(). True if it did something."""
-    hints: dict[str, Any] = context.get("hints") or {}
-    if decision.route == "DO_DISMISS_OVERLAY":
-        return await dismiss_overlay(stagehand, page, hints)
-    if decision.route == "DO_LOCATION":
-        return await handle_location(stagehand, page, context)
-    if decision.route == "DO_CALENDAR":
-        return await handle_calendar(stagehand, page, context["dates"], context)
-    if decision.route == "DO_OPTIONS":
-        return await handle_options(stagehand, page, context)
-    if decision.route == "DO_AUTH_OR_DETAILS":
-        return await handle_auth_or_details(stagehand, page, context["persona"], context)
+    """Run the model's one safety-checked action. True if it did something."""
+    instruction = decision.instruction or "Click the primary button that continues to the next step"
+    variables = persona_variables(instruction, context.get("persona") or {})
     outcome = await cdp_act(
-        stagehand, page, decision.instruction or "Click the primary button that continues to the next step",
-        action=decision.target, hints=hints, timeout_ms=int(context.get("llm_timeout_ms") or 90_000),
+        stagehand, page, instruction,
+        # An observed element carries the model's own arguments, so typed placeholders need a fresh resolve.
+        action=None if variables else decision.target,
+        variables=variables or None, hints=context.get("hints") or {},
+        timeout_ms=int(context.get("llm_timeout_ms") or 90_000),
     )  # fmt: skip
     return outcome.success
+
+
+def _outcome_note(done: bool, before: Observation, after: dict[str, Any], url_after: str) -> str:
+    """The history suffix for a step, saying what the action did to the page, so that a click that only opened a
+    picker does not read as 'search done'. Uses one cheap DOM scan taken after the step; no model call."""
+    if not done:
+        return "no effect"
+    if url_after and before.url and url_after != before.url:
+        return "ok (new page)"
+    if not after:
+        return "ok"
+    dialogs_before, dialogs_after = int(before.dom.get("dialogs") or 0), int(after.get("dialogs") or 0)
+    overlay_before, overlay_after = bool(before.dom.get("overlay")), bool(after.get("overlay"))
+    if dialogs_after > dialogs_before or (overlay_after and not overlay_before):
+        return "ok (opened a dialog; same page)"
+    if dialogs_after < dialogs_before or (overlay_before and not overlay_after):
+        return "ok (closed a dialog; same page)"
+    return "ok"
 
 
 def _done(status: str, step: int, url: str, entry: EntryClassification | None = None, **extra: Any) -> dict[str, Any]:
@@ -102,6 +129,17 @@ def _done(status: str, step: int, url: str, entry: EntryClassification | None = 
         result["archetype"] = entry.archetype.value if entry.archetype is not None else None
         result["archetype_reasoning"] = entry.reasoning
     return {**result, **extra}
+
+
+async def _step_zero(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> EntryClassification:
+    """Classify the landing page and bind its strategy into `context` for the rest of the run."""
+    await snapshot(page, context, "step-00_landing")
+    url = await _url(page) or start_url
+    timeout = int(context.get("llm_timeout_ms") or 90_000)
+    entry = await classify_landing(stagehand, page, url, context.get("hints") or {}, timeout)
+    context["archetype"] = entry.archetype
+    context["strategy"] = entry.strategy
+    return entry
 
 
 async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
@@ -114,11 +152,10 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     try:
         await _arrive(page, hints)
     except LoginWallBlocked as blocked:
+        await snapshot(page, context, "step-00_blocked")
         return _done("BLOCKED", 0, await _url(page), reason=str(blocked))
 
-    # Step 0: classify the landing page and bind its strategy for the rest of the run.
-    entry = await classify_landing(stagehand, page, await _url(page) or start_url, hints, timeout)
-    context["archetype"] = entry.archetype
+    entry = await _step_zero(stagehand, page, start_url, context)
     prev_state: tuple[str, str] | None = None
 
     for step in range(int(context["max_steps"])):
@@ -126,22 +163,34 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
 
         # 1. Are we at checkout? If yes: done.
         if await is_at_checkout(page, elements):
+            await snapshot(page, context, f"step-{step + 1:02d}_checkout-reached")
             return _done("DONE", step, elements.url or await _url(page), history=history, entry=entry)
 
         # Stagnation guard: only when BOTH the URL and the interactive-DOM hash are unchanged since the last step.
         current_state = (elements.url, compute_dom_hash(elements))
         if current_state == prev_state:
             history.append(f"step {step}: no visible change after the last action; scrolled to recover")
-            await recover_from_stagnation(stagehand, page, hints)
+            await snapshot(page, context, f"step-{step + 1:02d}_no-change")
+            await recover_from_stagnation(page, hints)
             prev_state = None
             continue
         prev_state = current_state
 
         # 2. If no, what must we do to get there?
-        decision = await determine_next_step(stagehand, elements, history, timeout, entry.strategy)
-        log.info("Step %d: %s %s | %s", step + 1, decision.route, decision.instruction or "", decision.reason)
+        decision = await determine_next_step(stagehand, elements, history, context)
+        log.info("Step %d: %s | %s", step + 1, decision.instruction or "", decision.reason)
+        await snapshot(
+            page, context, f"step-{step + 1:02d}_{decision.instruction or ('stuck' if decision.stuck else 'blocked')}"
+        )
         if decision.blocked_reason:
             return _done("BLOCKED", step, elements.url, reason=decision.blocked_reason, history=history, entry=entry)
+        if decision.stuck:
+            # Not a CAPTCHA or sign-in wall: the model just saw no way forward. Recover as for stagnation; the step
+            # budget still bounds the loop, so a truly stuck run ends as MAX_STEPS_EXCEEDED.
+            history.append(f"step {step}: model saw no way forward ({decision.reason[:100]}); scrolled to recover")
+            await recover_from_stagnation(page, hints)
+            prev_state = None
+            continue
 
         # 3. Do (behind the hard payment safety brake).
         url_before = elements.url
@@ -151,23 +200,27 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
                 await _arrive(page, hints)  # a navigation: queue, hydration
         except CheckoutReachedInterrupt as brake:
             log.info("Safety brake: %s", brake)
+            await snapshot(page, context, f"step-{step + 1:02d}_safety-brake")
             return _done("DONE", step, await _url(page), stopped_by="safety_brake", refused=brake.label[:200],
                          history=history, entry=entry)  # fmt: skip
         except LoginWallBlocked as blocked:
             return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
         except ActionRefused as refused:
             log.info("  Refused: %s", refused)
-            history.append(f"step {step}: {decision.route} refused ({refused}); choose a different element")
+            history.append(f"step {step}: {decision.instruction} refused ({refused}); choose a different element")
             continue
         except BROWSER_ERRORS as error:
             log.warning("  Step failed: %s", str(error)[:200])
-            history.append(f"step {step}: {decision.route} {decision.instruction or ''} failed: {str(error)[:120]}")
+            history.append(f"step {step}: {decision.instruction} failed: {str(error)[:120]}")
             continue
 
-        history.append(f"step {step}: {decision.route} {decision.instruction or ''} -> {'ok' if done else 'no effect'}")
+        url_after = await _url(page)
+        after = await scan_dom(page) if done and url_after == url_before else {}
+        history.append(f"step {step}: {decision.instruction} -> {_outcome_note(done, elements, after, url_after)}")
 
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
     final = Observation(dom=await scan_dom(page), url=await _url(page))
+    await snapshot(page, context, "final")
     if await is_at_checkout(page, final):
         return _done("DONE", int(context["max_steps"]), final.url, history=history, entry=entry)
     return _done("MAX_STEPS_EXCEEDED", int(context["max_steps"]), final.url, history=history, entry=entry)

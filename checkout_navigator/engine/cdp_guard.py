@@ -102,7 +102,7 @@ PAYMENT_FIELD = re.compile(
     r"|\bmm\s*/\s*yy\b|cc-(number|exp|csc|name)",
     re.IGNORECASE,
 )
-# Wording in which the model or a helper tells us what NOT to do; stripped before the keyword check so that a
+# Wording in which the model tells us what NOT to do; stripped before the keyword check so that a
 # sentence like "Click Continue (do not click Place Order)" is not mistaken for a purchase.
 NEGATED_CLAUSE = re.compile(
     r"\b(never|do\s*not|don'?t|without|avoid|not|instead\s*of|rather\s*than)\b[^.;:()\n]*", re.IGNORECASE
@@ -154,11 +154,8 @@ def load_site_hints(url: str, path: Path = SITE_HINTS_PATH) -> dict[str, Any]:
         domain = str(key).lower().removeprefix("www.")
         if host == domain or host.endswith("." + domain):
             for name, value in hints.items():
-                if name in ("never_click", "overlay_hint") and merged.get(name):
-                    joiner = "|" if name == "never_click" else " "
-                    merged[name] = f"{merged[name]}{joiner}{value}"
-                elif name == "dismiss_selectors":
-                    merged[name] = [*(merged.get(name) or []), *(value or [])]
+                if name == "never_click" and merged.get(name):
+                    merged[name] = f"{merged[name]}|{value}"
                 else:
                     merged[name] = value
     if merged.get("never_click"):
@@ -437,7 +434,7 @@ JS_SCAN = r"""(() => {
         return clean(parts.filter(Boolean).join(' | ')).slice(0, 160);
     };
     const out = { url: location.href, title: document.title, iframes: [], controls: [], dialogs: 0, overlay: false,
-                  headings: [], text_len: 0 };
+                  headings: [], text_len: 0, a11y_hidden_count: 0 };
     const docs = [document];
     for (const f of document.querySelectorAll('iframe, frame')) {
         out.iframes.push({ src: f.src || f.getAttribute('src') || '', name: f.name || '', title: f.title || '',
@@ -458,8 +455,13 @@ JS_SCAN = r"""(() => {
                 checked: !!(el.checked || el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true'),
                 disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'),
                 required: !!(el.required || el.getAttribute('aria-required') === 'true'),
-                in_dialog: !!el.closest('[role="dialog"], [aria-modal="true"]') };
+                in_dialog: !!el.closest('[role="dialog"], [aria-modal="true"]'),
+                popup: el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-controls'),
+                // Visible but removed from the accessibility tree (a closed modal can leave this behind), so
+                // observe(), which reads that tree, cannot see it.
+                a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]') };
             if (!control.text && !control.label) continue;
+            if (control.a11y_hidden) out.a11y_hidden_count++;
             out.controls.push(control);
         }
     }
@@ -477,11 +479,15 @@ JS_SCAN = r"""(() => {
 })()"""
 
 OBSERVE_INSTRUCTION = (
-    "Find the elements a shopper would interact with next to move this purchase or booking towards checkout: "
-    "the primary call-to-action buttons (Continue, Next, Checkout, Add to cart, Select, Book, Search), any required "
-    "form fields or option choices that are still empty, date pickers, location/search inputs, sign-in or 'continue "
-    "as guest' choices, and the close/accept/dismiss button of any cookie banner, popup or modal covering the page. "
-    "Return at most 15 elements, most important first."
+    "Find the elements a shopper would interact with next to move this purchase or booking towards checkout. "
+    "First, the close/accept/dismiss button of any cookie banner, popup or modal covering the page. Then, if the "
+    "page has a main search or booking form (from/to, destination, dates, guests, passengers, location), EVERY "
+    "field of that form, including ones already filled and fields that look like buttons (e.g. 'Select dates'), "
+    "and its submit button. Then the primary call-to-action buttons (Continue, Next, Checkout, Add to cart, Buy "
+    "now, Select, Book), required form fields or option choices still empty, open date-picker days, and sign-in or "
+    "'continue as guest' choices. Leave out navigation menus, header and footer links, log in / account, cart, "
+    "help, language or region, and promotional banners or deal tiles. Return at most 15 elements, most important "
+    "first."
 )
 
 
@@ -527,6 +533,11 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
         url = await page.url()
     except BROWSER_ERRORS:
         url = str(dom.get("url") or "")
+    log.debug(
+        "  observe: %d actions, %d DOM controls, a11y_hidden_count=%s, dialogs=%s, overlay=%s",
+        len(actions), len(dom.get("controls") or []), dom.get("a11y_hidden_count"), dom.get("dialogs"),
+        dom.get("overlay"),
+    )  # fmt: skip
     return Observation(actions=actions, dom=dom, url=url)
 
 
@@ -541,7 +552,7 @@ def compute_dom_hash(observed: Observation | list[Any]) -> str:
     parts: list[str] = []
     if isinstance(observed, Observation) and observed.dom:
         dom = observed.dom
-        for c in dom.get("controls") or []:
+        for c in dom.get("controls") or []:  # a11y_hidden is diagnostic only: not hashed
             parts.append(
                 "|".join(str(c.get(k, "")) for k in ("tag", "role", "text", "label", "value", "checked", "disabled"))
             )
@@ -706,55 +717,3 @@ def _outcome(result: Any, action: Any) -> ActOutcome:
         str(getattr(data, "action_description", "") or getattr(action, "description", "")),
         str(getattr(action, "selector", "") or ""),
     )
-
-
-async def try_cdp_act(stagehand: Any, page: Any, instruction: str, **kwargs: Any) -> ActOutcome | None:
-    """cdp_act for a best-effort step: ordinary failures and refusals return None. The brake still propagates."""
-    try:
-        return await cdp_act(stagehand, page, instruction, **kwargs)
-    except CheckoutReachedInterrupt:
-        raise
-    except ActionRefused as refused:
-        log.info("  Refused: %s", refused)
-        return None
-    except BROWSER_ERRORS as error:
-        log.debug("Optional action failed (%r): %s", instruction, error)
-        return None
-
-
-async def click_point(page: Any, x: float, y: float) -> None:
-    """A real mouse click at a viewport point, for controls that ignore DOM clicks (React/Angular widgets)."""
-    await page.click(x, y)
-
-
-async def guarded_click_point(page: Any, target: dict[str, Any], hints: dict[str, Any] | None = None) -> None:
-    """Click a DOM-located target ({text, x, y}) after the same keyword brake cdp_act applies."""
-    text = str(target.get("text") or "")
-    matched = final_purchase_match(text, strip_negations=False)
-    if matched:
-        raise CheckoutReachedInterrupt(text, matched)
-    refused = never_click_match(text, (hints or {}).get("never_click_re"))
-    if refused:
-        raise ActionRefused(f"{text[:120]!r} is on the never-click list ({refused!r})")
-    await click_point(page, float(target["x"]), float(target["y"]))
-
-
-async def cdp_extract(stagehand: Any, instruction: str, schema: Any, timeout_ms: int = 90_000) -> Any:
-    """extract() with frame-retry; returns the parsed model (result.data)."""
-    result = await with_frame_retry(lambda: stagehand.extract(instruction, schema, timeout=timeout_ms), "extract")
-    return result.data
-
-
-async def press_key(page: Any, key: str) -> None:
-    with contextlib.suppress(*BROWSER_ERRORS):
-        await page.key_press(key)
-
-
-async def dom_click(page: Any, js_finder: str, arg: Any, hints: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    """Run a finder snippet returning {text, x, y} (or null) and mouse-click it behind the brake. The target or None."""
-    found = await safe_evaluate(page, f"({js_finder})({json.dumps(arg)})", default=None)
-    if not isinstance(found, dict) or "x" not in found:
-        return None
-    await guarded_click_point(page, found, hints)
-    await settle(page, int((hints or {}).get("settle_ms") or 1500))
-    return found
