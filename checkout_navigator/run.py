@@ -35,6 +35,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--headless", action="store_true", default=None, help="Run Chrome without a window")
     parser.add_argument("--profile-dir", type=Path, default=None, help="Persistent Chrome userDataDir")
     parser.add_argument(
+        "--keep-site-data",
+        action="store_true",
+        help="Keep the start site's cookies and storage from earlier runs (by default they are cleared, so an "
+        "earlier run's cart is gone; CLEAR_SITE_DATA=0 does the same)",
+    )
+    parser.add_argument(
         "--address", default=None, help="Delivery address to use (default: the Latham ACT address, residential)"
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Debug logging on the console too")
@@ -51,6 +57,7 @@ async def main_async(args: argparse.Namespace, screenshot_dir: Path | None = Non
         default_address=args.address,
         headless=args.headless,
         user_data_dir=args.profile_dir,
+        clear_site_data=False if args.keep_site_data else None,
     )
     if config.llm.azure is None and not config.llm.api_key:
         log.warning(

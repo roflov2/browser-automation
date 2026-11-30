@@ -28,6 +28,7 @@ python -m checkout_navigator.run --url ...          # same thing; `checkout-navi
 | `--max-steps` | 30 (`MAX_STEPS`) | Step budget |
 | `--headless` | off (`HEADLESS`) | Run Chrome without a window |
 | `--profile-dir` | `.chrome-profile/` (`CHROME_PROFILE_DIR`) | Persistent Chrome profile, so a sign-in is kept between runs |
+| `--keep-site-data` | off (`CLEAR_SITE_DATA`) | Keep the start site's cookies and storage from earlier runs (by default they are cleared, so an old cart is gone) |
 | `--address` | `1 Jeffcott Place, Latham ACT 2615` (`DEFAULT_ADDRESS`) | Delivery address to use |
 | `-v` | off | Debug logging on the console too (the log file always has it) |
 | `--log-dir` | `logs/` | Where each run's log folder is written |
@@ -138,12 +139,15 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Azure OpenAI (replaces the model) | off | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_MANAGED_IDENTITY` |
 | Azure rate limits (paced to stay under) | 150,000 tokens/min, 900 requests/min | `AZURE_OPENAI_TPM_LIMIT`, `AZURE_OPENAI_RPM_LIMIT` (0 = no pacing) |
 | Browser | headed, `.chrome-profile/`, no proxy | `HEADLESS`, `CHROME_PATH`, `CHROME_PROFILE_DIR`, `BROWSER_PROXY_SERVER`, `BROWSER_PROXY_BYPASS` |
+| Clear the start site's data before the run | on | `CLEAR_SITE_DATA` (`0` keeps it; CLI `--keep-site-data`) |
 
 Typed shopper details reach the page as Stagehand `%name%` variables, so they are never sent to the model.
 
+The Chrome profile persists between runs (it keeps the Microsoft network sign-in), so before the first navigation the run clears the **start site's** cookies, local and session storage, IndexedDB, Cache Storage and service workers. That way an earlier run's cart doesn't carry over. Storage is cleared for the start URL's origin, `https://www.<domain>` and `https://<domain>`. Cookies are cleared for the domain and all its subdomains. Storage that a site keeps on another host (a `checkout.` or `shop.` origin, a third-party cart service) is not cleared. The rest of the profile is untouched.
+
 ### Site hints
 
-`checkout_navigator/site_hints.yaml` holds data, not code. Its `default` block sets the waits (page hydration, post-action settle, virtual-queue limit, Microsoft sign-in) and the default never-click words. To tune one site, add an entry keyed by its domain (it also covers that domain's subdomains) with any of `hydration_wait_s`, `settle_ms`, `queue_wait_s`, `sso_wait_s`, `sso_login_wait_s`, `never_click` or `archetype` (pins the Step-0 archetype). None ship by default.
+`checkout_navigator/site_hints.yaml` holds data, not code. Its `default` block sets the waits (page hydration, post-action settle, virtual-queue limit, Microsoft sign-in) and the default never-click words. To tune one site, add an entry keyed by its domain (it also covers that domain's subdomains) with any of `hydration_wait_s`, `settle_ms`, `queue_wait_s`, `sso_wait_s`, `sso_login_wait_s`, `never_click` or `archetype` (pins the Step-0 archetype and skips Step 0 entirely, which saves its call on sites you run often). None ship by default.
 
 ### Azure OpenAI
 
@@ -160,7 +164,8 @@ How the adapter behaves:
 
 - **Sign-in first.** The token is fetched before Chrome opens, so a sign-in problem stops the run straight away.
 - **Schema repair.** Off-schema answers have forbidden keys dropped and missing nullable keys filled with null, and the model is asked once more if the answer still doesn't fit.
-- **Rate limits.** Calls are paced over a rolling minute to stay under the deployment's limits (150,000 tokens and 900 requests a minute by default; set `AZURE_OPENAI_TPM_LIMIT` and `AZURE_OPENAI_RPM_LIMIT` to match your deployment). A call's tokens are estimated from the prompt size until the reply reports the real count. Each pause is logged, and the total pause is reported at the end.
+- **Rate limits.** Calls are paced over a rolling minute to stay under the deployment's limits (150,000 tokens and 900 requests a minute by default; set `AZURE_OPENAI_TPM_LIMIT` and `AZURE_OPENAI_RPM_LIMIT` to match your deployment). A call's tokens are estimated from the prompt size until the reply reports the real count. A screenshot counts at its fixed cost, not its base64 length. Each pause is logged, and the total pause is reported at the end.
+- **Direct calls for decisions and Step 0.** The per-step decision and the Step-0 classification don't go through Stagehand's `extract()`, which would attach the page's whole accessibility snapshot (about 30k tokens on a heavy homepage). The decision prompt already lists the observed elements, form state, headings and history. Step 0 sends only the viewport screenshot (at `detail: "low"`, a fixed ~85 tokens). Other providers keep `extract()`.
 - **Retries.** Throttling, server errors and dropped connections are retried up to three times, honouring `retry-after` (at most 60 s), and each retry is logged.
 
 Requirements:

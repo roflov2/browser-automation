@@ -37,6 +37,7 @@ from checkout_navigator.engine.cdp_guard import (
     UnknownPlaceholder,
     cdp_act,
     cdp_observe,
+    clear_site_data,
     compute_dom_hash,
     is_microsoft_login,
     safe_evaluate,
@@ -324,13 +325,20 @@ async def _act(
     return None
 
 
+async def _open_start_page(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> None:
+    """Navigate to the start URL, first clearing the site's data (unless turned off) so an earlier run's cart is gone."""
+    if context.get("clear_site_data"):
+        await clear_site_data(stagehand, start_url)
+    await page.goto(start_url)
+
+
 async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
     """Navigate from `start_url` to the payment wall and stop there. Returns the terminal status dictionary."""
     hints: dict[str, Any] = context.get("hints") or {}
     timeout = int(context.get("llm_timeout_ms") or 90_000)
     history: list[str] = []
 
-    await page.goto(start_url)
+    await _open_start_page(stagehand, page, start_url, context)
     try:
         await _arrive(page, hints, bool(context.get("headless")))
     except LoginWallBlocked as blocked:
