@@ -88,8 +88,9 @@ On each step:
 - a greyed-out look (faded opacity or a not-allowed cursor)
 - a struck-through label (a struck-through price is a sale's old price and does not count)
 - a thin rotated line drawn across a swatch
+- in a native dropdown (`<select>`), an option that is disabled (or in a disabled group), says sold out, or has an unavailable class
 
-The form state reports these options per group (a group with no available option reads as out of stock), and observed elements pointing at one are marked `[UNAVAILABLE]`. The decision prompt tells the model never to pick them, and `cdp_act` refuses to click one, telling the model to choose an available option.
+The form state reports these options per group (a group with no available option reads as out of stock), a dropdown's unavailable options get their own line, and observed elements pointing at one are marked `[UNAVAILABLE]`. The decision prompt tells the model never to pick them, and `cdp_act` refuses to click one or to select an unavailable dropdown option, telling the model to choose an available one.
 
 ### Step 0: landing-page archetype
 

@@ -192,9 +192,10 @@ DECISION_PROMPT = (
     "size, colour, variant or product that is greyed out, faded, crossed out / struck through (often a diagonal "
     "line across a swatch), disabled, or labelled sold out / out of stock / unavailable / notify me cannot be "
     "chosen, so never pick it (the form state lists them under 'Unavailable', and observed elements are marked "
-    "[UNAVAILABLE]). A struck-through PRICE is only a sale's old price, not an unavailable option. The cheapest "
-    "product is chosen once, from a list of products; on a product page keep that product. On a store, listing or search results page add "
-    "ONE such item to the cart or select ONE such result, then go to the cart and checkout. 'Buy now' on a product "
+    "[UNAVAILABLE]). The same goes for a dropdown's options: never select one that is disabled or says sold out "
+    "(listed under 'Dropdown options unavailable'). A struck-through PRICE is only a sale's old price, not an "
+    "unavailable option. The cheapest product is chosen once, from a list of products; on a product page keep that "
+    "product. On a store, listing or search results page add ONE such item to the cart or select ONE such result, then go to the cart and checkout. 'Buy now' on a product "
     "page is allowed and preferred over 'Add to cart': it goes straight to checkout.\n"
     "DELIVERY: always home delivery. Never choose click and collect, in-store or store pickup, reserve and collect "
     "or a collection point, even if it is free or already selected (switch it to delivery), and never click 'Pick "
@@ -424,6 +425,31 @@ def _masked(value: str, persona: dict[str, str]) -> str:
     return value
 
 
+def _unavailable_lines(controls: Sequence[dict[str, Any]], choose_options: bool) -> list[str]:
+    """The 'Unavailable' line for option controls and the one for native dropdown options."""
+    lines = [_unavailable_line(controls, choose_options), _dropdown_line(controls, choose_options)]
+    return [line for line in lines if line]
+
+
+def _dropdown_line(controls: Sequence[dict[str, Any]], choose_options: bool) -> str:
+    """Native <select> options that are disabled, sold out or greyed out. Off a product page, only dropdowns with a
+    sold-out option count (a disabled past month in a date dropdown says nothing)."""
+    parts = []
+    for c in controls:
+        if c.get("tag") != "select" or not c.get("unavailable_options"):
+            continue
+        if not (choose_options or c.get("options_sold_out")):
+            continue
+        name = str(c.get("label") or "").split(" | ")[0].strip()[:40] or "dropdown"
+        if c.get("all_options_unavailable"):
+            parts.append(f"'{name}' (every option is unavailable: this product is out of stock)")
+        else:
+            parts.append(f"'{name}': {', '.join(repr(o) for o in c['unavailable_options'])}")
+    if not parts:
+        return ""
+    return f"- Dropdown options unavailable (never select these): {'; '.join(parts[:4])}"
+
+
 def _unavailable_line(controls: Sequence[dict[str, Any]], choose_options: bool) -> str:
     """Greyed-out, crossed-out and sold-out options (not plain disabled buttons, listed apart): never to be chosen.
     Off a product page only sold-out items count (product cards on a listing), not disabled filter checkboxes."""
@@ -504,7 +530,7 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: 
         lines.append(f"- Disabled buttons: {_names(disabled_buttons, 6)}")
     if unchosen:
         lines.append(f"- Options not chosen yet: {unchosen}")
-    lines.extend(filter(None, [_unavailable_line(controls, choose_options)]))
+    lines.extend(_unavailable_lines(controls, choose_options))
     if chosen := list(dict.fromkeys(n for c in selected if (n := _option_name(c)))):
         more = f" (+{len(chosen) - 8} more)" if len(chosen) > 8 else ""
         lines.append(f"- Already selected: {'; '.join(chosen[:8])}{more}")
