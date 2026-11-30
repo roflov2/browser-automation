@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -355,6 +356,50 @@ async def _open_start_page(stagehand: Any, page: Any, start_url: str, context: d
     await page.goto(start_url)
 
 
+@dataclass
+class Stagnation:
+    """Caps the 'nothing changed, scroll and look again' recovery: each one costs a full observe (30-59k tokens on
+    a heavy page). Up to `limit` recoveries in a row on the same URL scroll; after that the model is told what is
+    going on and decides from the observation it already has. A new URL or a step that did something resets it."""
+
+    limit: int = 2
+    count: int = 0
+    url: str = ""
+
+    def should_scroll(self, url: str) -> bool:
+        """Called when a step finds the page unchanged: True to scroll and observe again, False once capped."""
+        if url != self.url:
+            self.url, self.count = url, 0
+        self.count += 1
+        return self.count <= self.limit
+
+    def record(self, history_line: str) -> None:
+        """After an action: a step that did something ('-> ok', a new page, a dialog opened or closed) resets the
+        count; 'no visible effect', 'did not open', a refusal or a failure do not."""
+        if "-> ok" in history_line and "did not open" not in history_line:
+            self.count = 0
+
+    def message(self) -> str:
+        return (
+            f"{self.count} actions in a row changed nothing on this page. Close any popup first; else choose a "
+            "visible product card or the site search"
+        )
+
+
+async def _recover(
+    page: Any, step: int, url: str, stagnation: Stagnation, context: dict[str, Any], history: list[str]
+) -> bool:
+    """The page did not change since the last step. True: scrolled to recover, observe again. False: capped, so the
+    model is told and decides from the observation it already has (scrolling again would only buy another observe)."""
+    if not stagnation.should_scroll(url):
+        history.append(f"step {step}: {stagnation.message()}")
+        return False
+    history.append(f"step {step}: no visible change after the last action; scrolled to recover")
+    await snapshot(page, context, f"step-{step + 1:02d}_no-change")
+    await recover_from_stagnation(page, context.get("hints") or {})
+    return True
+
+
 async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
     """Navigate from `start_url` to the payment wall and stop there. Returns the terminal status dictionary."""
     hints: dict[str, Any] = context.get("hints") or {}
@@ -370,6 +415,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
 
     entry = await _step_zero(stagehand, page, start_url, context)
     prev_state: tuple[str, str] | None = None
+    stagnation = Stagnation()
 
     for step in range(int(context["max_steps"])):
         if is_microsoft_login(await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
@@ -390,10 +436,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
 
         # Stagnation guard: only when BOTH the URL and the interactive-DOM hash are unchanged since the last step.
         current_state = (elements.url, compute_dom_hash(elements))
-        if current_state == prev_state:
-            history.append(f"step {step}: no visible change after the last action; scrolled to recover")
-            await snapshot(page, context, f"step-{step + 1:02d}_no-change")
-            await recover_from_stagnation(page, hints)
+        if current_state == prev_state and await _recover(page, step, elements.url, stagnation, context, history):
             prev_state = None
             continue
         prev_state = current_state
@@ -423,6 +466,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         # 3. Do (behind the hard payment safety brake).
         if (result := await _act(stagehand, page, step, decision, elements, context, entry, history)) is not None:
             return result
+        stagnation.record(history[-1] if history else "")
 
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
     final = Observation(dom=await scan_dom(page), url=await _url(page))
