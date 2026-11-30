@@ -31,7 +31,6 @@ MAX_ATTEMPTS = 4  # one call plus three retries on a throttle (429), a server er
 MAX_WAIT_SECONDS = 60.0
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 RETRY_ERRORS = {"APIConnectionError", "APITimeoutError"}  # by name: openai is an optional import
-LOW_QUOTA_SHARE = 0.1  # report when less than this share of the per-minute token or request limit is left
 MAX_REPORTED_ERRORS = 5  # schema errors quoted back to the model when it is asked again
 REASK_HINT = (
     "Reply again with JSON that matches the schema exactly: no keys the schema does not list, booleans must be "
@@ -329,26 +328,6 @@ def _int_header(headers: Any, name: str) -> int | None:
         return None
 
 
-def quota(headers: Any) -> str:
-    """What the deployment's rate-limit headers say is left this minute, e.g. 'tokens 1,200/30,000, requests 4/50'."""
-    parts = []
-    for kind in ("tokens", "requests"):
-        left = _int_header(headers, f"x-ratelimit-remaining-{kind}")
-        limit = _int_header(headers, f"x-ratelimit-limit-{kind}")
-        if left is not None:
-            parts.append(f"{kind} {left:,}/{limit:,}" if limit else f"{kind} {left:,}")
-    return f"left this minute: {', '.join(parts)}" if parts else "no rate-limit headers"
-
-
-def quota_is_low(headers: Any) -> bool:
-    for kind in ("tokens", "requests"):
-        left = _int_header(headers, f"x-ratelimit-remaining-{kind}")
-        limit = _int_header(headers, f"x-ratelimit-limit-{kind}")
-        if left is not None and limit and left < limit * LOW_QUOTA_SHARE:
-            return True
-    return False
-
-
 def retry_after(headers: Any) -> float | None:
     """How long the endpoint asked us to wait, in seconds (Azure sends retry-after-ms and/or retry-after)."""
     milliseconds = _header(headers, "retry-after-ms")
@@ -379,7 +358,8 @@ class AzureLLM:
     """The Stagehand LLM callback: one chat completion on the Azure deployment per Stagehand model request.
 
     Throttles (429), server errors and dropped connections are retried here rather than inside the OpenAI client
-    (which retries silently), so each one is printed with the endpoint's message and the quota it reports.
+    (which retries silently), so each one is printed with the endpoint's message.
+    Tokens are counted across every call of the session (`total_tokens`) and the total is logged with each call.
 
     A structured answer is checked against the request's schema before Stagehand sees it (Stagehand's own check
     ends the step on any mismatch). After the safe repairs, one that still does not fit is sent back to the model
@@ -391,6 +371,7 @@ class AzureLLM:
         self.deployment = deployment
         self._sleep = sleep
         self.calls = 0
+        self.total_tokens = 0
 
     async def _complete(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> Any:
         self.calls += 1
@@ -415,7 +396,7 @@ class AzureLLM:
                 detail = (
                     f"Azure OpenAI call {call} failed after {time.monotonic() - started:.1f}s "
                     f"(attempt {attempt}/{MAX_ATTEMPTS}): {status or type(error).__name__} {endpoint_message(error)}"
-                    f" | {quota(headers)}" + (f" | request id {request_id}" if request_id else "")
+                    + (f" | request id {request_id}" if request_id else "")
                 )
                 if not retryable or attempt == MAX_ATTEMPTS:
                     log.warning(f"  {detail} | giving up")
@@ -425,14 +406,15 @@ class AzureLLM:
                 await self._sleep(wait)
                 continue
             response = raw.parse()
-            headers = raw.headers
             usage = getattr(response, "usage", None)
-            tokens = f"{usage.total_tokens:,} tokens" if usage is not None else "tokens unknown"
-            summary = f"Azure OpenAI call {call}: {time.monotonic() - started:.1f}s, {tokens} | {quota(headers)}"
-            if quota_is_low(headers):
-                log.warning(f"  {summary} (nearly out)")
-            else:
-                log.debug(f"  {summary}")
+            used = getattr(usage, "total_tokens", None) if usage is not None else None
+            if used is not None:
+                self.total_tokens += used
+            tokens = f"{used:,} tokens" if used is not None else "tokens unknown"
+            log.debug(
+                f"  Azure OpenAI call {call}: {time.monotonic() - started:.1f}s, {tokens}"
+                f" | {self.total_tokens:,} tokens over {call} calls so far"
+            )
             return response
         raise AssertionError("unreachable")
 
@@ -497,7 +479,11 @@ async def open_azure_llm(azure: AzureConfig) -> AsyncIterator[AzureLLM]:
                 "Could not get a Microsoft Entra ID token for Azure OpenAI. Sign in with `az login`, or set "
                 f"AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_CLIENT_SECRET for a service principal.\n{error}"
             ) from error
-        yield AzureLLM(client, deployment)
+        llm = AzureLLM(client, deployment)
+        try:
+            yield llm
+        finally:
+            log.info(f"  Azure OpenAI: {llm.total_tokens:,} tokens over {llm.calls} calls")
     finally:
         await client.close()
         credential.close()
