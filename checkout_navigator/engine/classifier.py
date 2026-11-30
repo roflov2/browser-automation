@@ -192,11 +192,14 @@ DECISION_PROMPT = (
     "cart or select ONE such result, then go to the cart and checkout. 'Buy now' on a product page is allowed and "
     "preferred over 'Add to cart': it goes straight to checkout.\n"
     "Close cookie banners and popups that are in the way first. Fill required fields one at a time; a disabled "
-    "Continue button usually means a required field or choice is still empty.\n"
+    "Continue button usually means a required field or choice is still empty. After typing into an address, "
+    "postcode or other lookup field, the next step is clicking the first matching suggestion in the list that "
+    "appears; the field is not set until a suggestion is chosen.\n"
     "Be decisive: every step must change the form or move to the next page; never open a menu or tab just to look.\n\n"
     "Test data to use:\n{data}\n"
-    "Shopper details are typed as placeholders and substituted later: write them exactly as shown, e.g. "
-    "\"Type %email% into the 'Email' field\". Choose list values (title, gender, country) by their value.\n\n"
+    "Shopper details (the delivery address too) are typed as placeholders and substituted later: write them "
+    "exactly as shown, e.g. \"Type %email% into the 'Email' field\". Choose list values (title, gender, country) "
+    "by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Form state (from the page itself):\n{form_state}\n"
     "Observed elements (use their [index] as target_index):\n{elements}\n\n"
@@ -236,7 +239,6 @@ def _data_lines(context: dict[str, Any]) -> str:
     dates = context.get("dates") or {}
     persona = context.get("persona") or {}
     lines = [
-        f"- Delivery address: {context.get('default_address', '')}",
         f"- Search: origin {search.get('origin')}, destination {search.get('destination')}, "
         f"city {search.get('city')}, guests {search.get('guests')}",
     ]
@@ -416,13 +418,14 @@ def target_matches_instruction(instruction: str, description: str) -> bool:
 
 
 CLICK_VERB = re.compile(r"^\W*(?:click|press|tap|open)\b", re.IGNORECASE)
+TYPE_VERB = re.compile(r"^\W*(?:type|enter|fill)\b", re.IGNORECASE)
 KEY_NAME = re.compile(r"^\s*(?:enter|return|escape|esc|tab|space)\s*(?:key)?\s*$", re.IGNORECASE)
 
 
 def missing_click_label(instruction: str, observed: Observation) -> str | None:
     """For a click that quotes a label: that label, if neither an observed element's description nor a scanned
     control's text or label matches it. None when the label is there, when nothing is quoted, and for type / select
-    instructions (typing with %persona% placeholders resolves its field afresh on purpose)."""
+    instructions (typing resolves its field afresh from the full instruction on purpose)."""
     if not CLICK_VERB.search(instruction or ""):
         return None
     labels = QUOTED_LABEL.findall(instruction)

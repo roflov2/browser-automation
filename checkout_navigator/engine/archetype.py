@@ -89,9 +89,9 @@ ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
     ),
     SiteArchetype.LOCATION_DELIVERY: (
         "STRATEGY (LOCATION_DELIVERY): Set the delivery address or pickup store FIRST, before browsing or adding "
-        "items: type the test delivery address into the address / postcode field and pick the first matching "
-        "suggestion. Then pick a store or item, add it, meet any minimum spend with the cheapest items, and choose "
-        "the first available delivery / pickup time slot when asked before checkout."
+        "items: type %address% into the address / postcode field and pick the first matching suggestion. Then pick "
+        "a store or item, add it, meet any minimum spend with the cheapest items, and choose the first available "
+        "delivery / pickup time slot when asked before checkout."
     ),
     SiteArchetype.DATE_BOOKING: (
         "STRATEGY (DATE_BOOKING): MAIN FORM FIRST. There are no product pages to browse: the search form IS the "

@@ -152,7 +152,8 @@ class NavigatorConfig:
             "max_steps": self.max_steps,
             "default_address": self.default_address,
             "search_defaults": dict(self.search_defaults),
-            "persona": dict(self.persona),
+            # The address is typed like the other shopper details, as %address%; default_address stays its source.
+            "persona": {**self.persona, "address": self.default_address},
             "dates": self.dates(),
             "hints": hints or {},
             "llm_timeout_ms": self.llm.timeout_ms,
