@@ -25,7 +25,7 @@ python -m checkout_navigator.run --url ...          # same thing; `checkout-navi
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--url` | (required) | Where to start |
-| `--max-steps` | 15 (`MAX_STEPS`) | Step budget |
+| `--max-steps` | 30 (`MAX_STEPS`) | Step budget |
 | `--headless` | off (`HEADLESS`) | Run Chrome without a window |
 | `--profile-dir` | `.chrome-profile/` (`CHROME_PROFILE_DIR`) | Persistent Chrome profile, so a sign-in is kept between runs |
 | `--address` | `240 City Walk, Canberra ACT 2601` (`DEFAULT_ADDRESS`) | Delivery address to use |
@@ -97,7 +97,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 
 | Setting | Default | Variables |
 | --- | --- | --- |
-| Step budget | 15 | `MAX_STEPS` |
+| Step budget | 30 | `MAX_STEPS` |
 | Delivery address | `240 City Walk, Canberra ACT 2601` | `DEFAULT_ADDRESS` |
 | Search defaults | `CBR → SYD`, city `Sydney`, 1 guest | `SEARCH_ORIGIN`, `SEARCH_DESTINATION`, `SEARCH_CITY`, `SEARCH_GUESTS` |
 | Placeholder shopper | Alex Testbooking, `alex.testbooking@example.com`, `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
