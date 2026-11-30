@@ -82,9 +82,17 @@ class ActionRefused(Exception):
     """The chosen element is on the never-click list (sign-up, trial, loyalty...). Not a stop, just not done."""
 
 
-class UnknownPlaceholder(ActionRefused):
-    """The instruction types a %name% placeholder the persona does not define: Stagehand would type it literally.
-    Its message is the whole correction for the model (no 'choose a different element')."""
+class SelfExplainedRefusal(ActionRefused):
+    """A refusal whose message is the whole correction for the model (no 'choose a different element')."""
+
+
+class UnknownPlaceholder(SelfExplainedRefusal):
+    """The instruction types a %name% placeholder the persona does not define: Stagehand would type it literally."""
+
+
+class TargetNotClickable(SelfExplainedRefusal):
+    """The element is covered by a popup or off-screen in a carousel: clicking it would hit something else or
+    nothing at all."""
 
 
 # ---------------------------------------------------------------------------
@@ -796,6 +804,9 @@ OBSERVE_INSTRUCTION = (
 )
 
 
+DESCRIBE_LIMIT = 15  # observed elements shown to the model (and checked for clickability)
+
+
 @dataclass
 class Observation:
     """What the page offers right now: the model's observed actions plus a deterministic DOM scan."""
@@ -806,19 +817,34 @@ class Observation:
     dom: dict[str, Any] = field(default_factory=dict)  # JS_SCAN output
     url: str = ""
     unavailable: dict[int, str] = field(default_factory=dict)  # action index -> why it cannot be chosen
+    blocked: dict[int, str] = field(default_factory=dict)  # action index -> why it cannot be clicked (JS_CLICKABLE)
 
     @property
     def controls(self) -> list[dict[str, Any]]:
         return list(self.dom.get("controls") or [])
 
-    def describe(self, limit: int = 15) -> str:
-        """Numbered list of the observed actions, for the decision prompt."""
+    def describe(self, limit: int = DESCRIBE_LIMIT) -> str:
+        """Numbered list of the observed actions, for the decision prompt. An unavailable option is flagged as such;
+        otherwise an element that cannot be clicked (covered, off-screen, hidden) is flagged NOT CLICKABLE."""
         lines = []
         for index, action in enumerate(self.actions[:limit]):
             method = getattr(action, "method", "") or ""
-            flag = f" [UNAVAILABLE: {self.unavailable[index]}; do not choose]" if index in self.unavailable else ""
+            flag = ""
+            if index in self.unavailable:
+                flag = f" [UNAVAILABLE: {self.unavailable[index]}; do not choose]"
+            elif index in self.blocked:
+                flag = f" [NOT CLICKABLE: {not_clickable_hint(self.blocked[index])}]"
             lines.append(f"[{index}] {getattr(action, 'description', '')} ({method}){flag}")
         return "\n".join(lines) or "(no elements observed)"
+
+
+def not_clickable_hint(reason: str) -> str:
+    """The NOT CLICKABLE flag's text for a JS_CLICKABLE reason."""
+    if reason.startswith("covered by"):
+        return f"{reason}; close that first"
+    if reason == "off-screen":
+        return "off-screen in a carousel; do not choose"
+    return f"{reason}; do not choose"
 
 
 async def scan_dom(page: Any) -> dict[str, Any]:
@@ -845,7 +871,51 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
         len(actions), len(dom.get("controls") or []), dom.get("a11y_hidden_count"), dom.get("dialogs"),
         dom.get("overlay"),
     )  # fmt: skip
-    return Observation(actions=actions, dom=dom, url=url, unavailable=await actions_unavailable(page, actions))
+    unavailable, blocked = await actions_checked(page, actions)
+    if blocked:
+        log.debug("  not clickable: %s", "; ".join(f"[{i}] {r}" for i, r in sorted(blocked.items())))
+    return Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked)
+
+
+async def actions_checked(
+    page: Any, actions: list[Any], clickable_limit: int = DESCRIBE_LIMIT
+) -> tuple[dict[int, str], dict[int, str]]:
+    """In one evaluate: which observed actions are unavailable options (all of them) and which of the first
+    `clickable_limit` cannot be clicked (JS_CLICKABLE), each by index. Main-frame xpaths only."""
+    xpaths = [_xpath(str(getattr(a, "selector", "") or "")) or "" for a in actions]
+    if not any(xpaths):
+        return {}, {}
+    found = await safe_evaluate(
+        page, f"{JS_ELEMENTS_CHECKED}({json.dumps(xpaths)}, {int(clickable_limit)})", default=[]
+    )
+    unavailable: dict[int, str] = {}
+    blocked: dict[int, str] = {}
+    for index, pair in enumerate(found if isinstance(found, list) else []):
+        if isinstance(pair, list) and len(pair) == 2:
+            if pair[0]:
+                unavailable[index] = str(pair[0])
+            if pair[1]:
+                blocked[index] = str(pair[1])
+    return unavailable, blocked
+
+
+async def action_blocked(page: Any, action: Any) -> str:
+    """Why one action's element cannot be clicked (JS_CLICKABLE), '' if it can or cannot be found."""
+    return (await actions_checked(page, [action], clickable_limit=1))[1].get(0, "")
+
+
+async def _refuse_if_blocked(page: Any, action: Any) -> None:
+    """TargetNotClickable for a target covered by a popup or off-screen in a carousel: the click would land on the
+    popup or on nothing. Hidden targets are left to Stagehand (it may still reach them)."""
+    reason = await action_blocked(page, action)
+    if reason.startswith("covered by"):
+        log.info("  Not acting: the target is %s", reason)
+        raise TargetNotClickable(f"the target is {reason}; close that popup first")
+    if reason == "off-screen":
+        log.info("  Not acting: the target is off-screen")
+        raise TargetNotClickable(
+            "the target is off-screen in a carousel; choose a visible item or use the carousel's arrows"
+        )
 
 
 async def actions_unavailable(page: Any, actions: list[Any]) -> dict[int, str]:
@@ -923,6 +993,88 @@ JS_ELEMENTS_UNAVAILABLE = (
 })"""
 )
 # Whether the option a dropdown choice names (by text or value) is unavailable: its reason, '' if not or not found.
+# Whether an element can actually be clicked where it is: '' if so, else a short reason.
+#   hidden      inert, display:none or invisible (an ancestor's opacity), visibility:hidden or no size
+#   off-screen  its centre is outside the viewport horizontally or outside an overflow:hidden/clip ancestor (a
+#               carousel track). Vertical position is ignored: Stagehand scrolls an element into view before clicking.
+#   covered by '<text>'  after scrolling it to the vertical centre, the point at its centre belongs to a fixed or
+#               sticky element that does not contain it (a popup). The scroll positions are restored.
+# aria-hidden alone does not count: a closed modal can leave it on a page whose controls still work.
+JS_CLICKABLE = r"""
+    const clickableReason = el => {
+        if (!el || el.nodeType !== 1 || !el.isConnected) return '';
+        const doc = el.ownerDocument, view = doc.defaultView;
+        const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+        if (el.closest('[inert]')) return 'hidden';
+        let opacity = 1;
+        for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+            const s = view.getComputedStyle(n);
+            if (s.display === 'none') return 'hidden';
+            opacity *= parseFloat(s.opacity || '1');
+        }
+        if (opacity < 0.02 || view.getComputedStyle(el).visibility === 'hidden') return 'hidden';
+        const box = el.getBoundingClientRect();
+        if (box.width < 1 || box.height < 1) return 'hidden';
+        let left = 0, right = view.innerWidth;
+        for (let n = el.parentElement; n && n !== doc.documentElement; n = n.parentElement) {
+            const s = view.getComputedStyle(n);
+            if (/^(hidden|clip)$/.test(s.overflowX)) {
+                const r = n.getBoundingClientRect();
+                left = Math.max(left, r.left); right = Math.min(right, r.right);
+            }
+            if (s.position === 'fixed') break;  // nothing above a fixed box clips it
+        }
+        const cx = (box.left + box.right) / 2;
+        if (cx < left || cx > right) return 'off-screen';
+        if (el.getRootNode() !== doc) return '';  // inside a shadow root: the hit test below cannot tell
+        const scrolled = [];
+        for (let n = el.parentElement; n; n = n.parentElement) scrolled.push([n, n.scrollLeft, n.scrollTop]);
+        const sx = view.scrollX, sy = view.scrollY;
+        let reason = '';
+        try {
+            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+            const r = el.getBoundingClientRect();
+            const x = Math.min(Math.max((r.left + r.right) / 2, 0), view.innerWidth - 1);
+            const y = Math.min(Math.max((r.top + r.bottom) / 2, 0), view.innerHeight - 1);
+            const hit = doc.elementFromPoint(x, y);
+            if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+                let cover = null;
+                for (let n = hit; n && n.nodeType === 1; n = n.parentElement) {
+                    const position = view.getComputedStyle(n).position;
+                    if (position === 'fixed' || position === 'sticky') { cover = n; break; }
+                }
+                if (cover && !cover.contains(el)) {
+                    const text = clean(cover.innerText || cover.getAttribute('aria-label') || '').slice(0, 40);
+                    reason = `covered by '${text || 'a fixed element'}'`;
+                }
+            }
+        } finally {
+            for (const [n, l, t] of scrolled) { if (n.scrollLeft !== l) n.scrollLeft = l; if (n.scrollTop !== t) n.scrollTop = t; }
+            view.scrollTo({ left: sx, top: sy, behavior: 'instant' });
+        }
+        return reason;
+    };
+"""
+# Per xpath: [unavailable reason, not-clickable reason]; the second only for the first `clickableCount` xpaths.
+JS_ELEMENTS_CHECKED = (
+    "((xpaths, clickableCount) => {"
+    + JS_UNAVAILABLE
+    + JS_CLICKABLE
+    + r"""
+    return xpaths.map((xpath, i) => {
+        if (!xpath) return ['', ''];
+        let el = null;
+        try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+        catch (e) { return ['', '']; }
+        if (!el || el.nodeType !== 1) return ['', ''];
+        const control = el.closest('button, a, [role="button"], [role="option"], [role="radio"], input, select, label') || el;
+        const unavailable = unavailableReason(control) || (control !== el ? unavailableReason(el) : '');
+        let blocked = '';
+        if (i < clickableCount) { try { blocked = clickableReason(el); } catch (e) { blocked = ''; } }
+        return [unavailable, blocked];
+    });
+})"""
+)
 JS_DROPDOWN_OPTION_UNAVAILABLE = (
     "((xpath, choice) => {"
     + JS_UNAVAILABLE
@@ -1068,6 +1220,7 @@ async def cdp_act(
 
     # 3. Check the element, then act, retrying once after a detached frame without ever clicking twice.
     await brake_check(page, action, None, never_click)
+    await _refuse_if_blocked(page, action)
     before = await _page_state(page)
     try:
         result = await stagehand.act(action, **options)
@@ -1085,6 +1238,7 @@ async def cdp_act(
                 return ActOutcome(False, "element gone after a browser hiccup")
             action = again.data[0]
             await brake_check(page, action, None, never_click)
+            await _refuse_if_blocked(page, action)
             result = await stagehand.act(action, **options)
             outcome = _outcome(result, action)
     else:
