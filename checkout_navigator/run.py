@@ -70,18 +70,20 @@ async def token_usage(stagehand: Any) -> dict[str, int] | None:
     """The model tokens Stagehand counted across every act, extract and observe call in the session."""
     try:
         metrics = await stagehand.metrics()
-    except Exception as error:  # noqa: BLE001 - the browser may be gone; the count is a nice-to-have
+        # Stagehand 4.4 returns a pydantic StagehandMetrics model; accept a plain dict too.
+        fields = metrics if isinstance(metrics, dict) else metrics.model_dump()
+        prompt = int(fields.get("total_prompt_tokens") or 0)
+        completion = int(fields.get("total_completion_tokens") or 0)
+        return {
+            "input": prompt,
+            "cached_input": int(fields.get("total_cached_input_tokens") or 0),
+            "output": completion,
+            "reasoning": int(fields.get("total_reasoning_tokens") or 0),
+            "total": prompt + completion,
+        }
+    except Exception as error:  # noqa: BLE001 - the count is a nice-to-have; never let it replace the run's result
         logging.getLogger(__name__).debug("Could not read Stagehand metrics: %s", error)
         return None
-    prompt = int(metrics.get("total_prompt_tokens") or 0)
-    completion = int(metrics.get("total_completion_tokens") or 0)
-    return {
-        "input": prompt,
-        "cached_input": int(metrics.get("total_cached_input_tokens") or 0),
-        "output": completion,
-        "reasoning": int(metrics.get("total_reasoning_tokens") or 0),
-        "total": prompt + completion,
-    }
 
 
 def main(argv: list[str] | None = None) -> None:
