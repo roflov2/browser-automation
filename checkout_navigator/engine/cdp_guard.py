@@ -21,6 +21,7 @@ import re
 import socket
 import sys
 import time
+import urllib.request
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -331,6 +332,108 @@ async def _fresh_tab(browser: Any) -> Any:
             await tab.close()
     await browser.context.set_active_page(page)
     return page
+
+
+# ---------------------------------------------------------------------------
+# A clean start: the target site's data cleared, the rest of the profile kept
+# ---------------------------------------------------------------------------
+SITE_DATA_TYPES = "cookies,local_storage,session_storage,indexeddb,cache_storage,service_workers"
+CDP_CALL_TIMEOUT_S = 10.0
+
+
+def site_domain(url: str) -> str:
+    """The start URL's host without a leading 'www.' ('www.shop.example' -> 'shop.example')."""
+    return (urlparse(url).hostname or "").lower().removeprefix("www.")
+
+
+def site_origins(url: str) -> list[str]:
+    """The origins whose storage is cleared: the start URL's own, plus https://www.<domain> and https://<domain>."""
+    parsed = urlparse(url)
+    domain = site_domain(url)
+    if not domain:
+        return []
+    own = f"{parsed.scheme or 'https'}://{parsed.netloc.lower()}"
+    if domain.replace(".", "").isdigit() or ":" in domain or "." not in domain:  # an IP address or a bare host name
+        return [own]
+    return list(dict.fromkeys([own, f"https://www.{domain}", f"https://{domain}"]))
+
+
+def _websocket_url(cdp_url: str) -> str:
+    """The browser's DevTools websocket, from its HTTP endpoint (loopback: never through a proxy)."""
+    if cdp_url.startswith(("ws://", "wss://")):
+        return cdp_url
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(cdp_url.rstrip("/") + "/json/version", timeout=CDP_CALL_TIMEOUT_S) as response:
+        return str(json.loads(response.read())["webSocketDebuggerUrl"])
+
+
+async def _clear_origins(cdp_url: str, origins: list[str]) -> None:
+    """Storage.clearDataForOrigin for each origin, sent in a session on one page target (Chrome answers 'Internal
+    error' when it is sent to the browser target itself)."""
+    import websockets  # noqa: PLC0415 - Stagehand's own dependency, only needed here
+
+    ws_url = await asyncio.to_thread(_websocket_url, cdp_url)
+    async with websockets.connect(ws_url, max_size=None, proxy=None) as socket_:
+        ids = iter(range(1, 1_000))
+
+        async def call(method: str, params: dict[str, Any], session: str | None = None) -> dict[str, Any]:
+            message: dict[str, Any] = {"id": next(ids), "method": method, "params": params}
+            if session:
+                message["sessionId"] = session
+            await socket_.send(json.dumps(message))
+            while True:
+                reply = json.loads(await asyncio.wait_for(socket_.recv(), CDP_CALL_TIMEOUT_S))
+                if reply.get("id") == message["id"]:
+                    if "error" in reply:
+                        raise RuntimeError(f"{method}: {reply['error'].get('message')}")
+                    return dict(reply.get("result") or {})
+
+        targets = (await call("Target.getTargets", {})).get("targetInfos") or []
+        page = next(
+            (t for t in targets if t.get("type") == "page" and not str(t.get("url")).startswith("chrome-extension:")),
+            None,
+        )
+        if page is None:
+            raise RuntimeError("no page target to clear site data from")
+        session = (await call("Target.attachToTarget", {"targetId": page["targetId"], "flatten": True}))["sessionId"]
+        try:
+            for origin in origins:  # one origin Chrome refuses does not keep the others from being cleared
+                try:
+                    await call(
+                        "Storage.clearDataForOrigin", {"origin": origin, "storageTypes": SITE_DATA_TYPES}, session
+                    )
+                except RuntimeError as error:
+                    log.debug("  Could not clear %s: %s", origin, error)
+        finally:
+            with contextlib.suppress(Exception):
+                await call("Target.detachFromTarget", {"sessionId": session})
+
+
+async def clear_site_data(stagehand: Any, url: str) -> None:
+    """Clear the start site's data before the first navigation, so an earlier run's cart does not carry over.
+
+    Cookies, local and session storage, IndexedDB, Cache Storage and service workers are cleared for
+    `site_origins(url)`: the start URL's origin, https://www.<domain> and https://<domain>. Cookies are also cleared
+    for the domain and every subdomain of it (a cart cookie set for .<domain> or on checkout.<domain>). Storage
+    kept on any other host (a checkout.<domain> or shop.<domain> origin, a third-party cart service) is NOT
+    cleared. The rest of the persistent profile, including the Microsoft (Azure) network sign-in, is kept.
+    Best effort: a failure is logged and the run goes on.
+    """
+    domain, origins = site_domain(url), site_origins(url)
+    if not domain:
+        return
+    browser = getattr(stagehand, "browser", None)
+    if browser is None:
+        return
+    cdp_url = getattr(browser, "cdp_url", None)
+    try:
+        if cdp_url:
+            await _clear_origins(str(cdp_url), origins)
+        await browser.context.clear_cookies(domain=re.compile(rf"(^|\.){re.escape(domain)}$", re.IGNORECASE))
+    except Exception as error:  # noqa: BLE001 - a clean start is a nicety; never let it stop the run
+        log.warning("  Could not clear %s's data before the run (%s); an earlier cart may remain", domain, error)
+        return
+    log.info("  Cleared %s's cookies and storage (%s)", domain, ", ".join(origins))
 
 
 # ---------------------------------------------------------------------------
