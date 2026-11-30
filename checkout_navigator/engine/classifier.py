@@ -159,6 +159,20 @@ class NextAction:
     target: Any = None  # the observed stagehand Action to act on directly, if the model chose one
     blocked_reason: str | None = None
     reason: str = ""
+    stuck: bool = False  # the model saw no way forward, but nothing actually blocks the page: treat as stagnation
+
+
+# What a genuine block (CAPTCHA, bot check, access wall, mandatory sign-in, waiting room) says. A blocked_reason
+# that says none of this ("no actionable elements", "nothing changed") is the model being stuck, not a block.
+BLOCK_PATTERN = re.compile(
+    r"captcha|robot|human|\bbot\b|access\s*denied|forbidden|verif(?:y|ication)|sign[\s-]?in|log[\s-]?in"
+    r"|account\s*required|waiting\s*room|queue",
+    re.IGNORECASE,
+)
+
+
+def is_real_block(reason: str | None) -> bool:
+    return bool(reason and BLOCK_PATTERN.search(reason))
 
 
 DECISION_PROMPT = (
@@ -171,6 +185,9 @@ DECISION_PROMPT = (
     "field shows a value, press its submit button ('Search', 'Find', 'Search flights'...). Values already in the form "
     "are fine: keep them and use the test data only for fields that are empty. Until the form is submitted, do not "
     "click anything else.\n"
+    "If a picker, calendar or popup has just closed and you are back at the search form with every field filled, "
+    "press the form's submit button again, even if you pressed it before: the earlier press may only have opened "
+    "that picker. Never clear or retype a field that already shows a value.\n"
     "IGNORE: promotional banners, deal or destination tiles and their prices, 'from $X' offers, navigation menus, "
     "tabs that are already active, log in / account, cart, help, language or region, and links to manage a booking, "
     "check in, flight status or similar. They do not move a new purchase forward.\n"
@@ -261,9 +278,45 @@ def _names(controls: Sequence[dict[str, Any]], limit: int) -> str:
     return "; ".join(f"'{n}'" for n in names[:limit]) + more
 
 
-def form_state(dom: dict[str, Any]) -> str:
-    """What the DOM scan knows and the observed descriptions do not: required fields still empty, disabled buttons,
-    current selections and what is inside an open dialog. One line per non-empty category."""
+SUBMIT_TEXT = re.compile(r"\b(?:search|find|continue|next|submit|go)\b", re.IGNORECASE)
+
+
+def _is_button(control: dict[str, Any]) -> bool:
+    return control.get("tag") == "button" or control.get("role") == "button" or control.get("type") == "submit"
+
+
+def _filled_value(control: dict[str, Any]) -> str:
+    """The value a visible form field shows, or '' if it shows none (empty, a prompt, or not a field at all).
+
+    Inputs count by their value. Comboboxes and picker buttons (aria-haspopup / aria-controls) count by their text,
+    when that text is a value rather than a prompt and differs from the field's own label."""
+    if control.get("disabled") or _is_choice(control):
+        return ""
+    if control.get("tag") in FIELD_TAGS:
+        if control.get("type") in ("password", "submit", "button", "reset", "image"):
+            return ""
+        return str(control.get("value") or "").strip()
+    if control.get("role") == "combobox" or (_is_button(control) and control.get("popup")):
+        text = str(control.get("text") or "").strip()
+        label = str(control.get("label") or "").split(" | ")[0].strip()
+        if text and label and text.lower() != label.lower() and not _shows_prompt(control):
+            return text
+    return ""
+
+
+def _masked(value: str, persona: dict[str, str]) -> str:
+    """Shopper details stay placeholders in the prompt, as they are when typed."""
+    for key, secret in persona.items():
+        if key not in CHOSEN_PERSONA_FIELDS and secret and str(secret).strip() and str(secret).strip() in value:
+            value = value.replace(str(secret).strip(), f"%{key}%")
+    return value
+
+
+def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None) -> str:
+    """What the DOM scan knows and the observed descriptions do not: required fields still empty, fields already
+    filled, disabled and available submit buttons, current selections and what is inside an open dialog. One line
+    per non-empty category."""
+    persona = persona or {}
     controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
     empty_required = [
         c for c in controls
@@ -279,17 +332,32 @@ def form_state(dom: dict[str, Any]) -> str:
     selected = [c for c in controls if c.get("checked") and _is_choice(c)]
     prompting = [c for c in controls if _shows_prompt(c) and c not in empty_required]
     in_dialog = [c for c in controls if c.get("in_dialog")]
+    filled = list(dict.fromkeys(
+        f"'{str(c.get('label') or '').split(' | ')[0].strip()[:40] or _control_name(c)}' = '{_masked(v, persona)[:40]}'"
+        for c in controls if (v := _filled_value(c))
+    ))  # fmt: skip
+    submits = [c for c in controls if _is_button(c) and not c.get("disabled") and SUBMIT_TEXT.search(_control_name(c))]
     lines = []
     if empty_required:
         lines.append(f"- Required but still empty: {_names(empty_required, 8)}")
     if prompting:
         lines.append(f"- Fields still showing a prompt, not a value (unfilled): {_names(prompting, 6)}")
+    if filled:
+        more = f" (+{len(filled) - 8} more)" if len(filled) > 8 else ""
+        lines.append(f"- Fields already showing a value (keep them): {'; '.join(filled[:8])}{more}")
+    if submits:
+        lines.append(f"- Submit-like buttons available: {_names(submits, 4)}")
     if disabled_buttons:
         lines.append(f"- Disabled buttons: {_names(disabled_buttons, 6)}")
     if selected:
         lines.append(f"- Already selected: {_names(selected, 8)}")
     if in_dialog:
         lines.append(f"- Inside an open dialog: {_names(in_dialog, 8)}")
+    if hidden := int(dom.get("a11y_hidden_count") or 0):
+        lines.append(
+            f"- Note: {hidden} visible controls are hidden from the accessibility tree; the observed-element list may "
+            "be missing them. Trust this form state."
+        )
     return "\n".join(lines) or "- (nothing required, disabled or selected was found)"
 
 
@@ -299,7 +367,7 @@ def _decision_prompt(observed: Observation, history: Sequence[str], context: dic
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
         overlay="yes" if observed.dom.get("overlay") else "no",
-        form_state=form_state(observed.dom),
+        form_state=form_state(observed.dom, context.get("persona") or {}),
         elements=observed.describe(),
         history="\n".join(f"- {h}" for h in history[-6:]) or "(none yet)",
     )
@@ -352,7 +420,11 @@ async def determine_next_step(
         return _fallback(observed_elements, f"decision failed: {error}")
 
     if decision.blocked_reason:
-        return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
+        if is_real_block(decision.blocked_reason):
+            return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
+        log.info("  blocked_reason %r names no CAPTCHA / sign-in wall; treating the step as stuck",
+                 decision.blocked_reason)  # fmt: skip
+        return NextAction(stuck=True, reason=decision.blocked_reason)
     target = None
     index = decision.target_index
     if index is not None and 0 <= index < len(observed_elements.actions):
