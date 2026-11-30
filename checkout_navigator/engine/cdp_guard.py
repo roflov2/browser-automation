@@ -386,6 +386,34 @@ async def wait_out_queue(page: Any, seconds: float = 300) -> bool:
     return False
 
 
+# Microsoft Entra ID (Azure AD) sign-in hosts. A corporate network or proxy can bounce the browser through one of
+# these before it reaches the site; with a valid session in the profile the bounce returns on its own.
+MICROSOFT_LOGIN_HOSTS = ("login.microsoftonline.com", "login.windows.net", "login.microsoft.com", "login.live.com")
+JS_OFF_MICROSOFT_LOGIN = f"() => !{json.dumps(list(MICROSOFT_LOGIN_HOSTS))}.includes(location.hostname.toLowerCase())"
+
+
+def is_microsoft_login(url: str | None) -> bool:
+    """True when `url` is on a Microsoft (Azure) sign-in host. Matches the host only, never a path or query."""
+    host = (urlparse(url or "").hostname or "").lower()
+    return host in MICROSOFT_LOGIN_HOSTS
+
+
+async def wait_out_microsoft_login(page: Any, timeout_ms: int = 5000) -> bool:
+    """Give a Microsoft (Azure) sign-in bounce up to `timeout_ms` to return to the site.
+
+    True if the browser is not (or no longer) on a Microsoft sign-in page; False if it is still there, i.e. the
+    network wants an actual sign-in.
+    """
+    with contextlib.suppress(*BROWSER_ERRORS):
+        if not is_microsoft_login(str(await page.url())):
+            return True
+    log.info("  On a Microsoft (Azure) sign-in page; waiting up to %d ms for it to return to the site", timeout_ms)
+    if await wait_until(page, JS_OFF_MICROSOFT_LOGIN, timeout_ms):
+        await settle(page)
+        return True
+    return False
+
+
 async def safe_evaluate(page: Any, expression: str, default: Any = None) -> Any:
     """page.evaluate that returns `default` when the page navigated away mid-script."""
     for attempt in range(MAX_HICCUP_RETRIES + 1):

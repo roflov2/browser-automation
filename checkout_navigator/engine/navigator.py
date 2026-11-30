@@ -36,10 +36,12 @@ from checkout_navigator.engine.cdp_guard import (
     cdp_act,
     cdp_observe,
     compute_dom_hash,
+    is_microsoft_login,
     safe_evaluate,
     scan_dom,
     settle,
     wait_for_hydration,
+    wait_out_microsoft_login,
     wait_out_queue,
 )
 from checkout_navigator.engine.classifier import (
@@ -86,8 +88,31 @@ async def _url(page: Any) -> str:
         return ""
 
 
-async def _arrive(page: Any, hints: dict[str, Any]) -> None:
-    """After a navigation: load, sit out any virtual queue, and give the SPA time to hydrate."""
+async def clear_microsoft_login(page: Any, hints: dict[str, Any], headless: bool) -> None:
+    """Get past a Microsoft (Azure) sign-in that the network puts in front of the site.
+
+    An automatic SSO bounce is waited out. If the sign-in page stays, a headed run waits for the operator to sign in
+    in the browser window (the persistent profile keeps the session for later runs); a headless run cannot, so it
+    raises LoginWallBlocked. This is the network's sign-in, not the site's: it never counts as a step.
+    """
+    if await wait_out_microsoft_login(page, int(float(hints.get("sso_wait_s") or 5) * 1000)):
+        return
+    if headless:
+        raise LoginWallBlocked(
+            "the network requires a Microsoft (Azure) sign-in before the site loads; run once headed to sign in"
+        )
+    seconds = float(hints.get("sso_login_wait_s") or 300)
+    log.warning("  [SIGN-IN REQUIRED] The network asks for a Microsoft (Azure) sign-in before the site loads.")
+    log.warning("  Sign in in the open browser window (it is kept in the profile); waiting up to %ds.", int(seconds))
+    if not await wait_out_microsoft_login(page, int(seconds * 1000)):
+        raise LoginWallBlocked("the Microsoft (Azure) sign-in was not completed in time")
+    log.info("  Microsoft sign-in done; back on %s", await _url(page))
+
+
+async def _arrive(page: Any, hints: dict[str, Any], headless: bool = False) -> None:
+    """After a navigation: get past any Microsoft (Azure) sign-in, load, sit out any virtual queue, and give the SPA
+    time to hydrate."""
+    await clear_microsoft_login(page, hints, headless)
     await settle(page, int(hints.get("settle_ms") or 1500))
     if not await wait_out_queue(page, float(hints.get("queue_wait_s") or 300)):
         raise LoginWallBlocked("still in the virtual waiting room after the queue limit")
@@ -187,7 +212,7 @@ async def _act(
     try:
         done = await do_step(stagehand, page, decision, context)
         if await _url(page) != url_before:
-            await _arrive(page, hints)  # a navigation: queue, hydration
+            await _arrive(page, hints, bool(context.get("headless")))  # a navigation: SSO, queue, hydration
     except CheckoutReachedInterrupt as brake:
         log.info("Safety brake: %s", brake)
         await snapshot(page, context, f"step-{step + 1:02d}_safety-brake")
@@ -222,7 +247,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
 
     await page.goto(start_url)
     try:
-        await _arrive(page, hints)
+        await _arrive(page, hints, bool(context.get("headless")))
     except LoginWallBlocked as blocked:
         await snapshot(page, context, "step-00_blocked")
         return _done("BLOCKED", 0, await _url(page), reason=str(blocked))
@@ -231,6 +256,12 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     prev_state: tuple[str, str] | None = None
 
     for step in range(int(context["max_steps"])):
+        if is_microsoft_login(await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
+            try:
+                await clear_microsoft_login(page, hints, bool(context.get("headless")))
+            except LoginWallBlocked as blocked:
+                await snapshot(page, context, f"step-{step + 1:02d}_blocked")
+                return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
         # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
         page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
         instruction = observe_instruction(entry.archetype, page_scan)
