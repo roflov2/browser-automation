@@ -102,6 +102,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Placeholder shopper | Alex Testbooking, `alex.testbooking@example.com`, `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
 | Model | `google/gemini-3.8-flash` | `NAVIGATOR_MODEL`, `GOOGLE_GENERATIVE_AI_API_KEY` or `MODEL_API_KEY` |
 | Azure OpenAI (replaces the model) | off | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_MANAGED_IDENTITY` |
+| Azure rate limits (paced to stay under) | 150,000 tokens/min, 900 requests/min | `AZURE_OPENAI_TPM_LIMIT`, `AZURE_OPENAI_RPM_LIMIT` (0 = no pacing) |
 | Browser | headed, `.chrome-profile/`, no proxy | `HEADLESS`, `CHROME_PATH`, `CHROME_PROFILE_DIR`, `BROWSER_PROXY_SERVER`, `BROWSER_PROXY_BYPASS` |
 
 Typed shopper details reach the page as Stagehand `%name%` variables, so they are never sent to the model.
@@ -125,6 +126,7 @@ How the adapter behaves:
 
 - **Sign-in first.** The token is fetched before Chrome opens, so a sign-in problem stops the run straight away.
 - **Schema repair.** Off-schema answers have forbidden keys dropped and missing nullable keys filled with null, and the model is asked once more if the answer still doesn't fit.
+- **Rate limits.** Calls are paced over a rolling minute to stay under the deployment's limits (150,000 tokens and 900 requests a minute by default; set `AZURE_OPENAI_TPM_LIMIT` and `AZURE_OPENAI_RPM_LIMIT` to match your deployment). A call's tokens are estimated from the prompt size until the reply reports the real count. Each pause is logged, and the total pause is reported at the end.
 - **Retries.** Throttling, server errors and dropped connections are retried up to three times, honouring `retry-after` (at most 60 s), and each retry is logged.
 
 Requirements:

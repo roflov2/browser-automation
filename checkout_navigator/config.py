@@ -20,6 +20,8 @@ SITE_HINTS_PATH = PACKAGE_DIR / "site_hints.yaml"
 
 DEFAULT_MODEL = "google/gemini-3.8-flash"
 DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
+DEFAULT_AZURE_TPM = 150_000  # the deployment's rate limit (tokens per minute)
+DEFAULT_AZURE_RPM = 900  # the deployment's rate limit (requests per minute)
 LLM_TIMEOUT_MS = 90_000  # Stagehand timeouts are in milliseconds
 
 # Placeholder shopper typed into contact / passenger / guest forms. Typed values reach the page as Stagehand
@@ -88,6 +90,8 @@ class AzureConfig:
     deployment: str
     api_version: str = DEFAULT_AZURE_API_VERSION
     managed_identity: bool = False  # let DefaultAzureCredential also try the host's managed identity
+    tokens_per_minute: int = DEFAULT_AZURE_TPM  # the deployment's rate limits; calls are paced to stay under them
+    requests_per_minute: int = DEFAULT_AZURE_RPM  # 0 turns that limit's pacing off
 
     def __post_init__(self) -> None:
         if not self.endpoint.startswith("https://"):
@@ -177,6 +181,8 @@ def load_config(**overrides: Any) -> NavigatorConfig:
             deployment=_env("AZURE_OPENAI_DEPLOYMENT") or "",
             api_version=_env("AZURE_OPENAI_API_VERSION", DEFAULT_AZURE_API_VERSION) or DEFAULT_AZURE_API_VERSION,
             managed_identity=_env_bool("AZURE_OPENAI_MANAGED_IDENTITY", False),
+            tokens_per_minute=int(_env("AZURE_OPENAI_TPM_LIMIT", str(DEFAULT_AZURE_TPM)) or 0),
+            requests_per_minute=int(_env("AZURE_OPENAI_RPM_LIMIT", str(DEFAULT_AZURE_RPM)) or 0),
         )
         if endpoint
         else None
