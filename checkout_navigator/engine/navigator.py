@@ -9,6 +9,7 @@ The loop ends, and never goes further, as soon as:
 * `is_at_checkout` sees the payment wall                      -> status DONE
 * the safety brake refuses a final-purchase action            -> status DONE
 * a CAPTCHA / bot check or mandatory sign-in blocks the way   -> status BLOCKED
+* the browser or its connection is gone                       -> status ERROR
 * the step budget runs out                                    -> status MAX_STEPS_EXCEEDED
 """
 
@@ -20,7 +21,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from checkout_navigator.engine.archetype import EntryClassification, classify_landing
+from checkout_navigator.engine.archetype import EntryClassification, classify_landing, observe_instruction
 from checkout_navigator.engine.cdp_guard import (
     BROWSER_ERRORS,
     ActionRefused,
@@ -42,6 +43,12 @@ log = logging.getLogger(__name__)
 
 SCREENSHOT_TIMEOUT_S = 10.0
 SCREENSHOT_QUALITY = 70  # JPEG: a viewport shot is ~100-200 KB
+# The browser window or its CDP connection is gone (the user closed it, Chrome crashed): no later step can work.
+BROWSER_GONE = re.compile(
+    r"rpc client is closed|target (?:page, context or browser has been )?closed|browser has been closed"
+    r"|cdp connection closed",
+    re.IGNORECASE,
+)
 
 
 async def snapshot(page: Any, context: dict[str, Any], name: str) -> None:
@@ -120,6 +127,8 @@ def _outcome_note(done: bool, before: Observation, after: dict[str, Any], url_af
         return "ok (opened a dialog; same page)"
     if dialogs_after < dialogs_before or (overlay_before and not overlay_after):
         return "ok (closed a dialog; same page)"
+    if compute_dom_hash(Observation(dom=after, url=url_after)) == compute_dom_hash(before):
+        return "no visible effect (same page)"
     return "ok"
 
 
@@ -142,6 +151,50 @@ async def _step_zero(stagehand: Any, page: Any, start_url: str, context: dict[st
     return entry
 
 
+async def _act(
+    stagehand: Any,
+    page: Any,
+    step: int,
+    decision: NextAction,
+    elements: Observation,
+    context: dict[str, Any],
+    entry: EntryClassification,
+    history: list[str],
+) -> dict[str, Any] | None:
+    """Step 3, behind the hard payment safety brake: run the decision and note its outcome in `history`. Returns
+    the terminal status dictionary if the run must end here, else None."""
+    hints: dict[str, Any] = context.get("hints") or {}
+    url_before = elements.url
+    try:
+        done = await do_step(stagehand, page, decision, context)
+        if await _url(page) != url_before:
+            await _arrive(page, hints)  # a navigation: queue, hydration
+    except CheckoutReachedInterrupt as brake:
+        log.info("Safety brake: %s", brake)
+        await snapshot(page, context, f"step-{step + 1:02d}_safety-brake")
+        return _done("DONE", step, await _url(page), stopped_by="safety_brake", refused=brake.label[:200],
+                     history=history, entry=entry)  # fmt: skip
+    except LoginWallBlocked as blocked:
+        return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
+    except ActionRefused as refused:
+        log.info("  Refused: %s", refused)
+        history.append(f"step {step}: {decision.instruction} refused ({refused}); choose a different element")
+        return None
+    except BROWSER_ERRORS as error:
+        if BROWSER_GONE.search(str(error)):
+            log.error("  Browser closed: %s", str(error)[:200])
+            return _done("ERROR", step, "", reason="browser closed", error=str(error)[:200], history=history,
+                         entry=entry)  # fmt: skip
+        log.warning("  Step failed: %s", str(error)[:200])
+        history.append(f"step {step}: {decision.instruction} failed: {str(error)[:120]}")
+        return None
+
+    url_after = await _url(page)
+    after = await scan_dom(page) if done and url_after == url_before else {}
+    history.append(f"step {step}: {decision.instruction} -> {_outcome_note(done, elements, after, url_after)}")
+    return None
+
+
 async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
     """Navigate from `start_url` to the payment wall and stop there. Returns the terminal status dictionary."""
     hints: dict[str, Any] = context.get("hints") or {}
@@ -156,10 +209,11 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         return _done("BLOCKED", 0, await _url(page), reason=str(blocked))
 
     entry = await _step_zero(stagehand, page, start_url, context)
+    instruction = observe_instruction(entry.archetype)
     prev_state: tuple[str, str] | None = None
 
     for step in range(int(context["max_steps"])):
-        elements = await cdp_observe(stagehand, page, timeout=timeout)
+        elements = await cdp_observe(stagehand, page, instruction=instruction, timeout=timeout)
 
         # 1. Are we at checkout? If yes: done.
         if await is_at_checkout(page, elements):
@@ -191,32 +245,16 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
             await recover_from_stagnation(page, hints)
             prev_state = None
             continue
+        if decision.missing_label:
+            # Nothing was clicked, so the page is unchanged: let the next step decide again rather than scroll.
+            history.append(f"step {step}: '{decision.missing_label}' is not on this page; choose from the observed "
+                           "elements")  # fmt: skip
+            prev_state = None
+            continue
 
         # 3. Do (behind the hard payment safety brake).
-        url_before = elements.url
-        try:
-            done = await do_step(stagehand, page, decision, context)
-            if await _url(page) != url_before:
-                await _arrive(page, hints)  # a navigation: queue, hydration
-        except CheckoutReachedInterrupt as brake:
-            log.info("Safety brake: %s", brake)
-            await snapshot(page, context, f"step-{step + 1:02d}_safety-brake")
-            return _done("DONE", step, await _url(page), stopped_by="safety_brake", refused=brake.label[:200],
-                         history=history, entry=entry)  # fmt: skip
-        except LoginWallBlocked as blocked:
-            return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
-        except ActionRefused as refused:
-            log.info("  Refused: %s", refused)
-            history.append(f"step {step}: {decision.instruction} refused ({refused}); choose a different element")
-            continue
-        except BROWSER_ERRORS as error:
-            log.warning("  Step failed: %s", str(error)[:200])
-            history.append(f"step {step}: {decision.instruction} failed: {str(error)[:120]}")
-            continue
-
-        url_after = await _url(page)
-        after = await scan_dom(page) if done and url_after == url_before else {}
-        history.append(f"step {step}: {decision.instruction} -> {_outcome_note(done, elements, after, url_after)}")
+        if (result := await _act(stagehand, page, step, decision, elements, context, entry, history)) is not None:
+            return result
 
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
     final = Observation(dom=await scan_dom(page), url=await _url(page))
