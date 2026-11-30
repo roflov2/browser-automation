@@ -418,9 +418,64 @@ async def with_frame_retry(call: Callable[[], Awaitable[T]], what: str) -> T:
 # ---------------------------------------------------------------------------
 # Observation: one deterministic DOM scan + one observe() call
 # ---------------------------------------------------------------------------
+# Retail option controls (size buttons, colour swatches, variant radios, product tiles) that cannot be chosen: the
+# shared in-page check every scan, default-picker and click brake uses. It returns a short reason, '' when available.
+# Signals: disabled / aria-disabled; 'sold out', 'out of stock', 'unavailable', 'notify me' in the text or labels;
+# availability data attributes; disabled/unavailable/sold-out CSS classes; a greyed-out look (faded opacity,
+# not-allowed cursor); a struck-through label (a struck PRICE is a sale's was-price, not unavailability); and the
+# diagonal line many swatches draw across themselves with a thin rotated ::before/::after.
+JS_UNAVAILABLE = r"""
+    const SOLD_OUT = /\b(sold\s*out|out\s*of\s*stock|unavailable|not\s*available|no\s*stock|notify\s*me|email\s*me\s*when)\b/i;
+    const unavailableReason = el => {
+        if (!el || el.nodeType !== 1) return '';
+        const doc = el.ownerDocument, view = doc.defaultView;
+        const UNAVAILABLE_CLASS = /(^|[\s_-])(disabled|unavailable|not-?available|sold-?out|soldout|out-?of-?stock|oos|crossed(-?out)?|strike(-?through)?|struck)($|[\s_-])/i;
+        const PRICE = /[$£€¥]\s*\d|\b\d+[.,]\d{2}\b/;
+        let label = el.closest('label');
+        if (!label && el.id) { try { label = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); } catch (e) {} }
+        const nodes = [el, label, el.parentElement].filter(Boolean);
+        if (el.disabled || el.closest('fieldset[disabled]')) return 'disabled';
+        if (nodes.some(n => n.getAttribute('aria-disabled') === 'true')) return 'disabled';
+        for (const n of nodes) {
+            const attrs = ['aria-label', 'title', 'data-availability', 'data-stock', 'data-status', 'data-tooltip']
+                .map(a => n.getAttribute(a)).filter(Boolean).join(' ');
+            if (SOLD_OUT.test(attrs)) return 'sold out';
+            if (/^false$/i.test(n.getAttribute('data-available') || n.getAttribute('data-in-stock') || '')) return 'sold out';
+        }
+        const own = el.tagName === 'SELECT' ? '' : (el.innerText || '');  // a <select>'s text is all its options
+        if (SOLD_OUT.test((own + ' ' + (label ? label.innerText : '')).slice(0, 200))) return 'sold out';
+        const cls = n => typeof n.className === 'string' ? n.className : (n.getAttribute('class') || '');
+        if (nodes.some(n => UNAVAILABLE_CLASS.test(cls(n)))) return 'greyed out';
+        let opacity = 1;
+        for (let n = el, i = 0; n && n.nodeType === 1 && i < 4; n = n.parentElement, i++) opacity *= parseFloat(view.getComputedStyle(n).opacity || '1');
+        if (opacity < 0.55) return 'greyed out';
+        if (view.getComputedStyle(el).cursor === 'not-allowed') return 'greyed out';
+        const struck = n => /line-through/.test(view.getComputedStyle(n).textDecorationLine || '');
+        const textNodes = [el, label, ...Array.from(el.querySelectorAll('*')).slice(0, 15)].filter(Boolean);
+        if (textNodes.some(n => { const t = (n.innerText || '').trim(); return t && !PRICE.test(t) && (struck(n) || n.closest('s, del, strike')); }))
+            return 'crossed out';
+        const box = el.getBoundingClientRect();
+        if (box.width <= 160 && box.height <= 160) {
+            for (const n of nodes) for (const pseudo of ['::before', '::after']) {
+                const cs = view.getComputedStyle(n, pseudo);
+                if (!cs.content || cs.content === 'none' || !cs.transform || cs.transform === 'none') continue;
+                const m = cs.transform.match(/matrix\(([^)]+)\)/);
+                const b = m ? Math.abs(parseFloat(m[1].split(',')[1])) : 0;
+                const w = parseFloat(cs.width) || 0, h = parseFloat(cs.height) || 0;
+                const span = Math.min(box.width, box.height) * 0.6;
+                if (b > 0.3 && ((h <= 4 && w >= span) || (w <= 4 && h >= span))) return 'crossed out';
+            }
+        }
+        return '';
+    };
+"""
+
 # Everything the classifier and the stagnation guard need, read in one evaluate. Iframes are read from their
 # parent (src/name/title work across origins); same-origin frames are descended into for controls.
-JS_SCAN = r"""(() => {
+JS_SCAN = (
+    "(() => {"
+    + JS_UNAVAILABLE
+    + r"""
     const clean = s => (s || '').replace(/\s+/g, ' ').trim();
     const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
         return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05; };
@@ -488,6 +543,7 @@ JS_SCAN = r"""(() => {
                     || el.getAttribute('aria-pressed') === 'true'),
                 disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'),
                 required: !!(el.required || el.getAttribute('aria-required') === 'true'),
+                unavailable: unavailableReason(el),
                 in_dialog: !!el.closest('[role="dialog"], [aria-modal="true"]'),
                 popup: el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-controls'),
                 // Visible but removed from the accessibility tree (a closed modal can leave this behind), so
@@ -511,6 +567,7 @@ JS_SCAN = r"""(() => {
     out.text_len = document.body ? document.body.innerText.length : 0;
     return out;
 })()"""
+)
 
 # The observe() instruction is built from these parts. `OBSERVE_INSTRUCTION` is the default; an archetype can swap
 # the form clause and the leave-out list (`observe_instruction` in archetype.py, beside the other per-archetype text).
@@ -547,6 +604,7 @@ class Observation:
     )  # stagehand Action objects (selector, description, method, arguments)
     dom: dict[str, Any] = field(default_factory=dict)  # JS_SCAN output
     url: str = ""
+    unavailable: dict[int, str] = field(default_factory=dict)  # action index -> why it cannot be chosen
 
     @property
     def controls(self) -> list[dict[str, Any]]:
@@ -557,7 +615,8 @@ class Observation:
         lines = []
         for index, action in enumerate(self.actions[:limit]):
             method = getattr(action, "method", "") or ""
-            lines.append(f"[{index}] {getattr(action, 'description', '')} ({method})")
+            flag = f" [UNAVAILABLE: {self.unavailable[index]}; do not choose]" if index in self.unavailable else ""
+            lines.append(f"[{index}] {getattr(action, 'description', '')} ({method}){flag}")
         return "\n".join(lines) or "(no elements observed)"
 
 
@@ -585,7 +644,18 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
         len(actions), len(dom.get("controls") or []), dom.get("a11y_hidden_count"), dom.get("dialogs"),
         dom.get("overlay"),
     )  # fmt: skip
-    return Observation(actions=actions, dom=dom, url=url)
+    return Observation(actions=actions, dom=dom, url=url, unavailable=await actions_unavailable(page, actions))
+
+
+async def actions_unavailable(page: Any, actions: list[Any]) -> dict[int, str]:
+    """Which observed actions point at an option that cannot be chosen, by index (main-frame xpaths only)."""
+    xpaths = [_xpath(str(getattr(a, "selector", "") or "")) or "" for a in actions]
+    if not any(xpaths):
+        return {}
+    reasons = await safe_evaluate(page, f"{JS_ELEMENTS_UNAVAILABLE}({json.dumps(xpaths)})", default=[])
+    if not isinstance(reasons, list):
+        return {}
+    return {i: str(r) for i, r in enumerate(reasons) if r}
 
 
 def compute_dom_hash(observed: Observation | list[Any]) -> str:
@@ -601,7 +671,10 @@ def compute_dom_hash(observed: Observation | list[Any]) -> str:
         dom = observed.dom
         for c in dom.get("controls") or []:  # a11y_hidden is diagnostic only: not hashed
             parts.append(
-                "|".join(str(c.get(k, "")) for k in ("tag", "role", "text", "label", "value", "checked", "disabled"))
+                "|".join(
+                    str(c.get(k, ""))
+                    for k in ("tag", "role", "text", "label", "value", "checked", "disabled", "unavailable")
+                )
             )
         parts.append(f"dialogs={dom.get('dialogs')}|overlay={dom.get('overlay')}")
         parts.extend(dom.get("headings") or [])
@@ -629,6 +702,21 @@ JS_ELEMENT_TEXT = r"""(xpath => {
                   control.getAttribute('placeholder'), control.getAttribute('autocomplete'), control.getAttribute('id'),
                   control.getAttribute('title')].filter(Boolean).join(' | ')).slice(0, 300);
 })"""
+JS_ELEMENTS_UNAVAILABLE = (
+    "(xpaths => {"
+    + JS_UNAVAILABLE
+    + r"""
+    return xpaths.map(xpath => {
+        if (!xpath) return '';
+        let el = null;
+        try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+        catch (e) { return ''; }
+        if (!el || el.nodeType !== 1) return '';
+        const control = el.closest('button, a, [role="button"], [role="option"], [role="radio"], input, select, label') || el;
+        return unavailableReason(control) || (control !== el ? unavailableReason(el) : '');
+    });
+})"""
+)
 JS_PAGE_STATE = r"""(() => {
     const text = document.body ? document.body.innerText : '';
     let hash = 0;
@@ -655,7 +743,8 @@ async def element_text(page: Any, selector: str) -> str:
 
 
 async def brake_check(page: Any, action: Any, instruction: str | None, never_click: re.Pattern[str] | None) -> None:
-    """Raise CheckoutReachedInterrupt if the action would pay; ActionRefused if it is on the never-click list.
+    """Raise CheckoutReachedInterrupt if the action would pay; ActionRefused if it is on the never-click list or
+    is an unavailable option (greyed out, crossed out, sold out: `JS_UNAVAILABLE`).
 
     Checked, in order: the caller's instruction (negated clauses ignored), the model's description of the element
     it chose, and the element's live text in the page. Typing into a payment-card field is refused as a purchase too.
@@ -680,6 +769,13 @@ async def brake_check(page: Any, action: Any, instruction: str | None, never_cli
         refused = never_click_match(text, never_click)
         if refused:
             raise ActionRefused(f"{text[:120]!r} is on the never-click list ({refused!r})")
+    if action is not None and method not in TYPING_METHODS:
+        reason = (await actions_unavailable(page, [action])).get(0)
+        if reason:
+            raise ActionRefused(
+                f"{(description or live)[:120]!r} is unavailable ({reason}); greyed-out, crossed-out and sold-out "
+                "options cannot be chosen, pick an available one"
+            )
 
 
 @dataclass(frozen=True)
