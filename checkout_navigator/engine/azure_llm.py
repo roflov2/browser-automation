@@ -39,6 +39,8 @@ RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 RETRY_ERRORS = {"APIConnectionError", "APITimeoutError"}  # by name: openai is an optional import
 WINDOW_SECONDS = 60.0  # Azure's rate limits are per minute
 CHARS_PER_TOKEN = 4  # rough prompt-size estimate, used only until the reply reports the real count
+LOW_DETAIL_IMAGE_TOKENS = 85  # an image at detail "low" costs a fixed 85 tokens
+OTHER_IMAGE_TOKENS = 1_100  # any other detail: a conservative bound for a viewport screenshot
 DEFAULT_REPLY_TOKENS = 1_000  # what a reply is assumed to cost before it arrives (Azure also counts max_tokens)
 MAX_REPORTED_ERRORS = 5  # schema errors quoted back to the model when it is asked again
 REASK_HINT = (
@@ -366,10 +368,30 @@ def endpoint_message(error: BaseException) -> str:
     return str(error) or type(error).__name__
 
 
+def _image_tokens(part: dict[str, Any]) -> int:
+    """What an image part costs: fixed for `detail: "low"`, a conservative bound for any other detail."""
+    detail = (part.get("image_url") or {}).get("detail")
+    return LOW_DETAIL_IMAGE_TOKENS if detail == "low" else OTHER_IMAGE_TOKENS
+
+
 def estimate_tokens(messages: list[dict[str, Any]], options: dict[str, Any]) -> int:
-    """A request's likely token cost, before it is sent: the prompt's size plus room for the reply."""
-    prompt = len(json.dumps(messages, default=str)) + len(json.dumps(options.get("response_format", ""), default=str))
-    return prompt // CHARS_PER_TOKEN + int(options.get("max_tokens") or DEFAULT_REPLY_TOKENS)
+    """A request's likely token cost, before it is sent: the prompt's size plus room for the reply.
+
+    Text is estimated from its JSON length. An image is not text: its base64 data would count as ~100k tokens that
+    way, so each `image_url` part counts at its fixed cost instead (`_image_tokens`).
+    """
+    images = 0
+    text_only: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            text_only.append(message)
+            continue
+        pictures = [p for p in content if isinstance(p, dict) and p.get("type") == "image_url"]
+        images += sum(_image_tokens(p) for p in pictures)
+        text_only.append({**message, "content": [p for p in content if p not in pictures]})
+    prompt = len(json.dumps(text_only, default=str)) + len(json.dumps(options.get("response_format", ""), default=str))
+    return prompt // CHARS_PER_TOKEN + images + int(options.get("max_tokens") or DEFAULT_REPLY_TOKENS)
 
 
 class RateLimiter:
