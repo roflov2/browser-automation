@@ -18,6 +18,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from checkout_navigator.config import CHOSEN_PERSONA_FIELDS
+from checkout_navigator.engine.archetype import ignore_clause
 from checkout_navigator.engine.cdp_guard import Observation, safe_evaluate, with_frame_retry
 
 log = logging.getLogger(__name__)
@@ -160,6 +161,7 @@ class NextAction:
     blocked_reason: str | None = None
     reason: str = ""
     stuck: bool = False  # the model saw no way forward, but nothing actually blocks the page: treat as stagnation
+    missing_label: str | None = None  # a click on a quoted label that no observed element or page control carries
 
 
 # What a genuine block (CAPTCHA, bot check, access wall, mandatory sign-in, waiting room) says. A blocked_reason
@@ -181,7 +183,7 @@ DECISION_PROMPT = (
     "pay, place, submit or confirm the order.\n"
     "{strategy}"
     "Never clear or retype a field that already shows a value.\n"
-    "IGNORE: promotional banners, deal or destination tiles and their prices, 'from $X' offers, navigation menus, "
+    "IGNORE: promotional banners, {ignore_extra}navigation menus, "
     "tabs that are already active, log in / account, cart, help, language or region, and links to manage a booking, "
     "check in, flight status or similar. They do not move a new purchase forward.\n"
     "CHOOSING: at every choice (product, search result, variant, fare, ticket, delivery or shipping method) keep the "
@@ -375,6 +377,7 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None) -> st
 def _decision_prompt(observed: Observation, history: Sequence[str], context: dict[str, Any]) -> str:
     return DECISION_PROMPT.format(
         strategy=_strategy_block(str(context.get("strategy") or "")),
+        ignore_extra=ignore_clause(context.get("archetype")),
         data=_data_lines(context),
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
@@ -410,6 +413,26 @@ def target_matches_instruction(instruction: str, description: str) -> bool:
         if words and sum(w in described for w in words) / len(words) >= 0.5:
             return True
     return False
+
+
+CLICK_VERB = re.compile(r"^\W*(?:click|press|tap|open)\b", re.IGNORECASE)
+KEY_NAME = re.compile(r"^\s*(?:enter|return|escape|esc|tab|space)\s*(?:key)?\s*$", re.IGNORECASE)
+
+
+def missing_click_label(instruction: str, observed: Observation) -> str | None:
+    """For a click that quotes a label: that label, if neither an observed element's description nor a scanned
+    control's text or label matches it. None when the label is there, when nothing is quoted, and for type / select
+    instructions (typing with %persona% placeholders resolves its field afresh on purpose)."""
+    if not CLICK_VERB.search(instruction or ""):
+        return None
+    labels = QUOTED_LABEL.findall(instruction)
+    if not labels or any(KEY_NAME.match(label) for label in labels):
+        return None  # nothing quoted, or a key press ('Enter'), which no control carries
+    names = [str(getattr(a, "description", "") or "") for a in observed.actions]
+    names += [f"{_control_name(c)} {c.get('label') or ''}" for c in observed.controls if isinstance(c, dict)]
+    if any(target_matches_instruction(instruction, name) for name in names):
+        return None
+    return str(labels[0])
 
 
 async def determine_next_step(
@@ -454,6 +477,10 @@ async def determine_next_step(
         if target is None:
             return _fallback(observed_elements, decision.reason)
         decision.instruction = f"Click {getattr(target, 'description', 'the element')}"
+    if target is None and (missing := missing_click_label(decision.instruction, observed_elements)) is not None:
+        # Acting would re-observe the page and click its first hit, whatever that is: report the miss instead.
+        log.info("  %r names %r, which is not on this page; not acting", decision.instruction, missing)
+        return NextAction(instruction=decision.instruction, reason=decision.reason, missing_label=missing)
     return NextAction(instruction=decision.instruction, target=target, reason=decision.reason)
 
 

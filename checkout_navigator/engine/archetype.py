@@ -3,8 +3,10 @@
 Sites differ less by what they sell than by the gate that stands between the landing page and payment: a variant
 picker, a delivery address, a search form with dates, a ticket-tier stepper, or a plan / sign-in wall. One vision
 call on the first screenshot picks one of five entry archetypes; its strategy text goes into every decision prompt
-(`determine_next_step`) as a soft prior. It is never added to observe() or to the act() calls, so element
-discovery stays objective, and the decision prompt says the live page overrides it.
+(`determine_next_step`) as a soft prior, and the decision prompt says the live page overrides it. The strategy is
+never added to observe() or to the act() calls. Only CATALOG_RETAIL changes what observe() looks for
+(`observe_instruction`): on a store its product cards are the way forward, so they are listed instead of left out
+as deal tiles.
 
 If a cookie wall, age gate or similar covers the page, it is dismissed and the page classified once more, so the
 archetype reflects the storefront rather than the overlay. A domain can pin its archetype in `site_hints.yaml`
@@ -21,7 +23,18 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from checkout_navigator.engine.cdp_guard import BROWSER_ERRORS, ActionRefused, cdp_act, settle, with_frame_retry
+from checkout_navigator.engine.cdp_guard import (
+    BROWSER_ERRORS,
+    OBSERVE_CTA,
+    OBSERVE_INSTRUCTION,
+    OBSERVE_LEAD,
+    OBSERVE_LEAVE_OUT,
+    OBSERVE_LIMIT,
+    ActionRefused,
+    cdp_act,
+    settle,
+    with_frame_retry,
+)
 
 log = logging.getLogger(__name__)
 
@@ -67,7 +80,11 @@ ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
         "STRATEGY (CATALOG_RETAIL): Browse or search for an in-stock, reasonably priced product and open it. On the "
         "product page select every required variant (size, colour, grind...), then 'Buy now' or 'Add to cart', go "
         "to the cart and proceed to guest checkout. If 'Add to cart' changed nothing (same URL, same cart count, an "
-        "inline error), look for an unselected required option instead of clicking it again."
+        "inline error), look for an unselected required option instead of clicking it again. On a homepage or "
+        "category page, product cards ARE the way forward: open the cheapest product card in the observed elements. "
+        "If none is listed, type a short generic term (e.g. 'socks') into the site search, then press its Search "
+        "button or Enter on the very next step. Click 'Add to cart' or 'Buy now' only on a product page, or on a "
+        "product card's own button listed in the observed elements; never the header cart or bag icon."
     ),
     SiteArchetype.LOCATION_DELIVERY: (
         "STRATEGY (LOCATION_DELIVERY): Set the delivery address or pickup store FIRST, before browsing or adding "
@@ -102,6 +119,29 @@ ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
         "creation remains, report it as blocked."
     ),
 }
+
+# observe() for a store: its product cards (deal tiles elsewhere) are what moves the purchase forward.
+OBSERVE_RETAIL = (
+    f"{OBSERVE_LEAD}"
+    "Then the site's search box and its submit button. Then product cards or product links that show a name and "
+    "a price (in grids, carousels, search results), up to 5, cheapest first. "
+    f"{OBSERVE_CTA}{OBSERVE_LEAVE_OUT}promotional banners. {OBSERVE_LIMIT}"
+)
+
+# The decision prompt's IGNORE list leaves out deal tiles for every archetype but CATALOG_RETAIL, whose product
+# cards look just like them.
+IGNORE_DEAL_TILES = "deal or destination tiles and their prices, 'from $X' offers, "
+
+
+def observe_instruction(archetype: SiteArchetype | None) -> str:
+    """The observe() instruction for the run's archetype; the default one for every archetype but CATALOG_RETAIL."""
+    return OBSERVE_RETAIL if archetype == SiteArchetype.CATALOG_RETAIL else OBSERVE_INSTRUCTION
+
+
+def ignore_clause(archetype: SiteArchetype | None) -> str:
+    """The archetype's extra IGNORE items for the decision prompt (none for CATALOG_RETAIL)."""
+    return "" if archetype == SiteArchetype.CATALOG_RETAIL else IGNORE_DEAL_TILES
+
 
 CLASSIFY_PROMPT = (
     "Classify this e-commerce landing page into ONE entry archetype, judging the screenshot's above-the-fold "

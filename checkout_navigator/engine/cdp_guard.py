@@ -478,16 +478,28 @@ JS_SCAN = r"""(() => {
     return out;
 })()"""
 
-OBSERVE_INSTRUCTION = (
+# The observe() instruction is built from these parts. `OBSERVE_INSTRUCTION` is the default; an archetype can swap
+# the form clause and the leave-out list (`observe_instruction` in archetype.py, beside the other per-archetype text).
+OBSERVE_LEAD = (
     "Find the elements a shopper would interact with next to move this purchase or booking towards checkout. "
-    "First, the close/accept/dismiss button of any cookie banner, popup or modal covering the page. Then, if the "
-    "page has a main search or booking form (from/to, destination, dates, guests, passengers, location), EVERY "
-    "field of that form, including ones already filled and fields that look like buttons (e.g. 'Select dates'), "
-    "and its submit button. Then the primary call-to-action buttons (Continue, Next, Checkout, Add to cart, Buy "
-    "now, Select, Book), required form fields or option choices still empty, open date-picker days, and sign-in or "
-    "'continue as guest' choices. Leave out navigation menus, header and footer links, log in / account, cart, "
-    "help, language or region, and promotional banners or deal tiles. Return at most 15 elements, most important "
-    "first."
+    "First, the close/accept/dismiss button of any cookie banner, popup or modal covering the page. "
+)
+OBSERVE_FORM = (
+    "Then, if the page has a main search or booking form (from/to, destination, dates, guests, passengers, "
+    "location), EVERY field of that form, including ones already filled and fields that look like buttons (e.g. "
+    "'Select dates'), and its submit button. "
+)
+OBSERVE_CTA = (
+    "Then the primary call-to-action buttons (Continue, Next, Checkout, Add to cart, Buy now, Select, Book), "
+    "required form fields or option choices still empty, open date-picker days, and sign-in or 'continue as guest' "
+    "choices. "
+)
+OBSERVE_LEAVE_OUT = (
+    "Leave out navigation menus, header and footer links, log in / account, cart, help, language or region, and "
+)
+OBSERVE_LIMIT = "Return at most 15 elements, most important first."
+OBSERVE_INSTRUCTION = (
+    f"{OBSERVE_LEAD}{OBSERVE_FORM}{OBSERVE_CTA}{OBSERVE_LEAVE_OUT}promotional banners or deal tiles. {OBSERVE_LIMIT}"
 )
 
 
