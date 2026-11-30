@@ -12,6 +12,7 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -164,13 +165,25 @@ DECISION_PROMPT = (
     "GOAL: move this purchase or booking flow forward until the PAYMENT step is showing (card/payment details "
     "requested), as a guest, with no optional extras. We stop as soon as the payment step shows, so never choose to "
     "pay, place, submit or confirm the order.\n"
+    "MAIN FORM FIRST: if the page has a search or booking form (from/to, destination, dates, guests, passengers, "
+    "location), that form IS the way forward. Work through it in order: act on its first field that is still "
+    "unfilled (an empty input, or a field showing a prompt such as 'Select dates' or 'Where to?'), and once every "
+    "field shows a value, press its submit button ('Search', 'Find', 'Search flights'...). Values already in the form "
+    "are fine: keep them and use the test data only for fields that are empty. Until the form is submitted, do not "
+    "click anything else.\n"
+    "IGNORE: promotional banners, deal or destination tiles and their prices, 'from $X' offers, navigation menus, "
+    "tabs that are already active, log in / account, cart, help, language or region, and links to manage a booking, "
+    "check in, flight status or similar. They do not move a new purchase forward.\n"
     "CHOOSING: at every choice (product, search result, variant, fare, ticket, delivery or shipping method) keep the "
-    "option that is already selected if there is one; otherwise pick the cheapest available option shown, and the "
-    "first listed one if prices are not shown. On a store, listing or search results page add ONE such item to the "
+    "option that is already selected if there is one; otherwise pick the cheapest available option in the list of "
+    "results or options, and the first listed one if prices are not shown. On a store, listing or search results page add ONE such item to the "
     "cart or select ONE such result, then go to the cart and checkout. 'Buy now' on a product page is allowed and "
     "preferred over 'Add to cart': it goes straight to checkout.\n"
     "Close cookie banners and popups that are in the way first. Fill required fields one at a time; a disabled "
-    "Continue button usually means a required field or choice is still empty.\n\n"
+    "Continue button usually means a required field or choice is still empty.\n"
+    "A date picker takes several steps: open it, click the depart / check-in date (move to the next month if it is "
+    "not shown), click the return / check-out date if asked, then press its 'Done' / 'Confirm' button if it has one. "
+    "Be decisive: every step must change the form or move to the next page; never open a menu or tab just to look.\n\n"
     "Test data to use:\n{data}\n"
     "Shopper details are typed as placeholders and substituted later: write them exactly as shown, e.g. "
     "\"Type %email% into the 'Email' field\". Choose list values (title, gender, country) by their value.\n\n"
@@ -179,6 +192,13 @@ DECISION_PROMPT = (
     "Observed elements (use their [index] as target_index):\n{elements}\n\n"
     "Recent steps (do not repeat one that changed nothing):\n{history}"
 )
+
+
+def _day(value: Any) -> str:
+    """A date as a calendar shows it ('Tue 15 Dec 2026'), with the ISO form for typed date fields."""
+    if isinstance(value, date):
+        return f"{value:%a} {value.day} {value:%b %Y} ({value.isoformat()})"
+    return str(value)
 
 
 def _data_lines(context: dict[str, Any]) -> str:
@@ -191,7 +211,9 @@ def _data_lines(context: dict[str, Any]) -> str:
         f"city {search.get('city')}, guests {search.get('guests')}",
     ]
     if dates:
-        lines.append(f"- Dates: depart / check-in {dates.get('depart')}, return / check-out {dates.get('return')}")
+        lines.append(
+            f"- Dates: depart / check-in {_day(dates.get('depart'))}, return / check-out {_day(dates.get('return'))}"
+        )
     typed = [f"%{key}%" for key in persona if key not in CHOSEN_PERSONA_FIELDS]
     chosen = [f"{key}={persona[key]}" for key in persona if key in CHOSEN_PERSONA_FIELDS]
     lines.append(f"- Shopper (typed): {', '.join(typed)}")
@@ -209,6 +231,24 @@ def _control_name(control: dict[str, Any]) -> str:
     """A short human label for one scanned control."""
     name = str(control.get("text") or "").strip() or str(control.get("label") or "").split(" | ")[0].strip()
     return name[:60] or control.get("tag", "?")
+
+
+# A field that shows a prompt instead of a value: "Select travel dates", "Choose destination", "Where to?".
+PROMPT_TEXT = re.compile(
+    r"^\s*(?:(?:select|choose|pick|enter|add)\b.{0,30}\b(?:dates?|departure|return|check[\s-]?(?:in|out)|origin"
+    r"|destination|location|from|to|city|suburb|address|guests?|passengers?|travell?ers?|rooms?|time)\b"
+    r"|where\s+(?:to|from)\b|when\b)",
+    re.IGNORECASE,
+)
+
+
+def _shows_prompt(control: dict[str, Any]) -> bool:
+    if control.get("disabled") or _is_choice(control):
+        return False
+    shown = str(control.get("text") or control.get("value") or "").strip()
+    if control.get("tag") in FIELD_TAGS and not shown:
+        return False  # an empty input is covered by the required check, and its label is not a prompt
+    return bool(PROMPT_TEXT.search(shown))
 
 
 def _is_choice(control: dict[str, Any]) -> bool:
@@ -237,10 +277,13 @@ def form_state(dom: dict[str, Any]) -> str:
         if c.get("disabled") and (c.get("tag") == "button" or c.get("role") == "button" or c.get("type") == "submit")
     ]  # fmt: skip
     selected = [c for c in controls if c.get("checked") and _is_choice(c)]
+    prompting = [c for c in controls if _shows_prompt(c) and c not in empty_required]
     in_dialog = [c for c in controls if c.get("in_dialog")]
     lines = []
     if empty_required:
         lines.append(f"- Required but still empty: {_names(empty_required, 8)}")
+    if prompting:
+        lines.append(f"- Fields still showing a prompt, not a value (unfilled): {_names(prompting, 6)}")
     if disabled_buttons:
         lines.append(f"- Disabled buttons: {_names(disabled_buttons, 6)}")
     if selected:

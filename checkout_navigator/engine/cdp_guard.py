@@ -474,11 +474,15 @@ JS_SCAN = r"""(() => {
 })()"""
 
 OBSERVE_INSTRUCTION = (
-    "Find the elements a shopper would interact with next to move this purchase or booking towards checkout: "
-    "the primary call-to-action buttons (Continue, Next, Checkout, Add to cart, Select, Book, Search), any required "
-    "form fields or option choices that are still empty, date pickers, location/search inputs, sign-in or 'continue "
-    "as guest' choices, and the close/accept/dismiss button of any cookie banner, popup or modal covering the page. "
-    "Return at most 15 elements, most important first."
+    "Find the elements a shopper would interact with next to move this purchase or booking towards checkout. "
+    "First, the close/accept/dismiss button of any cookie banner, popup or modal covering the page. Then, if the "
+    "page has a main search or booking form (from/to, destination, dates, guests, passengers, location), EVERY "
+    "field of that form, including ones already filled and fields that look like buttons (e.g. 'Select dates'), "
+    "and its submit button. Then the primary call-to-action buttons (Continue, Next, Checkout, Add to cart, Buy "
+    "now, Select, Book), required form fields or option choices still empty, open date-picker days, and sign-in or "
+    "'continue as guest' choices. Leave out navigation menus, header and footer links, log in / account, cart, "
+    "help, language or region, and promotional banners or deal tiles. Return at most 15 elements, most important "
+    "first."
 )
 
 
