@@ -55,6 +55,7 @@ from checkout_navigator.engine.cdp_guard import (
     wait_out_queue,
 )
 from checkout_navigator.engine.classifier import (
+    CART_PANEL_BUTTON,
     CLICK_VERB,
     NO_TYPED_TEXT,
     QUOTED_LABEL,
@@ -62,6 +63,7 @@ from checkout_navigator.engine.classifier import (
     NextAction,
     address_part_refusal,
     canonical_placeholders,
+    described_cart_button,
     determine_next_step,
     is_at_checkout,
     persona_variables,
@@ -180,13 +182,6 @@ def typing_action(instruction: str, target: Any) -> Any:
 
 # Closing a popup: the instruction or the chosen element names a close / dismiss control or the x sign.
 CLOSES = re.compile(r"^\W*(?:close|dismiss)\b|\bclose\b|\bdismiss\b|[×✕✖]", re.IGNORECASE)
-CART_PANEL_BUTTON = re.compile(r"^(?:checkout|check out|view cart|review cart|view bag|go to cart)$", re.IGNORECASE)
-# An observed element's description that starts with such a label ("Checkout button in the cart drawer").
-CART_PANEL_DESCRIPTION = re.compile(
-    r"^\W*(?:the\s+)?['\"‘“]?(?:checkout|check out|view cart|review cart|view bag|go to cart)\b",
-    re.IGNORECASE,
-)
-NOT_IN_PANEL = re.compile(r"\bheader\b|\bnavigation\b|\bnav\b|\bmenu\b|\bicon\b", re.IGNORECASE)
 
 
 def _closes_something(instruction: str, target: Any) -> bool:
@@ -198,12 +193,15 @@ def _closes_something(instruction: str, target: Any) -> bool:
 
 def cart_panel_checkout(observed: Observation | None) -> str | None:
     """The label of a clickable 'Checkout' / 'View cart' / 'Review cart' / 'View bag' / 'Go to cart' button in an open
-    panel: a scanned control inside a dialog, or an observed element described as one that the clickable check did
-    not flag (so it is not under the popup). None if there is none."""
+    panel: a scanned control inside a dialog or inside the popup the scan found by its geometry (a cart drawer with no
+    dialog role), or an observed element whose short description names one as a button or link and that the
+    clickable check did not flag (so it is not under the popup). None if there is none."""
     if observed is None:
         return None
     for control in observed.controls:
-        if not isinstance(control, dict) or not control.get("in_dialog") or control.get("disabled"):
+        if not isinstance(control, dict) or control.get("disabled"):
+            continue
+        if not (control.get("in_dialog") or control.get("in_popup")):
             continue
         if not (control.get("tag") in ("a", "button") or control.get("role") in ("button", "link")):
             continue
@@ -211,11 +209,10 @@ def cart_panel_checkout(observed: Observation | None) -> str | None:
         if CART_PANEL_BUTTON.match(text):
             return text
     for index, action in enumerate(observed.actions[:DESCRIBE_LIMIT]):
-        description = " ".join(str(getattr(action, "description", "") or "").split())
-        if index in observed.blocked or index in observed.unavailable or NOT_IN_PANEL.search(description):
+        if index in observed.blocked or index in observed.unavailable:
             continue
-        if (found := CART_PANEL_DESCRIPTION.match(description)) is not None:
-            return found.group(0).strip(" '\"‘“")
+        if (label := described_cart_button(str(getattr(action, "description", "") or ""))) is not None:
+            return label
     return None
 
 
@@ -226,6 +223,29 @@ def refuse_closing_cart_panel(instruction: str, target: Any, observed: Observati
         return
     if (label := cart_panel_checkout(observed)) is not None:
         raise SelfExplainedRefusal(f"the cart panel has a '{label}' button: click that instead of closing the panel")
+
+
+def popup_target(instruction: str, observed: Observation | None) -> Action | None:
+    """For a click that names one of the open popup's buttons ('Click the 'Review cart' button') and has no observed
+    target: that button, by the xpath the DOM scan read, so cdp_act clicks it without a resolving observe() (which
+    could land on a same-named button under the panel). None when nothing in the popup matches."""
+    if observed is None or not CLICK_VERB.search(instruction) or not QUOTED_LABEL.search(instruction):
+        return None
+    controls = [c for c in observed.dom.get("popup_controls") or [] if isinstance(c, dict) and c.get("xpath")]
+    quoted = {" ".join(label.split()).lower() for label in QUOTED_LABEL.findall(instruction)}
+
+    def names(control: dict[str, Any]) -> list[str]:
+        return [n for key in ("text", "label") if (n := " ".join(str(control.get(key) or "").split()))]
+
+    # A button whose text or label is the quoted label wins over one that only shares words with it ('Review cart'
+    # is not the 'Close cart drawer' x).
+    exact = [c for c in controls if any(n.lower() in quoted for n in names(c))]
+    loose = [c for c in controls if any(target_matches_instruction(instruction, n) for n in names(c)[:1])]
+    if not (chosen := exact or loose):
+        return None
+    name = names(chosen[0])[0]
+    return Action(selector=f"xpath={chosen[0]['xpath']}", description=f"'{name}' button in the open panel",
+                  method="click", arguments=[])  # fmt: skip
 
 
 def refuse_bad_typing(instruction: str, target: Any, observed: Observation | None) -> None:
@@ -261,6 +281,8 @@ async def do_step(
         action = typing_action(instruction, decision.target)
     elif variables:
         action = None
+    elif action is None:
+        action = popup_target(instruction, observed)  # a panel button the observe() list did not include
     outcome = await cdp_act(
         stagehand, page, instruction,
         action=action, variables=variables or None, hints=context.get("hints") or {},

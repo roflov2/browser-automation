@@ -658,12 +658,14 @@ JS_UNAVAILABLE = r"""
     };
 """
 
-# Popups that no class, id or role names, found by geometry (used by JS_SCAN; `findPopups(doc)` returns the text of
-# each). The viewport is sampled on a grid with elementFromPoint; the nearest fixed (or high z-index sticky)
-# ancestor of each hit is a candidate when it is visible, at least 15% of the viewport or 300x200 px, and holds a
-# close control (a multiplication-sign x, Close, Dismiss, No thanks, Not now, Maybe later, or an aria-label with "close"). The site's own
-# chrome is left out: a box touching the top edge across 90% of the width (sticky header, promo bar), or one holding
-# the search box or the cart link.
+# Popups that no class, id or role names, found by geometry (used by JS_SCAN; `findPopups(doc)` returns, for each,
+# its text, its buttons and the panel element). The viewport is sampled on a grid with elementFromPoint; the
+# outermost fixed (or high z-index sticky) ancestor of each hit is a candidate when it is visible, at least 15% of
+# the viewport or 300x200 px, and holds a close control (a multiplication-sign x, Close, Dismiss, No thanks, Not now,
+# Maybe later, or an aria-label with "close"). The site's own chrome is left out: a short box (under half the
+# viewport's height) touching the top edge across 90% of the width (sticky header, promo bar) or holding the cart
+# link, and any box holding the search box. A full-screen wrapper (a dimmed backdrop holding a cart drawer) is a
+# popup when it leaves some backdrop showing: its text and buttons are read from its largest visible child panel.
 JS_POPUP = r"""
     const CLOSE_TEXT = /^(×|✕|✖|x|close|dismiss|no thanks|not now|maybe later)$/i;
     const isCloseControl = el => {
@@ -673,19 +675,48 @@ JS_POPUP = r"""
     };
     const SEARCH_BOX = 'input[type="search"], [role="search"], [role="searchbox"], input[name*="search" i], input[placeholder*="search" i]';
     const CART_LINK = /\b(cart|bag|basket|trolley)\b/i;
+    const POPUP_BUTTONS = 'button, a, [role="button"]';
     const isSiteChrome = (box, view) => {
         const r = box.getBoundingClientRect();
-        if (r.top <= 1 && r.width >= 0.9 * view.innerWidth) return true;
+        const short = r.height < 0.5 * view.innerHeight;  // a header or promo bar; a full-screen wrapper is not
+        if (short && r.top <= 1 && r.width >= 0.9 * view.innerWidth) return true;
         if (box.querySelector(SEARCH_BOX)) return true;
-        return Array.from(box.querySelectorAll('a, button')).some(a =>
+        // The header's cart link. A cart drawer's 'Review cart' is not: the drawer is tall.
+        return short && Array.from(box.querySelectorAll('a, button')).some(a =>
             CART_LINK.test(`${a.getAttribute('aria-label') || ''} ${a.getAttribute('href') || ''} ${(a.innerText || '').slice(0, 40)}`));
     };
     const popupBox = (hit, view) => {
+        let found = null;  // the outermost: a drawer fixed inside a fixed backdrop wrapper counts as the wrapper
         for (let n = hit; n && n.nodeType === 1 && n !== n.ownerDocument.body; n = n.parentElement) {
             const s = view.getComputedStyle(n);
-            if (s.position === 'fixed' || (s.position === 'sticky' && (parseInt(s.zIndex, 10) || 0) >= 10)) return n;
+            if (s.position === 'fixed' || (s.position === 'sticky' && (parseInt(s.zIndex, 10) || 0) >= 10)) found = n;
         }
-        return null;
+        return found;
+    };
+    const shownArea = (el, view) => {
+        const r = el.getBoundingClientRect(), s = view.getComputedStyle(el);
+        if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05) return 0;
+        const w = Math.max(0, Math.min(r.right, view.innerWidth) - Math.max(r.left, 0));
+        const h = Math.max(0, Math.min(r.bottom, view.innerHeight) - Math.max(r.top, 0));
+        return w * h;
+    };
+    // The box itself, or for a full-screen wrapper its largest visible child panel (the one holding a close control,
+    // else the most buttons, else the most visible area), descending through wrappers that fill it. null when the
+    // wrapper's content fills the screen (an app shell, not a popup over the page).
+    const popupPanel = (box, view) => {
+        const screen = view.innerWidth * view.innerHeight;
+        if (shownArea(box, view) < 0.9 * screen) return box;
+        let panel = box;
+        for (let depth = 0; depth < 6 && shownArea(panel, view) >= 0.85 * screen; depth++) {
+            const kids = Array.from(panel.children).filter(k => shownArea(k, view) > 0);
+            if (!kids.length) return null;
+            const score = k => [Array.from(k.querySelectorAll('button, [role="button"], a, [aria-label]')).some(isCloseControl) ? 1 : 0,
+                                k.querySelectorAll(POPUP_BUTTONS).length, shownArea(k, view)];
+            kids.sort((a, b) => { const x = score(a), y = score(b);
+                return (y[0] - x[0]) || (y[1] - x[1]) || (y[2] - x[2]); });
+            panel = kids[0];
+        }
+        return shownArea(panel, view) < 0.85 * screen ? panel : null;
     };
     const isPopup = (box, view) => {
         const r = box.getBoundingClientRect(), s = view.getComputedStyle(box);
@@ -694,6 +725,32 @@ JS_POPUP = r"""
         if (!big || isSiteChrome(box, view)) return false;
         return Array.from(box.querySelectorAll('button, [role="button"], a, [aria-label]')).some(isCloseControl);
     };
+    const popupXpath = el => {
+        const parts = [];
+        for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+            let i = 1;
+            for (let sib = n.previousElementSibling; sib; sib = sib.previousElementSibling) if (sib.tagName === n.tagName) i++;
+            parts.unshift(`${n.tagName.toLowerCase()}[${i}]`);
+        }
+        return '/' + parts.join('/');
+    };
+    // The popup's own buttons and links (and labelled close icons), visible ones only, up to 12.
+    const popupControls = (panel, view) => {
+        const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+        const found = [];
+        const nodes = Array.from(panel.querySelectorAll(POPUP_BUTTONS + ', [aria-label]'))
+            .filter(el => el.matches(POPUP_BUTTONS) || isCloseControl(el));
+        for (const el of nodes) {
+            if (found.length >= 12) break;
+            if (nodes.some(other => other !== el && other.contains(el))) continue;  // the button, not its inner icon
+            const r = el.getBoundingClientRect(), s = view.getComputedStyle(el);
+            if (r.width < 2 || r.height < 2 || s.visibility === 'hidden' || s.display === 'none') continue;
+            const text = clean(el.innerText || el.value || '').slice(0, 60);
+            const label = clean(el.getAttribute('aria-label') || el.getAttribute('title') || '').slice(0, 60);
+            if (text || label) found.push({ text, label, xpath: popupXpath(el) });
+        }
+        return found;
+    };
     const findPopups = doc => {
         const view = doc.defaultView, seen = new Set(), found = [];
         for (let i = 1; i < 8; i++) for (let j = 1; j < 6; j++) {
@@ -701,7 +758,13 @@ JS_POPUP = r"""
             const box = hit ? popupBox(hit, view) : null;
             if (!box || seen.has(box)) continue;
             seen.add(box);
-            if (isPopup(box, view)) found.push((box.innerText || box.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60));
+            if (!isPopup(box, view)) continue;
+            const panel = popupPanel(box, view);
+            if (!panel) continue;
+            // The panel's text without a close glyph in front of it ('× Item added to your cart!').
+            const text = (panel.innerText || panel.getAttribute('aria-label') || box.innerText || '').replace(/\s+/g, ' ')
+                .trim().replace(/^(?:[×✕✖]\s*)+/, '').slice(0, 60).trim();
+            found.push({ text, controls: popupControls(panel, view), panel });
         }
         return found;
     };
@@ -790,6 +853,10 @@ JS_SCAN = (
                            visible: vis(f) });
         try { if (f.contentDocument && f.contentDocument.body) docs.push(f.contentDocument); } catch (e) {}
     }
+    // A popup no selector below names (a 'PERKS $10 coupon' box fixed in a corner, a cart drawer over a dimmed
+    // backdrop): found by where it sits. Its buttons are listed, and tagged in_popup among the controls.
+    const popups = findPopups(document);
+    const inPopup = el => popups.some(p => p.panel.contains(el));
     for (const doc of docs) {
         for (const el of doc.querySelectorAll(sel)) {
             if (out.controls.length >= 200) break;
@@ -804,7 +871,7 @@ JS_SCAN = (
                 disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'),
                 required: !!(el.required || el.getAttribute('aria-required') === 'true'),
                 unavailable: unavailableReason(el),
-                in_dialog: !!el.closest('[role="dialog"], [aria-modal="true"]'),
+                in_dialog: !!el.closest('[role="dialog"], [aria-modal="true"]'), in_popup: inPopup(el),
                 popup: el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-controls'),
                 // Visible but removed from the accessibility tree (a closed modal can leave this behind), so
                 // observe(), which reads that tree, cannot see it.
@@ -831,9 +898,9 @@ JS_SCAN = (
         const r = el.getBoundingClientRect();
         if (vis(el) && r.width > 120 && r.height > 50) { out.overlay = true; if (el.matches('[role="dialog"], [aria-modal="true"]')) out.dialogs++; }
     }
-    // A popup no selector above names (a 'PERKS $10 coupon' box fixed in a corner): found by where it sits.
-    const popups = findPopups(document);
-    if (popups.length) { out.overlay = true; out.overlay_text = popups[0]; }
+    if (popups.length) {
+        out.overlay = true; out.overlay_text = popups[0].text; out.popup_controls = popups[0].controls.slice(0, 12);
+    }
     const headings = Array.from(document.querySelectorAll('h1, h2, [role="heading"]')).filter(vis);
     out.headings = headings.map(h => clean(h.innerText).slice(0, 80)).filter(Boolean).slice(0, 8);
     out.headings_stable = headings.filter(h => !inCarousel(h)).map(h => clean(h.innerText).slice(0, 80))
