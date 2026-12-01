@@ -70,12 +70,14 @@ from checkout_navigator.engine.classifier import (
     NextAction,
     address_part_refusal,
     canonical_placeholders,
+    cart_is_empty,
     described_cart_button,
     determine_next_step,
     form_blockers,
     is_at_checkout,
     is_cart_panel,
     persona_variables,
+    popup_kind,
     target_matches_instruction,
     typed_text,
     unknown_placeholder_message,
@@ -223,6 +225,8 @@ def refuse_closing_cart_panel(instruction: str, target: Any, observed: Observati
     costs steps. Refused only when such a button is there and clickable."""
     if not _closes_something(instruction, target):
         return
+    if observed is not None and popup_kind(observed.dom) == "empty":
+        return  # an empty bag's 'View bag' leads nowhere: closing it is fine
     if (label := cart_panel_checkout(observed)) is not None:
         raise SelfExplainedRefusal(f"the cart panel has a '{label}' button: click that instead of closing the panel")
 
@@ -910,6 +914,33 @@ async def _address_step(
     return True, result
 
 
+BACK_TO_PRODUCT = (
+    "the cart says it is empty, so the add to cart did not work: went back to the product page. Choose every option "
+    "it still needs (size, colour...), then add it to the cart again"
+)
+
+
+async def _back_to_product(
+    page: Any, step: int, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> bool:
+    """After an add to cart that did not take (Myer opened "Your Bag is empty" and the run tried to close it): go back
+    to the last product page, at most twice per product, instead of closing the panel or checking out an empty bag.
+    True if it went back (this step's action). On the product page itself the panel is left to the model, which the
+    decision prompt tells what happened."""
+    tracker: StageTracker | None = context.get("stages")
+    product = tracker.product_url if tracker is not None else ""
+    if not product:
+        return False
+    url = await _url(page)
+    if url == product or not cart_is_empty(await scan_dom(page), url) or not follow.allow("back_to_product", product):
+        return False
+    log.info("Step %d: the cart is empty; back to the product page %s", step + 1, product)
+    await page.goto(product)
+    await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
+    history.append(f"step {step}: {BACK_TO_PRODUCT}")
+    return True
+
+
 async def _before_decision(
     stagehand: Any,
     page: Any,
@@ -929,6 +960,13 @@ async def _before_decision(
             return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
         except BrowserGone as gone:
             return False, browser_closed(step, gone, url, history, entry)
+    try:
+        if await _back_to_product(page, step, context, follow, history):
+            return True, None
+    except LoginWallBlocked as blocked:
+        return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
+    except BrowserGone as gone:
+        return False, browser_closed(step, gone, url, history, entry)
     return await _address_step(stagehand, page, step, context, entry, follow, history)
 
 

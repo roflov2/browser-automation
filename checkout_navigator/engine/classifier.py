@@ -16,11 +16,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
 from checkout_navigator.config import CHOSEN_PERSONA_FIELDS, SYSTEM_PROMPT
-from checkout_navigator.engine.archetype import ADD_TO_CART, ignore_clause, is_product_page
+from checkout_navigator.engine.archetype import ADD_TO_CART, CART_PATH, ignore_clause, is_product_page
 from checkout_navigator.engine.cdp_guard import DESCRIBE_LIMIT, Observation, safe_evaluate, with_frame_retry
 
 log = logging.getLogger(__name__)
@@ -708,13 +709,52 @@ def _shown(text: str, limit: int = 40) -> str:
     return f"{text[:limit]}…" if len(text) > limit else text
 
 
+# A cart panel or page that says the add to cart did not take: "Your Bag is empty", "0 items".
+EMPTY_CART = re.compile(
+    r"\b(?:your\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)\s+is\s+(?:currently\s+)?empty\b"
+    r"|\bno\s+(?:items|products)\s+in\s+your\s+(?:shopping\s+)?(?:cart|bag|basket|trolley)\b"
+    r"|\b(?:cart|bag|basket|trolley)\s*\(\s*0\s*\)|\b0\s+items?\b",
+    re.IGNORECASE,
+)
+PROGRESS_BUTTON = re.compile(r"^(?:continue|next|proceed)(?:\s+to\s+(?:checkout|cart|bag))?$", re.IGNORECASE)
+EMPTY_PANEL_LINE = (
+    "The cart panel says the bag is empty: the add to cart did not work. Don't go to checkout from it; go back to "
+    "the product, choose any option it still needs, and add it again."
+)
+
+
+def popup_kind(dom: dict[str, Any]) -> str:
+    """What the open popup or panel is for, from its text and buttons: 'empty' (a cart that says it is empty: the add
+    to cart failed), 'progress' (a cart panel or step with Checkout / View cart / Continue: use it), 'obstacle'
+    (anything else: a newsletter, promo, perks or cookie box, closed). '' when no popup is open."""
+    if not dom.get("overlay"):
+        return ""
+    text = f"{dom.get('overlay_long') or ''} {dom.get('overlay_text') or ''}"
+    if EMPTY_CART.search(text):
+        return "empty"
+    buttons = popup_buttons(dom)
+    if any((CART_PANEL_WORDS.search(b) and len(b) <= 30) or PROGRESS_BUTTON.match(b) for b in buttons):
+        return "progress"
+    return "obstacle"
+
+
+def cart_is_empty(dom: dict[str, Any], url: str = "") -> bool:
+    """The open cart panel, or the cart page itself (its headings), says the cart is empty."""
+    if popup_kind(dom) == "empty":
+        return True
+    path = urlsplit(url or str(dom.get("url") or "")).path
+    return bool(CART_PATH.search(path)) and any(EMPTY_CART.search(str(h)) for h in dom.get("headings") or [])
+
+
 def overlay_line(dom: dict[str, Any], cart_panel: bool = False) -> str:
     """The decision prompt's 'Overlay visible' value: no, yes, or yes with the popup's text when the scan found one
     by its geometry (a fixed box with a close control that no popup / modal / cookie selector names). A cart panel
-    is used, not closed."""
+    is used, not closed; an empty one says the add to cart failed."""
     if not dom.get("overlay"):
         return "no"
     text = _shown(str(dom.get("overlay_text") or ""))
+    if popup_kind(dom) == "empty":
+        return f"yes ('{text}'; the cart is empty: the add to cart did not work)"
     if not text:
         return "yes"
     if cart_panel:
@@ -783,9 +823,12 @@ def _panel_choices(observed: Observation) -> tuple[list[str], list[str]]:
 
 
 def is_cart_panel(observed: Observation) -> bool:
-    """A cart panel (drawer) is open: the scan's popup holds a Checkout / Review cart button."""
-    return bool(observed.dom.get("overlay")) and any(
-        CART_PANEL_WORDS.search(b) and len(b) <= 30 for b in popup_buttons(observed.dom)
+    """A cart panel (drawer) with something in it is open: the scan's popup holds a Checkout / Review cart button,
+    and does not say the cart is empty."""
+    return (
+        bool(observed.dom.get("overlay"))
+        and popup_kind(observed.dom) != "empty"
+        and any(CART_PANEL_WORDS.search(b) and len(b) <= 30 for b in popup_buttons(observed.dom))
     )
 
 
@@ -793,6 +836,8 @@ def panel_line(observed: Observation) -> str:
     """One line above the observed elements, when some are covered by a popup or panel (or a cart panel is open):
     what covers them and which of its buttons to use. '' otherwise. A cart panel is used, never closed; another popup
     is closed with its own close control."""
+    if popup_kind(observed.dom) == "empty":
+        return EMPTY_PANEL_LINE
     covered = _covered_text(observed)
     if covered is None and not is_cart_panel(observed):
         return ""
