@@ -31,7 +31,7 @@ def test_describe_flags_not_clickable_elements() -> None:
     )  # fmt: skip
     lines = observed.describe().splitlines()
     assert lines[0].endswith("[NOT CLICKABLE: off-screen in a carousel; do not choose]")
-    assert lines[1].endswith("[NOT CLICKABLE: covered by 'JB Hi-Fi PERKS Want a $10'; close that first]")
+    assert lines[1].endswith("[NOT CLICKABLE: covered by 'JB Hi-Fi PERKS Want a $10'; do not choose]")
     assert lines[2].endswith("[UNAVAILABLE: sold out; do not choose]")  # the unavailable flag wins
     assert lines[3] == "[3] Shop now (click)"
 
@@ -69,7 +69,8 @@ def _act_with(reason: str, monkeypatch: pytest.MonkeyPatch) -> FakeStagehand:
 
 def test_cdp_act_refuses_a_covered_target(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(
-        TargetNotClickable, match=r"^the target is covered by 'JB Hi-Fi PERKS'; close that popup first$"
+        TargetNotClickable,
+        match=r"^the target is covered by 'JB Hi-Fi PERKS'; choose an element that is not flagged NOT CLICKABLE$",
     ):
         _act_with("covered by 'JB Hi-Fi PERKS'", monkeypatch)
 

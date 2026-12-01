@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from checkout_navigator.config import CHOSEN_PERSONA_FIELDS, SYSTEM_PROMPT
 from checkout_navigator.engine.archetype import ADD_TO_CART, ignore_clause, is_product_page
-from checkout_navigator.engine.cdp_guard import Observation, safe_evaluate, with_frame_retry
+from checkout_navigator.engine.cdp_guard import DESCRIBE_LIMIT, Observation, safe_evaluate, with_frame_retry
 
 log = logging.getLogger(__name__)
 
@@ -202,8 +202,10 @@ DECISION_PROMPT = (
     "DELIVERY: always home delivery. Never choose click and collect, in-store or store pickup, reserve and collect "
     "or a collection point, even if it is free or already selected (switch it to delivery), and never click 'Pick "
     "up in store', 'Check store stock' or a store finder.\n"
-    "Close cookie banners and popups that are in the way first. Never choose an element marked NOT CLICKABLE. If one "
-    "is covered by a popup, close that popup first (its close / × / 'No thanks' button). If the item you want is "
+    "Close cookie banners and popups that are in the way first, except a cart panel (opened by 'Add to cart'): use "
+    "its own 'Checkout' / 'Review cart' / 'View cart' button, never close it. Never choose an element marked NOT "
+    "CLICKABLE. When elements are covered, the line above the observed elements says what covers them and which of "
+    "its buttons to use. If the item you want is "
     "off-screen in a carousel, click the carousel's next arrow or choose a visible item. "
     "Fill required fields one at a time; a disabled "
     "Continue button usually means a required field or choice is still empty.\n"
@@ -224,7 +226,7 @@ DECISION_PROMPT = (
     "invent one (there is no %postcode% or %suburb%). Choose list values (title, gender, country) by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Form state (from the page itself):\n{form_state}\n"
-    "Observed elements (use their [index] as target_index):\n{elements}\n\n"
+    "Observed elements (use their [index] as target_index):\n{panel}{elements}\n\n"
     "Recent steps (do not repeat one that changed nothing; if clicking a product card left you on the same page, "
     "click its title link or price instead, or pick another card; never click the same card twice):\n{history}"
 )
@@ -628,27 +630,122 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: 
     return "\n".join(lines) or "- (nothing required, disabled or selected was found)"
 
 
-def overlay_line(dom: dict[str, Any]) -> str:
+def _shown(text: str, limit: int = 40) -> str:
+    text = " ".join(str(text or "").split())
+    return f"{text[:limit]}…" if len(text) > limit else text
+
+
+def overlay_line(dom: dict[str, Any], cart_panel: bool = False) -> str:
     """The decision prompt's 'Overlay visible' value: no, yes, or yes with the popup's text when the scan found one
-    by its geometry (a fixed box with a close control that no popup / modal / cookie selector names)."""
+    by its geometry (a fixed box with a close control that no popup / modal / cookie selector names). A cart panel
+    is used, not closed."""
     if not dom.get("overlay"):
         return "no"
-    text = " ".join(str(dom.get("overlay_text") or "").split())
+    text = _shown(str(dom.get("overlay_text") or ""))
     if not text:
         return "yes"
-    shown = f"{text[:40]}…" if len(text) > 40 else text
-    return f"yes ('{shown}'; close it before clicking anything under it)"
+    if cart_panel:
+        return f"yes ('{text}'; a cart panel: use its buttons, do not close it)"
+    return f"yes ('{text}'; close it before clicking anything under it)"
+
+
+# A cart drawer's own buttons. A scanned control's whole text, or words anywhere in a short observed description that
+# says it is a button or link ('Navigate to checkout button available'); not the header's cart icon or menu.
+CART_PANEL_BUTTON = re.compile(r"^(?:checkout|check out|view cart|review cart|view bag|go to cart)$", re.IGNORECASE)
+CART_PANEL_WORDS = re.compile(r"\b(?:checkout|check out|view cart|review cart|view bag|go to cart)\b", re.IGNORECASE)
+BUTTON_OR_LINK = re.compile(r"\b(?:button|link)\b", re.IGNORECASE)
+NOT_IN_PANEL = re.compile(r"\bheader\b|\bnavigation\b|\bnav\b|\bmenu\b|\bicon\b", re.IGNORECASE)
+CART_DESCRIPTION_MAX = 120
+CLOSE_LABEL = re.compile(r"^(?:×|✕|✖|x|close|dismiss|no thanks|not now|maybe later)$|\bclose\b", re.IGNORECASE)
+COVERED_BY = re.compile(r"^covered by '(.*)'$", re.DOTALL)
+
+
+def described_cart_button(description: str) -> str | None:
+    """The cart-panel label a short observed description names as a button or link ('Review cart button that previews
+    the items' -> 'Review cart'), None if it names none (or is the header's cart icon or a menu)."""
+    text = " ".join(str(description or "").split())
+    if len(text) > CART_DESCRIPTION_MAX or not BUTTON_OR_LINK.search(text) or NOT_IN_PANEL.search(text):
+        return None
+    found = CART_PANEL_WORDS.search(text)
+    return None if found is None else found.group(0)[:1].upper() + found.group(0)[1:]
+
+
+def popup_buttons(dom: dict[str, Any]) -> list[str]:
+    """The names of the buttons the DOM scan found inside the open popup or panel (`popup_controls`), in order."""
+    names: list[str] = []
+    for control in dom.get("popup_controls") or []:
+        if not isinstance(control, dict):
+            continue
+        name = " ".join(str(control.get("text") or control.get("label") or "").split())[:40]
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _covered_text(observed: Observation) -> str | None:
+    """What covers the observed elements flagged 'covered by ...' (the first one's text), None if none is."""
+    for _, reason in sorted(observed.blocked.items()):
+        if (found := COVERED_BY.match(reason)) is not None:
+            return found.group(1)
+    return None
+
+
+def _panel_choices(observed: Observation) -> tuple[list[str], list[str]]:
+    """The covering panel's cart buttons and close controls: from the DOM scan's popup controls, else from the observed
+    elements that are not flagged (whatever is not under the panel is in it or beside it)."""
+    buttons = popup_buttons(observed.dom)
+    if buttons:
+        cart = [b for b in buttons if CART_PANEL_WORDS.search(b) and len(b) <= 30]
+        return cart, [b for b in buttons if CLOSE_LABEL.search(b)]
+    cart, closes = [], []
+    for index, action in enumerate(observed.actions[:DESCRIBE_LIMIT]):
+        if index in observed.blocked or index in observed.unavailable:
+            continue
+        description = " ".join(str(getattr(action, "description", "") or "").split())
+        if (label := described_cart_button(description)) is not None:
+            cart.append(label)
+        elif CLOSE_LABEL.search(description) and BUTTON_OR_LINK.search(description):
+            closes.append(_shown(description))
+    return list(dict.fromkeys(cart)), list(dict.fromkeys(closes))
+
+
+def is_cart_panel(observed: Observation) -> bool:
+    """A cart panel (drawer) is open: the scan's popup holds a Checkout / Review cart button."""
+    return bool(observed.dom.get("overlay")) and any(
+        CART_PANEL_WORDS.search(b) and len(b) <= 30 for b in popup_buttons(observed.dom)
+    )
+
+
+def panel_line(observed: Observation) -> str:
+    """One line above the observed elements, when some are covered by a popup or panel (or a cart panel is open):
+    what covers them and which of its buttons to use. '' otherwise. A cart panel is used, never closed; another popup
+    is closed with its own close control."""
+    covered = _covered_text(observed)
+    if covered is None and not is_cart_panel(observed):
+        return ""
+    text = _shown(covered if covered is not None else str(observed.dom.get("overlay_text") or ""))
+    cart, closes = _panel_choices(observed)
+    if cart:
+        labels = " / ".join(f"'{label}'" for label in cart[:2])
+        return f"A cart panel is open ('{text}'): use its {labels} button. Don't close it."
+    if covered is None:
+        return ""
+    if closes:
+        return f"A popup covers the page ('{text}'): close it with its '{closes[0]}' button."
+    return f"A popup covers the page ('{text}'); its buttons aren't in the list: scroll, or look for its close button."
 
 
 def _decision_prompt(observed: Observation, history: Sequence[str], context: dict[str, Any]) -> str:
+    panel = panel_line(observed)
     return DECISION_PROMPT.format(
         strategy=_strategy_block(str(context.get("strategy") or "")),
         ignore_extra=ignore_clause(context.get("archetype")),
         data=_data_lines(context),
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
-        overlay=overlay_line(observed.dom),
+        overlay=overlay_line(observed.dom, cart_panel=is_cart_panel(observed)),
         form_state=form_state(observed.dom, context.get("persona") or {}, observed.url),
+        panel=f"{panel}\n" if panel else "",
         elements=observed.describe(),
         history="\n".join(f"- {h}" for h in history[-6:]) or "(none yet)",
     )
