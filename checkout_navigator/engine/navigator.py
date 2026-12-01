@@ -23,6 +23,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from stagehand import Action
 
@@ -51,6 +52,7 @@ from checkout_navigator.engine.cdp_guard import (
     cdp_observe,
     clear_site_data,
     compute_dom_hash,
+    final_purchase_match,
     is_microsoft_login,
     mark_visible,
     safe_evaluate,
@@ -405,6 +407,7 @@ async def do_step(
         )  # fmt: skip
     except TargetDisabled as disabled:
         raise SelfExplainedRefusal(disabled_message(disabled.name, observed, context)) from disabled
+    context["acted_selector"] = outcome.selector
     if outcome.success and TYPE_VERB.search(instruction) and page is not None and outcome.selector:
         if typing_address:
             context["typed_field"] = outcome.selector
@@ -434,6 +437,61 @@ NOT_NAVIGATION = re.compile(
     re.IGNORECASE,
 )
 LINK_XPATH = re.compile(r"/a(?:\[\d+\])?$", re.IGNORECASE)
+
+
+DID_NOT_OPEN = "ok (same page: the link did not open)"
+OPENED_DIRECTLY = "the click did not open the link, so its address was opened directly (new page)"
+# The address of the link an element is or belongs to: the <a> it is in, else the one page the links of its card (up
+# to 4 levels up) go to (a tile whose image, title and price are separate links to one page, query strings aside).
+JS_LINK_HREF = r"""(xpath => {
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return ''; }
+    if (!el || el.nodeType !== 1) return '';
+    const own = el.closest('a[href]');
+    if (own) return own.href;
+    for (let box = el, i = 0; box && box !== document.body && i < 4; box = box.parentElement, i++) {
+        const links = Array.from(box.querySelectorAll('a[href]')).filter(a => /^https?:/.test(a.href));
+        const pages = new Set(links.map(a => a.origin + a.pathname));  // '?ref=price' is the same page
+        if (pages.size === 1) return links[0].href;
+        if (pages.size > 1) return '';
+    }
+    return '';
+})"""
+
+
+def same_site(url: str, other: str) -> bool:
+    """Both URLs are on one site (the host without 'www.', or one a subdomain of the other's)."""
+    a = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    b = (urlparse(other).hostname or "").lower().removeprefix("www.")
+    return bool(a and b) and (a == b or a.endswith(f".{b}") or b.endswith(f".{a}"))
+
+
+def link_to_open(href: str, current: str) -> str | None:
+    """`href` when it is worth opening directly: an http(s) page of this site other than the current one (a hash on
+    the same page does not count), and not a purchase action. None otherwise."""
+    if not href.startswith(("http://", "https://")) or not same_site(href, current):
+        return None
+    if href.split("#", maxsplit=1)[0].rstrip("/") == current.split("#", maxsplit=1)[0].rstrip("/"):
+        return None
+    if final_purchase_match(href.replace("-", " ").replace("_", " ")) is not None:
+        return None
+    return href
+
+
+async def _open_link_directly(page: Any, selector: str, current: str, hints: dict[str, Any], headless: bool) -> str:
+    """A product card that 'did not open' when clicked (JB): open the address of its link, as a shopper could, and
+    return the history note; '' when the element has no usable link. A navigation, not a purchase action, so the
+    payment brake is not involved (a link whose address reads like one is never opened)."""
+    xpath = selector.removeprefix("xpath=") if selector.startswith(("xpath=", "/")) else ""
+    href = await safe_evaluate(page, f"{JS_LINK_HREF}({json.dumps(xpath)})", default="") if xpath else ""
+    target = link_to_open(str(href or ""), current)
+    if target is None:
+        return ""
+    log.info("  The link did not open; opening %s directly", target)
+    await page.goto(target)
+    await _arrive(page, hints, headless)
+    return OPENED_DIRECTLY if await _url(page) != current else ""
 
 
 def _clicks_a_link(decision: NextAction | None, before: Observation) -> bool:
@@ -479,7 +537,7 @@ def _outcome_note(
         return "ok (closed a dialog; same page)"
     if _clicks_a_link(decision, before):
         # A carousel rotating on its own changes the page, so a changed DOM is no proof the click did anything.
-        return "ok (same page: the link did not open)"
+        return DID_NOT_OPEN
     if compute_dom_hash(Observation(dom=after, url=url_after)) == compute_dom_hash(before):
         return "no visible effect (same page)"
     return "ok"
@@ -605,6 +663,7 @@ async def _act(
         done = await do_step(stagehand, page, decision, context, elements)
         if await _url(page) != url_before:
             await _arrive(page, hints, bool(context.get("headless")))  # a navigation: SSO, queue, hydration
+        note = await _step_note(page, done, elements, decision, context)
     except CheckoutReachedInterrupt as brake:
         log.info("Safety brake: %s", brake)
         await snapshot(page, context, f"step-{step + 1:02d}_safety-brake")
@@ -629,14 +688,25 @@ async def _act(
         history.append(f"step {step}: {decision.instruction} failed: {str(error)[:120]}")
         return None
 
-    url_after = await _url(page)
-    after = await scan_dom(page) if done and url_after == url_before else {}
-    note = _outcome_note(done, elements, after, url_after, decision)
     if extra := context.pop("step_notes", None):
         note = f"{note}; {'; '.join(extra)}"
     history.append(f"step {step}: {decision.instruction} -> {note}")
     repeats.record(url_before, decision, history[-1])
     return None
+
+
+async def _step_note(
+    page: Any, done: bool, before: Observation, decision: NextAction, context: dict[str, Any]
+) -> str:
+    """What the step did to the page, for its history line. A link that did not open is opened by its address."""
+    url_after = await _url(page)
+    after = await scan_dom(page) if done and url_after == before.url else {}
+    note = _outcome_note(done, before, after, url_after, decision)
+    selector = str(context.pop("acted_selector", "") or "")
+    if note == DID_NOT_OPEN:
+        hints, headless = context.get("hints") or {}, bool(context.get("headless"))
+        note = await _open_link_directly(page, selector, before.url, hints, headless) or note
+    return note
 
 
 def browser_closed(
@@ -1034,6 +1104,11 @@ async def _observe(
     elements = await cdp_observe(stagehand, page, instruction=instruction, timeout=timeout)
     tracker: StageTracker = context["stages"]
     tracker.see(page_stage(elements.dom, elements.url), elements.url)
+    profile = entry.profile
+    hint = profile.fallback(tracker.current, tracker.steps_in_current) if profile is not None else ""
+    if hint and not context.get("stage_hint"):
+        log.info("  Stage budget: %d steps in %s; %s", tracker.steps_in_current, tracker.current, hint[:80])
+    context["stage_hint"] = hint
     if context.get("address_pending") and elements.url != context.get("address_pending_url"):
         context["address_pending"] = False  # a new page: the lookup was finished, or is not this page's
     return elements

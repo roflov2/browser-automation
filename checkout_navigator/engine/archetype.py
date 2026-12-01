@@ -22,7 +22,8 @@ import asyncio
 import base64
 import logging
 import re
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 from urllib.parse import urlsplit
@@ -89,13 +90,13 @@ class LandingPageClassification(BaseModel):
     reasoning: str = Field(description="One short sentence citing the visual elements that decided the archetype")
 
 
-ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
+STRATEGIES: dict[SiteArchetype, str] = {
     SiteArchetype.CATALOG_RETAIL: (
-        "STRATEGY (CATALOG_RETAIL): BROWSE, DON'T SEARCH. Open an in-stock, reasonably priced product by browsing: "
+        "STRATEGY (CATALOG_RETAIL): BROWSE FIRST. Open an in-stock, reasonably priced product by browsing: "
         "on a homepage or category page, product cards ARE the way forward, so open the cheapest product card in the "
         "observed elements. If none is listed, open a category or 'Shop now' link from the page body. Use the site "
-        "search only as a last resort, when the page shows neither: type a short generic term (e.g. 'socks'), then "
-        "press its Search button or Enter on the very next step. Once a product page is open, that product is "
+        "search when the page shows neither, or when the steps below say browsing has not opened a product: type a "
+        "short generic term (e.g. 'socks'), then press its Search button or Enter on the very next step. Once a product page is open, that product is "
         "chosen: don't open other products, colours or 'similar' items, even cheaper ones. Before 'Add to cart', "
         "choose every option listed under 'Options not chosen yet' (size, colour, grind...), one per step; scroll "
         "down if the size picker isn't listed. Choose only available options: one that is greyed out, faded, crossed "
@@ -207,11 +208,113 @@ IGNORE_DEAL_TILES = "deal or destination tiles and their prices, 'from $X' offer
 
 
 def observe_instruction(archetype: SiteArchetype | None, dom: dict[str, Any] | None = None) -> str:
-    """The observe() instruction for the run's archetype and, for CATALOG_RETAIL, the current page (`dom` is a fresh
-    `scan_dom`): its product page gets `OBSERVE_PRODUCT`. Every other archetype gets the default instruction."""
-    if archetype != SiteArchetype.CATALOG_RETAIL:
+    """The observe() instruction for the run's archetype (its profile's `observe`) and the current page (`dom` is a
+    fresh `scan_dom`, or None): a store's product page gets `OBSERVE_PRODUCT`. No archetype: the default."""
+    if archetype is None:
         return OBSERVE_INSTRUCTION
+    return ARCHETYPE_PROFILES[archetype].observe(dom)
+
+
+# ---------------------------------------------------------------------------
+# Archetype profiles: what differs by site type, as data
+# ---------------------------------------------------------------------------
+# A checkout form looks the same whatever led to it, so form, address and payment handling are the engine's, for
+# every archetype. A profile only says how to reach the form: the strategy text, what observe() looks for, the stages
+# expected on the way (stages.py names them), how many steps each may take, and the hint given once a stage has taken
+# longer ({n} is the steps spent there so far).
+FORM_FALLBACK = (
+    "This form has taken {n} steps: fix what 'Field errors' lists, fill the fields still empty, then press its "
+    "submit button once."
+)
+
+
+@dataclass(frozen=True)
+class ArchetypeProfile:
+    strategy: str  # the decision prompt's STRATEGY text
+    observe: Callable[[dict[str, Any] | None], str]  # the observe() instruction for a page (its fresh scan, or None)
+    stages: tuple[str, ...]  # the funnel expected before the payment wall
+    stage_budget: Mapping[str, int] = field(default_factory=dict)  # stage -> steps allowed before its fallback
+    fallbacks: Mapping[str, str] = field(default_factory=dict)  # stage -> hint once the budget is spent
+
+    def fallback(self, stage: str, steps: int) -> str:
+        """The hint for `steps` spent in `stage`: '' while within the stage's budget (or with none)."""
+        budget = self.stage_budget.get(stage)
+        if budget is None or steps <= budget or stage not in self.fallbacks:
+            return ""
+        return self.fallbacks[stage].format(n=steps)
+
+
+def _retail_observe(dom: dict[str, Any] | None) -> str:
     return OBSERVE_PRODUCT if dom and is_product_page(dom) else OBSERVE_RETAIL
+
+
+def _default_observe(_dom: dict[str, Any] | None) -> str:
+    return OBSERVE_INSTRUCTION
+
+
+ARCHETYPE_PROFILES: dict[SiteArchetype, ArchetypeProfile] = {
+    SiteArchetype.CATALOG_RETAIL: ArchetypeProfile(
+        strategy=STRATEGIES[SiteArchetype.CATALOG_RETAIL],
+        observe=_retail_observe,
+        stages=("browse", "product", "cart", "form", "address"),
+        stage_budget={"browse": 6, "product": 6, "cart": 4, "form": 10},
+        fallbacks={
+            "browse": "Browsing has not opened a product page in {n} steps: use the site search now. Type a short "
+            "generic term (e.g. 'socks') into the search box, then press its Search button or Enter.",
+            "product": "This product page has taken {n} steps: choose the options still unchosen, then 'Add to cart'. "
+            "If every option is unavailable, go back and open a different product.",
+            "cart": "The cart has taken {n} steps: click its 'Checkout' / 'Proceed to checkout' button and continue "
+            "as a guest.",
+            "form": FORM_FALLBACK,
+        },
+    ),
+    SiteArchetype.LOCATION_DELIVERY: ArchetypeProfile(
+        strategy=STRATEGIES[SiteArchetype.LOCATION_DELIVERY],
+        observe=_default_observe,
+        stages=("browse", "product", "cart", "form", "address"),
+        stage_budget={"browse": 10, "form": 10},
+        fallbacks={
+            "browse": "Choosing a store or item has taken {n} steps: open the first store or item listed and add the "
+            "cheapest item to the order.",
+            "form": FORM_FALLBACK,
+        },
+    ),
+    SiteArchetype.DATE_BOOKING: ArchetypeProfile(
+        strategy=STRATEGIES[SiteArchetype.DATE_BOOKING],
+        observe=_default_observe,
+        stages=("browse", "form"),
+        stage_budget={"browse": 14, "form": 12},
+        fallbacks={
+            "browse": "The search and its results have taken {n} steps: if every search field shows a value, press "
+            "the search button; on a results page, select the first result and its base fare, and decline extras.",
+            "form": FORM_FALLBACK,
+        },
+    ),
+    SiteArchetype.EVENT_TICKETING: ArchetypeProfile(
+        strategy=STRATEGIES[SiteArchetype.EVENT_TICKETING],
+        observe=_default_observe,
+        stages=("browse", "cart", "form"),
+        stage_budget={"browse": 8, "form": 10},
+        fallbacks={
+            "browse": "Finding tickets has taken {n} steps: open the first upcoming event listed and click its "
+            "'Find tickets' / 'Get tickets' button.",
+            "form": FORM_FALLBACK,
+        },
+    ),
+    SiteArchetype.SUBSCRIPTION_OR_GATED: ArchetypeProfile(
+        strategy=STRATEGIES[SiteArchetype.SUBSCRIPTION_OR_GATED],
+        observe=_default_observe,
+        stages=("browse", "form"),
+        stage_budget={"browse": 8, "form": 10},
+        fallbacks={
+            "browse": "Choosing a plan has taken {n} steps: select the first or cheapest plan shown with its default "
+            "options and continue.",
+            "form": FORM_FALLBACK,
+        },
+    ),
+}
+# The strategy text alone, by archetype (what Step 0 bound before profiles).
+ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {a: p.strategy for a, p in ARCHETYPE_PROFILES.items()}
 
 
 def ignore_clause(archetype: SiteArchetype | None) -> str:
@@ -234,8 +337,12 @@ class EntryClassification:
     source: str = "model"  # model | site_hints | failed
 
     @property
+    def profile(self) -> ArchetypeProfile | None:
+        return ARCHETYPE_PROFILES[self.archetype] if self.archetype is not None else None
+
+    @property
     def strategy(self) -> str:
-        return ARCHETYPE_INSTRUCTIONS[self.archetype] if self.archetype is not None else ""
+        return self.profile.strategy if self.profile is not None else ""
 
 
 def pinned_archetype(hints: dict[str, Any]) -> SiteArchetype | None:
