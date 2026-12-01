@@ -232,6 +232,7 @@ DECISION_PROMPT = (
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Form state (from the page itself):\n{form_state}\n"
     "Observed elements (use their [index] as target_index):\n{panel}{elements}\n\n"
+    "{stage_hint}"
     "Recent steps (do not repeat one that changed nothing; if clicking a product card left you on the same page, "
     "click its title link or price instead, or pick another card; never click the same card twice):\n{history}"
 )
@@ -866,6 +867,7 @@ def _decision_prompt(observed: Observation, history: Sequence[str], context: dic
             observed.dom, context.get("persona") or {}, observed.url, bool(context.get("address_pending"))
         ),
         panel=f"{panel}\n" if panel else "",
+        stage_hint=f"TAKING TOO LONG: {hint}\n\n" if (hint := str(context.get("stage_hint") or "")) else "",
         elements=observed.describe(),
         history="\n".join(f"- {h}" for h in history[-6:]) or "(none yet)",
     )
