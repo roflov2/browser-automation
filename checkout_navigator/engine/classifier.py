@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from checkout_navigator.config import CHOSEN_PERSONA_FIELDS, SYSTEM_PROMPT
-from checkout_navigator.engine.archetype import ADD_TO_CART, CART_PATH, ignore_clause, is_product_page
+from checkout_navigator.engine.archetype import ADD_TO_CART, CART_PATH, SiteArchetype, ignore_clause, is_product_page
 from checkout_navigator.engine.cdp_guard import DESCRIBE_LIMIT, Observation, safe_evaluate, with_frame_retry
 
 log = logging.getLogger(__name__)
@@ -187,8 +187,9 @@ DECISION_PROMPT = (
     "{strategy}"
     "Never clear or retype a field that already shows a value.\n"
     "IGNORE: promotional banners, {ignore_extra}navigation menus, "
-    "tabs that are already active, log in / account, cart, help, language or region, and links to manage a booking, "
-    "check in, flight status or similar. They do not move a new purchase forward.\n"
+    "tabs that are already active, log in / account, cart, help, language or region, terms & conditions / privacy / "
+    "policy links (they open another page, not the next step), and links to manage a booking, check in, flight "
+    "status or similar. They do not move a new purchase forward.\n"
     "CHOOSING: at every choice (product, search result, variant, fare, ticket, delivery or shipping method) keep the "
     "option that is already selected if there is one; otherwise pick the cheapest available option in the list of "
     "results or options, and the first listed one if prices are not shown. AVAILABLE means it can be chosen: a "
@@ -227,7 +228,9 @@ DECISION_PROMPT = (
     "Test data to use:\n{data}\n"
     "Shopper details (the delivery address too) are typed as placeholders and substituted later: write them "
     "exactly as shown, e.g. \"Type %email% into the 'Email' field\". Use only the placeholders listed above; never "
-    "invent one. %street_address%, %suburb% and %postcode% are only for a form with no address lookup, or after "
+    "invent one. Never type shopper details yourself (a phone number, an email): always the placeholder. If a field "
+    "rejects it, say in your reason what the page says; never make up another value. %street_address%, %suburb% and "
+    "%postcode% are only for a form with no address lookup, or after "
     "'Enter address manually'. Choose list values (title, gender, country, state) by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Form state (from the page itself):\n{form_state}\n"
@@ -499,14 +502,24 @@ def _field_name(control: dict[str, Any]) -> str:
     return str(control.get("label") or "").split(" | ")[0].strip()[:40] or _control_name(control)
 
 
+# What a typed value can lose and still be the same value: spaces, dashes, dots and brackets ('0491 570 156').
+SEPARATORS = re.compile(r"[\s\-.()]+")
+
+
 def _masked(value: str, persona: dict[str, str]) -> str:
     """Shopper details stay placeholders in the prompt, as they are when typed."""
     for key, secret in persona.items():
         shown = str(secret or "").strip()
-        if key not in CHOSEN_PERSONA_FIELDS and shown and shown in value:
-            # Whole words only: a postcode inside a longer number is not the postcode.
-            value = re.sub(rf"(?<![\w]){re.escape(shown)}(?![\w])", f"%{key}%", value)
+        if key in CHOSEN_PERSONA_FIELDS or not shown:
+            continue
+        # The value as typed, and without its spaces: a phone field that holds at most 10 characters keeps
+        # '0491570156' of '0491 570 156' (the navigator types it so, see `keep_typed_text`).
+        for form in dict.fromkeys((shown, SEPARATORS.sub("", shown))):
+            if len(form) >= 2 and form in value:
+                # Whole words only: a postcode inside a longer number is not the postcode.
+                value = re.sub(rf"(?<![\w]){re.escape(form)}(?![\w])", f"%{key}%", value)
     return value
+
 
 
 def _filled_lines(controls: Sequence[dict[str, Any]], persona: dict[str, str]) -> list[str]:
@@ -618,14 +631,23 @@ def _error_lines(errors: Sequence[dict[str, Any]], limit: int = 4) -> str:
     return "; ".join(parts[:limit]) + more
 
 
+def _page_error_lines(dom: dict[str, Any], limit: int = 3) -> str:
+    """The page's own messages that belong to no field (the scan's `page_errors`), quoted: '"Please select a shopping
+    method"'. '' if there are none."""
+    errors = [" ".join(str(e).split()) for e in dom.get("page_errors") or [] if str(e).strip()]
+    return "; ".join(f'"{e}"' for e in errors[:limit])
+
+
 def form_blockers(dom: dict[str, Any], address_pending: bool = False) -> list[str]:
-    """What must be fixed before a submit button can work, most important first: field errors, an unfinished
-    address lookup, required fields still empty, and empty fields while a form button is disabled. [] if nothing
-    is known to block the form."""
+    """What must be fixed before a submit button can work, most important first: field errors, what the page says
+    (a message that belongs to no field), an unfinished address lookup, required fields still empty, and empty fields
+    while a form button is disabled. [] if nothing is known to block the form."""
     gaps = form_gaps([c for c in dom.get("controls") or [] if isinstance(c, dict)])
     blockers = []
     if gaps.errors:
         blockers.append(f"field errors: {_error_lines(gaps.errors)}")
+    if page_errors := _page_error_lines(dom):
+        blockers.append(f"the page says: {page_errors}")
     if address_pending:
         blockers.append("the address lookup is not finished (pick its suggestion)")
     if gaps.empty_required:
@@ -635,11 +657,16 @@ def form_blockers(dom: dict[str, Any], address_pending: bool = False) -> list[st
     return blockers
 
 
-def _gap_lines(gaps: FormGaps, address_pending: bool) -> list[str]:
-    """The form state's first lines: what keeps the form from going on, field errors first."""
+def _gap_lines(gaps: FormGaps, address_pending: bool, page_errors: str = "") -> list[str]:
+    """The form state's first lines: what keeps the form from going on, field errors first, then the page's own
+    messages (Bunnings' red "Please select a shopping method" under two cards that are not inputs)."""
     lines = []
     if gaps.errors:
         lines.append(f"- Field errors (fix these before any submit button): {_error_lines(gaps.errors)}")
+    if page_errors:
+        lines.append(
+            f"- Page messages (why a button may do nothing; deal with them before pressing it again): {page_errors}"
+        )
     if address_pending:
         lines.append(f"- {ADDRESS_PENDING}")
     if gaps.empty_required:
@@ -647,6 +674,9 @@ def _gap_lines(gaps: FormGaps, address_pending: bool) -> list[str]:
     if gaps.empty_fields:
         lines.append(f"- Empty fields (a disabled button below likely needs them): {_names(gaps.empty_fields, 8)}")
     return lines
+
+
+NOTHING_FOUND = "- (nothing required, disabled or selected was found)"
 
 
 def form_state(
@@ -679,7 +709,7 @@ def form_state(
     prompting = [c for c in controls if _shows_prompt(c) and c not in empty_required]
     in_dialog = [c for c in controls if c.get("in_dialog")]
     submits = [c for c in controls if _is_button(c) and not c.get("disabled") and SUBMIT_TEXT.search(_control_name(c))]
-    lines = _gap_lines(gaps, address_pending)
+    lines = _gap_lines(gaps, address_pending, _page_error_lines(dom))
     if suggestions:
         lines.append(f"- Open suggestions (pick one to set the field): {_names(suggestions, 3)}")
     if prompting:
@@ -702,7 +732,7 @@ def form_state(
             f"- Note: {hidden} visible controls are hidden from the accessibility tree; the observed-element list may "
             "be missing them. Trust this form state."
         )
-    return "\n".join(lines) or "- (nothing required, disabled or selected was found)"
+    return "\n".join(lines) or NOTHING_FOUND
 
 
 def _shown(text: str, limit: int = 40) -> str:
@@ -854,6 +884,14 @@ def panel_line(observed: Observation) -> str:
     return f"A popup covers the page ('{text}'); its buttons aren't in the list: scroll, or look for its close button."
 
 
+def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
+    """The form state, with the delivery-method line on a retail checkout that offers home delivery and collection."""
+    state = form_state(observed.dom, context.get("persona") or {}, observed.url, bool(context.get("address_pending")))
+    if line := delivery_method_line(observed.dom, context.get("archetype")):
+        return line if state == NOTHING_FOUND else f"{state}\n{line}"
+    return state
+
+
 def _decision_prompt(observed: Observation, history: Sequence[str], context: dict[str, Any]) -> str:
     panel = panel_line(observed)
     return DECISION_PROMPT.format(
@@ -863,9 +901,7 @@ def _decision_prompt(observed: Observation, history: Sequence[str], context: dic
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
         overlay=overlay_line(observed.dom, cart_panel=is_cart_panel(observed)),
-        form_state=form_state(
-            observed.dom, context.get("persona") or {}, observed.url, bool(context.get("address_pending"))
-        ),
+        form_state=_form_state_text(observed, context),
         panel=f"{panel}\n" if panel else "",
         stage_hint=f"TAKING TOO LONG: {hint}\n\n" if (hint := str(context.get("stage_hint") or "")) else "",
         elements=observed.describe(),
@@ -1002,6 +1038,141 @@ def address_part_refusal(instruction: str, target: Any, dom: dict[str, Any]) -> 
         return None
     lookup = address_lookup(dom)
     return address_part_message(lookup) if lookup is not None else None
+
+
+# ---------------------------------------------------------------------------
+# Home delivery on a retail order
+# ---------------------------------------------------------------------------
+# The prompts say "always home delivery" and Myer runs still clicked 'Free Click & Collect' (a promo-bar link),
+# 'Pickup option' and 'Deliver my items to a collection point'. On a retail order a step that chooses collection is
+# refused, with the page's own delivery option named. Ticketing and booking are left alone: their 'collect' can be
+# the only option (box-office pickup).
+RETAIL_ARCHETYPES = frozenset({SiteArchetype.CATALOG_RETAIL, SiteArchetype.LOCATION_DELIVERY})
+COLLECTION = re.compile(
+    r"\bclick\s*(?:&|and|\+|'?n'?)\s*collect|\breserve\s*(?:&|and|\+)\s*collect|\bpick\s*-?\s*up\b"
+    r"|\bcollect(?:ion)?\s+(?:in|from|at)\s+(?:the\s+|a\s+|your\s+)?store|\bcollection\s+(?:point|store)"
+    r"|\bparcel\s*(?:locker|point|pick\s*-?\s*up)|\bin[\s-]*store\s+(?:pick|collect)|\bstore\s+pick"
+    r"|\bkerbside\b|\bcurbside\b|\bdrive[\s-]*(?:thru|through|up)\b"
+    r"|\b(?:select|choose|find|change|set)\s+(?:a\s+|your\s+|my\s+|the\s+)?store\b|\bstore\s*(?:finder|locator)"
+    r"|\bcheck\s+store\s+stock",
+    re.IGNORECASE,
+)
+HOME_DELIVERY = re.compile(
+    r"\bdeliver(?:y|ed|ies)?\b|\bship(?:ping)?\b(?!\s+(?:from|by)\b)|\bsend\s+(?:it\s+)?to\s+(?:my\s+)?address|\bcourier",
+    re.IGNORECASE,
+)
+# A step that closes or declines a collect offer chooses nothing.
+DECLINES = re.compile(
+    r"\b(?:close|dismiss|decline|no\s+thanks|not\s+now|skip|cancel|hide|collapse)\b|[×✕✖]", re.IGNORECASE
+)
+# Clauses naming what is NOT chosen ("'Delivery' instead of 'Click & Collect'"), each up to the next '.' or ';'.
+NOT_CHOSEN = re.compile(
+    r"\b(?:instead\s+of|rather\s+than|(?:an\s+)?alternative\s+to|not|never|other\s+than|over)\b[^.;]*",
+    re.IGNORECASE,
+)
+# Buttons that are not a delivery method even when they say 'delivery' or 'collect': steps, edits and promos
+# ('Proceed to Delivery Options', 'Free Click & Collect' in a promo bar, 'Black Friday: free delivery').
+NOT_AN_OPTION = re.compile(
+    r"\b(?:continue|proceed|next|save|submit|checkout|check\s*out|go\s+to|edit|change|update|apply|add|learn|more"
+    r"|info|details|black\s+friday|free|sale|offers?|deals?|promo|onepass)\b",
+    re.IGNORECASE,
+)
+
+
+def collection_choice(instruction: str, target: Any = None) -> str | None:
+    """What a step chooses that is click and collect, store pickup or a collection point, shortened; None when it
+    chooses no such thing. Typing steps never match, and neither do steps that close or decline the offer or only
+    name it as what is not chosen. The labels the instruction quotes are checked (the whole instruction when it
+    quotes none), and a dropdown choice's option; the chosen element's description only when nothing is quoted."""
+    if TYPE_VERB.search(instruction or ""):
+        return None
+    chosen = NOT_CHOSEN.sub("", instruction or "")
+    if DECLINES.search(chosen):
+        return None
+    labels = QUOTED_LABEL.findall(chosen)
+    texts = list(labels) or [chosen]
+    arguments = list(getattr(target, "arguments", None) or []) if target is not None else []
+    if str(getattr(target, "method", "") or "") == "selectOptionFromDropdown" and arguments:
+        texts.append(str(arguments[0]))
+    if not labels and target is not None:
+        description = str(getattr(target, "description", "") or "")
+        if not DECLINES.search(description):
+            texts.append(NOT_CHOSEN.sub("", description))
+    for text in texts:
+        if COLLECTION.search(text):
+            return _shown(text, 60)
+    return None
+
+
+def _option_label(control: dict[str, Any]) -> str:
+    option = str(control.get("option") or "").strip()
+    return _shown(option if option.lower() not in MEANINGLESS_OPTION else _control_name(control), 60)
+
+
+def delivery_options(dom: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """The page's delivery-method controls: (home delivery options, collection options), names in page order with
+    choice controls (radios, tabs, options) first. Links are skipped (a promo bar's 'Free Click & Collect'), and so
+    are disabled controls and buttons that are steps, edits or promos (`NOT_AN_OPTION`). Collect wins over delivery
+    when a name says both ('Deliver my items to a collection point')."""
+    delivery: list[tuple[bool, str]] = []
+    collect: list[tuple[bool, str]] = []
+    for control in dom.get("controls") or []:
+        if not isinstance(control, dict) or control.get("disabled"):
+            continue
+        if control.get("tag") == "a" or control.get("role") == "link":
+            continue
+        choice = _is_choice(control) or bool(control.get("choice"))
+        name = _option_label(control)
+        if not choice and not (_is_button(control) and not NOT_AN_OPTION.search(name)):
+            continue
+        entry = (not choice, name)
+        if COLLECTION.search(name):
+            collect.append(entry)
+        elif HOME_DELIVERY.search(name):
+            delivery.append(entry)
+
+    def names(entries: list[tuple[bool, str]]) -> list[str]:
+        return list(dict.fromkeys(name for _, name in sorted(entries, key=lambda e: e[0])))  # stable: page order kept
+
+    return names(delivery), names(collect)
+
+
+def _checked_option(dom: dict[str, Any], names: Sequence[str]) -> bool:
+    return any(
+        isinstance(c, dict) and c.get("checked") and _option_label(c) in names for c in dom.get("controls") or []
+    )
+
+
+def delivery_method_line(dom: dict[str, Any], archetype: Any) -> str:
+    """The form state's delivery-method line on a retail page that offers both home delivery and collection; ''
+    otherwise. "If it is not selected yet": Myer's tabs show which one is chosen only by their style."""
+    if archetype not in RETAIL_ARCHETYPES:
+        return ""
+    delivery, collect = delivery_options(dom)
+    if not delivery or not collect:
+        return ""
+    if _checked_option(dom, collect):
+        return (
+            f"- Delivery method: '{collect[0]}' is selected; switch to '{delivery[0]}' (home delivery only, never "
+            "collect)"
+        )
+    if _checked_option(dom, delivery):
+        return f"- Delivery method: '{delivery[0]}' is selected (keep it; never '{collect[0]}')"
+    return f"- Delivery method: choose '{delivery[0]}' (home delivery) if it is not selected yet; never '{collect[0]}'"
+
+
+def collection_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:
+    """The refusal for a step that chooses click and collect, store pickup or a collection point on a retail order;
+    None off retail, or when the step chooses no such thing."""
+    if archetype not in RETAIL_ARCHETYPES or (picked := collection_choice(instruction, target)) is None:
+        return None
+    delivery, _ = delivery_options(dom)
+    named = f"'{delivery[0]}'" if delivery else ""
+    choose = f"the home delivery option ({named})" if named else "the home delivery option"
+    return (
+        f"home delivery only: '{picked}' is click and collect / store pickup. Choose {choose} instead (Delivery, "
+        "Home delivery, Ship to my address, Standard delivery) and never pick a store"
+    )
 
 
 KEY_NAME = re.compile(r"^\s*(?:enter|return|escape|esc|tab|space)\s*(?:key)?\s*$", re.IGNORECASE)

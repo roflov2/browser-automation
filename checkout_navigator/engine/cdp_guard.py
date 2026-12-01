@@ -22,7 +22,7 @@ import socket
 import sys
 import time
 import urllib.request
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, Any, TypeVar, cast
@@ -1044,6 +1044,51 @@ JS_SCAN = (
             out.controls.push(control);
         }
     }
+    // Messages that belong to no field (Bunnings' red "Please select a shopping method" under two cards that are not
+    // inputs, Myer's "Something went wrong, please retry."): alerts and error-styled boxes that hold no field, and any
+    // visible text that reads as a form prompt or failure whatever its styling. Not a label, button or link ("Please
+    // enter your mobile" as a label is not a message), not a field's own error, not a legend such as "Fields marked *
+    // are required". Up to 4, the shorter kept when one contains another.
+    const PAGE_ERROR = /please|required|must|select|choose|invalid|wrong|error|unable|cannot|can't|try again|retry|not available/i;
+    const PAGE_PROMPT = /^(please (select|choose|enter|provide|pick|add|fill|complete)\b|.{0,60}\b(is|are) required\b|something went wrong|.{0,80}\b(please try again|please retry)\b)/i;
+    const LEGEND = /\*|\bmarked\b|\bindicates?\b|\bdenotes?\b/i;
+    const ownErrors = out.controls.map(c => (c.error || '').toLowerCase()).filter(e => e && e !== 'invalid');
+    const pageErrors = [];
+    const addPageError = raw => {
+        const t = clean(raw).replace(/^[^a-z]+/i, ''), low = t.toLowerCase();
+        if (t.length < 4 || t.length > 160 || LEGEND.test(t)) return;
+        if (ownErrors.some(e => low === e || low.startsWith(e) || e.startsWith(low))) return;
+        if (pageErrors.some(p => low.includes(p.toLowerCase()))) return;
+        for (let i = pageErrors.length - 1; i >= 0; i--) if (pageErrors[i].toLowerCase().includes(low)) pageErrors.splice(i, 1);
+        pageErrors.push(t);
+    };
+    const MESSAGE_BOX = '[role="alert"], [aria-live="assertive"], [class*="error" i], [id*="error" i], [data-error]';
+    const NOT_MESSAGE = 'script, style, noscript, option, select, label, button, a';
+    for (const doc of docs) {
+        for (const n of doc.querySelectorAll(MESSAGE_BOX)) {
+            if (pageErrors.length >= 12) break;
+            if (n.matches(FIELDS) || n.querySelector(FIELDS) || n.closest(NOT_MESSAGE) || !vis(n)) continue;
+            const t = errorText(n);
+            if (t && PAGE_ERROR.test(t)) addPageError(t);
+        }
+    }
+    let walked = 0;
+    for (const doc of docs) {
+        if (!doc.body) continue;
+        const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node && walked < 20000 && pageErrors.length < 12; node = walker.nextNode(), walked++) {
+            const own = clean(node.nodeValue);
+            if (own.length < 4) continue;
+            const parent = node.parentElement;
+            if (!parent || parent.closest(NOT_MESSAGE)) continue;
+            // The whole short line the text sits in: "Please select a <b>shopping method</b>".
+            const line = clean(parent.innerText || '');
+            const t = (line.length <= 160 ? line : own).replace(/^[^a-z]+/i, '');
+            if (!PAGE_PROMPT.test(t) || !vis(parent)) continue;
+            addPageError(t);
+        }
+    }
+    out.page_errors = pageErrors.slice(0, 4);
     const overlaySel = '[role="dialog"], [aria-modal="true"], [class*="popup" i], [class*="modal" i], '
         + '[class*="newsletter" i], [id*="klaviyo" i], [class*="cookie" i], [id*="cookie" i], [id*="consent" i], '
         + '[class*="consent" i], [class*="age-gate" i], [id*="onetrust" i]';
@@ -1296,6 +1341,7 @@ def compute_dom_hash(observed: Observation | list[Any]) -> str:
             if not c.get("in_carousel"):
                 parts.append("|".join(str(c.get(k, "")) for k in HASHED_CONTROL_KEYS))
         parts.append(f"dialogs={dom.get('dialogs')}|overlay={dom.get('overlay')}")
+        parts.extend(f"page_error={e}" for e in dom.get("page_errors") or [])
         parts.extend(dom.get("headings_stable", dom.get("headings")) or [])
         parts.append(f"text≈{int(dom.get('text_len_stable', dom.get('text_len')) or 0) // 50}")
     else:
@@ -1672,6 +1718,90 @@ JS_DROPDOWN_OPTION_UNAVAILABLE = (
     return hit ? hit.reason : '';
 })"""
 )
+# Where a click on a quoted label really lands (Bunnings: observe() called the text block beside 'Continue to
+# checkout', the one holding its Terms & Conditions link, "A button labeled 'Continue to checkout'", and the click
+# opened the Terms page). null when the click is fine: no label quoted, a label about terms / privacy, the element is
+# in a control named by a label (a name matches when it equals the label, or starts with it and is at most 30
+# characters longer), it is in some other control (the other checks handle that), or it is plain text that looks
+# clickable (a pointer cursor) or holds a control. Otherwise {what, legal, xpath, name}: `legal` when the element is
+# a Terms / Privacy / Policy link or holds one, `xpath` the visible, enabled, non-legal button or link named by a
+# label that is nearest to it ('' if none).
+JS_CLICK_TARGET = (
+    "((xpath, labels) => {"
+    + JS_TWIN
+    + r"""
+    const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const LEGAL = /terms|conditions|privacy|polic(y|ies)|legal/i;
+    const wanted = labels.map(norm).filter(Boolean);
+    if (!wanted.length || wanted.some(l => LEGAL.test(l))) return null;
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return null; }
+    if (!el || el.nodeType !== 1) return null;
+    const CONTROL = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="radio"], [role="option"], '
+        + '[role="checkbox"], [role="menuitem"], input, select, textarea, label, summary';
+    const BUTTON = 'button, a[href], [role="button"], input[type="submit"], input[type="button"]';
+    const nameOf = c => norm(c.innerText || c.value || '') || norm(c.getAttribute('aria-label'));
+    const named = c => { const n = nameOf(c); return wanted.some(l => n === l || (n.startsWith(l) && n.length - l.length <= 30)); };
+    const shown = c => { const r = c.getBoundingClientRect(), s = getComputedStyle(c);
+        return r.width >= 1 && r.height >= 1 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    const isLegal = c => c.matches('a, [role="link"]') && (LEGAL.test(nameOf(c)) || LEGAL.test(c.getAttribute('href') || ''));
+    const control = el.closest(CONTROL);
+    let what = '', legal = false;
+    if (control) {
+        if (named(control) || !isLegal(control)) return null;
+        what = `the '${(control.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 40)}' link`;
+        legal = true;
+    } else {
+        const link = Array.from(el.querySelectorAll('a, [role="link"]')).find(a => shown(a) && isLegal(a));
+        if (link) {
+            what = `text holding the '${(link.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 40)}' link`;
+            legal = true;
+        } else if (getComputedStyle(el).cursor === 'pointer' || el.querySelector(CONTROL)) {
+            return null;
+        } else {
+            what = 'plain text';
+        }
+    }
+    const box = el.getBoundingClientRect(), cx = box.left + box.width / 2, cy = box.top + box.height / 2;
+    let best = null, bestDistance = Infinity;
+    for (const c of document.querySelectorAll(BUTTON)) {
+        if (c === el || !shown(c) || c.disabled || c.getAttribute('aria-disabled') === 'true' || isLegal(c) || !named(c)) continue;
+        const r = c.getBoundingClientRect();
+        const d = Math.hypot(r.left + r.width / 2 - cx, r.top + r.height / 2 - cy);
+        if (d < bestDistance) { best = c; bestDistance = d; }
+    }
+    return { what, legal, xpath: best ? twinXpath(best) : '', name: best ? nameOf(best).slice(0, 60) : '' };
+})"""
+)
+# The text field a typing step meant, when observe() named something that is not one (Bunnings: the search icon's
+# <svg> inside the address combobox's wrapper; the fill "succeeded" and nothing was typed). '' when the element is a
+# field itself (input, textarea, select, contenteditable), or no single field is near it: walking up from the element
+# (at most 5 ancestors), the first box holding visible, enabled text fields gives the field if it holds exactly one,
+# '' if it holds more (which one is meant is unknown).
+JS_FIELD_FOR = (
+    "(xpath => {"
+    + JS_TWIN
+    + r"""
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return ''; }
+    if (!el || el.nodeType !== 1) return '';
+    if (el.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])') || el.isContentEditable) return '';
+    const TEXT = 'input:not([type]), input[type="text" i], input[type="search" i], input[type="email" i], '
+        + 'input[type="tel" i], input[type="number" i], input[type="url" i], textarea, '
+        + '[contenteditable]:not([contenteditable="false"])';
+    const usable = f => { const r = f.getBoundingClientRect(), s = getComputedStyle(f);
+        return r.width >= 1 && r.height >= 1 && s.visibility !== 'hidden' && s.display !== 'none'
+            && !f.disabled && !f.readOnly && f.getAttribute('aria-disabled') !== 'true'; };
+    for (let box = el, i = 0; box && box !== document.body && i <= 5; box = box.parentElement, i++) {
+        const fields = Array.from(box.querySelectorAll(TEXT)).filter(usable);
+        if (fields.length === 1) return twinXpath(fields[0]);
+        if (fields.length > 1) return '';
+    }
+    return '';
+})"""
+)
 # Whether the button (or link) an xpath names is disabled: natively, or by aria-disabled on it or its button.
 JS_DISABLED = r"""(xpath => {
     let el = null;
@@ -1769,6 +1899,49 @@ async def choice_state(page: Any, selector: str) -> dict[str, Any] | None:
 
 
 CLICK_METHODS = frozenset({"click", "doubleClick"})
+FILL_METHODS = frozenset({"fill", "type"})
+
+
+async def retarget_click(page: Any, action: Any, labels: Sequence[str]) -> Any:
+    """A click whose element is beside the button its instruction quotes (`JS_CLICK_TARGET`): moved to that button
+    when one is near. Raises TargetNotClickable when there is none and the click would open a terms / privacy page.
+    Any other action, or a click that is fine, is returned unchanged."""
+    if action is None or not labels or str(getattr(action, "method", "") or "") not in CLICK_METHODS:
+        return action
+    xpath = _xpath(str(getattr(action, "selector", "") or ""))
+    if not xpath:
+        return action
+    script = f"{JS_CLICK_TARGET}({json.dumps(xpath)}, {json.dumps(list(labels))})"
+    found = await safe_evaluate(page, script, default=None)
+    if not isinstance(found, dict):
+        return action
+    label = str(labels[0])
+    if found.get("xpath") and hasattr(action, "model_copy"):
+        log.info("  %r is %s, not the '%s' button; clicking that button", _short_description(action),
+                 found.get("what"), label)  # fmt: skip
+        return action.model_copy(update={"selector": f"xpath={found['xpath']}"})
+    if found.get("legal"):
+        log.info("  Not acting: %r is %s", _short_description(action), found.get("what"))
+        raise TargetNotClickable(
+            f"the element found for '{label}' is {found.get('what')}, not the '{label}' button: clicking it would open "
+            f"that page. Choose the '{label}' button itself (scroll to it if it is not listed)"
+        )
+    return action
+
+
+async def retarget_typing(page: Any, action: Any) -> Any:
+    """A typing step whose element is not a text field (an icon inside the field's wrapper): moved to the one field
+    beside it (`JS_FIELD_FOR`). Anything else is returned unchanged."""
+    if action is None or str(getattr(action, "method", "") or "") not in FILL_METHODS:
+        return action
+    xpath = _xpath(str(getattr(action, "selector", "") or ""))
+    if not xpath or not hasattr(action, "model_copy"):
+        return action
+    field_xpath = await safe_evaluate(page, f"{JS_FIELD_FOR}({json.dumps(xpath)})", default="")
+    if not isinstance(field_xpath, str) or not field_xpath:
+        return action
+    log.info("  %r is not a text field; typing into the field beside it", _short_description(action))
+    return action.model_copy(update={"selector": f"xpath={field_xpath}"})
 
 
 async def _refuse_if_disabled(page: Any, action: Any) -> None:
@@ -1858,12 +2031,17 @@ async def cdp_act(
     hints: dict[str, Any] | None = None,
     timeout_ms: int = 90_000,
     settle_after: bool = True,
+    labels: Sequence[str] = (),
 ) -> ActOutcome:
     """One atomic, safety-checked action.
 
     With `action` (an element already returned by observe()), it is acted on directly: no extra model call. Without,
     the instruction (plus NEGATIVE_CONSTRAINT) is observed first so the chosen element can be checked before it is
     touched. Raises CheckoutReachedInterrupt instead of acting on anything that would pay.
+
+    A click is moved to the button its quoted `labels` name when its element is beside it (`retarget_click`), and a
+    typing step to the field beside a non-field element (`retarget_typing`), both before the brake: the brake checks
+    the element that is acted on.
     """
     hints = hints or {}
     never_click = hints.get("never_click_re")
@@ -1882,6 +2060,8 @@ async def cdp_act(
             log.debug("Nothing to act on for %r", instruction)
             return ActOutcome(False, "no matching element found")
         action = found.data[0]
+    action = await retarget_click(page, action, labels)
+    action = await retarget_typing(page, action)
 
     # 3. Check the element, then act, retrying once after a detached frame without ever clicking twice.
     await brake_check(page, action, None, never_click)

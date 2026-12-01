@@ -4,8 +4,9 @@
 
 `page_stage` names the stage one page is at. `StageTracker` follows the run: the furthest stage reached (which
 becomes `failure_stage` in result.json when the run does not end DONE), how many steps were spent in the current
-stage (an archetype's `stage_budget` turns that into a fallback hint, see archetype.py), and the last product page
-(an empty bag after 'Add to cart' sends the run back there).
+stage (an archetype's `stage_budget` turns that into a fallback hint, see archetype.py), the last product page
+(an empty bag after 'Add to cart' sends the run back there) and the last checkout page (a click that opened a terms,
+privacy or help page sends the run back there: `is_aside`).
 """
 
 from __future__ import annotations
@@ -28,6 +29,22 @@ FORM_FIELD = re.compile(
     re.IGNORECASE,
 )
 MIN_FORM_FIELDS = 2
+# The stages of the checkout itself: a page the run can be sent back to after a detour (`is_aside`).
+CHECKOUT_STAGES = frozenset({"cart", "form", "address"})
+# Pages beside the funnel that a click can open by mistake (Bunnings' "Terms and Conditions of Sale", reached through
+# a click that landed on the line above 'Continue to checkout'), by their path or by one of their first headings.
+# '/contact' only as a whole segment ('/contact-lenses' is a category), and '/stores/' only plural: '/store/' is the
+# shop itself on some sites.
+ASIDE_PATH = re.compile(
+    r"terms|conditions|privacy|polic(?:y|ies)|legal|/help\b|/faq|/support\b|customer[-_]?service"
+    r"|/contact(?:-us)?(?=[/?#.]|$)|/returns\b|refund|/about(?:-us)?\b|store[-_]?(?:finder|locator)|/stores/|/careers",
+    re.IGNORECASE,
+)
+ASIDE_HEADING = re.compile(
+    r"terms\s*(?:&|and)\s*conditions|terms\s+of\s+(?:sale|use|service)|privacy\s+(?:policy|statement)"
+    r"|frequently\s+asked|returns?\s+policy|store\s+(?:finder|locator)",
+    re.IGNORECASE,
+)
 # LoginWallBlocked messages that are the network's, not the site's (cdp_guard / navigator).
 INFRA_BLOCK = re.compile(r"Microsoft \(Azure\)|virtual waiting room|rate limit|\b429\b", re.IGNORECASE)
 
@@ -62,6 +79,17 @@ def page_stage(dom: dict[str, Any], url: str = "") -> str:
     return "browse"
 
 
+def is_aside(dom: dict[str, Any], url: str = "") -> bool:
+    """A terms, privacy, help, returns, store-finder or similar page that does not move an order on: by its path
+    (not a cart path), or by one of its first three headings. Never a page with a checkout form."""
+    if has_checkout_form(dom):
+        return False
+    path = urlsplit(url or str(dom.get("url") or "")).path
+    if ASIDE_PATH.search(path) and not CART_PATH.search(path):
+        return True
+    return any(ASIDE_HEADING.search(str(h)) for h in (dom.get("headings") or [])[:3])
+
+
 def stage_index(stage: str) -> int:
     return STAGES.index(stage) if stage in STAGES else -1
 
@@ -74,6 +102,7 @@ class StageTracker:
     current: str = "landing"
     steps_in_current: int = 0
     product_url: str = ""  # the last product page seen
+    checkout_url: str = ""  # the last page seen at a checkout stage (CHECKOUT_STAGES)
     seen: dict[str, int] = field(default_factory=dict)  # stage -> steps spent there in all
 
     def see(self, stage: str, url: str = "") -> None:
@@ -87,6 +116,8 @@ class StageTracker:
             self.furthest = stage
         if stage == "product" and url:
             self.product_url = url
+        if stage in CHECKOUT_STAGES and url:
+            self.checkout_url = url
 
     def failure_stage(self, result: dict[str, Any]) -> str | None:
         """`failure_stage` for result.json: None for DONE, 'infra' when the run ended outside the funnel, else the

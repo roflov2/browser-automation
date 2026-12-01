@@ -38,6 +38,7 @@ from checkout_navigator.engine.cdp_guard import (
     BROWSER_ERRORS,
     BROWSER_GONE,
     DESCRIBE_LIMIT,
+    MANUAL_ADDRESS,
     ActionRefused,
     BrowserGone,
     CheckoutReachedInterrupt,
@@ -68,11 +69,13 @@ from checkout_navigator.engine.classifier import (
     NO_TYPED_TEXT,
     PLACEHOLDER,
     QUOTED_LABEL,
+    SEPARATORS,
     TYPE_VERB,
     NextAction,
     address_part_refusal,
     canonical_placeholders,
     cart_is_empty,
+    collection_refusal,
     described_cart_button,
     determine_next_step,
     form_blockers,
@@ -81,11 +84,12 @@ from checkout_navigator.engine.classifier import (
     persona_variables,
     popup_kind,
     target_matches_instruction,
+    typed_field,
     typed_text,
     unknown_placeholder_message,
     unknown_placeholders,
 )
-from checkout_navigator.engine.stages import StageTracker, page_stage
+from checkout_navigator.engine.stages import StageTracker, is_aside, page_stage
 
 log = logging.getLogger(__name__)
 
@@ -292,14 +296,42 @@ def refuse_bad_typing(instruction: str, target: Any, observed: Observation | Non
         raise SelfExplainedRefusal(message)
 
 
-# Whether a typed field kept what was typed: its value, its type, and a way to retype it key by key.
+# A field for a shopper detail the persona holds, and a literal that reads as one: the model typed '0491570101' (made
+# up) into Bunnings' 'Mobile number' after the placeholder was cut off.
+DETAIL_FIELDS = (
+    ("phone", re.compile(r"phone|mobile|\btel\b|telephone|contact\s*number", re.IGNORECASE)),
+    ("email", re.compile(r"e-?mail", re.IGNORECASE)),
+)
+LITERAL_DETAIL = {
+    "phone": re.compile(r"^\+?[\d\s\-.()]{8,}$"),
+    "email": re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$"),
+}
+
+
+def refuse_made_up_detail(instruction: str, target: Any, persona: dict[str, str]) -> None:
+    """A phone number or email typed as literal text into its field, when the persona has a placeholder for it, is a
+    detail the model made up: refused, with the placeholder to type instead."""
+    if not TYPE_VERB.search(instruction) or (text := typed_text(instruction)) is None or PLACEHOLDER.fullmatch(text):
+        return
+    field_name = typed_field(instruction, target)
+    for key, field_pattern in DETAIL_FIELDS:
+        if key in persona and field_pattern.search(field_name) and LITERAL_DETAIL[key].match(text.strip()):
+            raise SelfExplainedRefusal(
+                f"never type a {key} of your own: type %{key}% into that field. If the page rejects it, say in your "
+                "reason what the page says and go on with the next field or button"
+            )
+
+
+# Whether a typed field kept what was typed: its value, its type, its maxlength, and a way to retype it key by key.
 JS_FIELD_VALUE = r"""(xpath => {
     let el = null;
     try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
     catch (e) { return null; }
     if (!el || el.nodeType !== 1) return null;
     const field = el.matches('input, textarea') ? el : el.querySelector('input, textarea');
-    return field ? { value: String(field.value || ''), type: (field.getAttribute('type') || 'text').toLowerCase() } : null;
+    if (!field) return null;
+    return { value: String(field.value || ''), type: (field.getAttribute('type') || 'text').toLowerCase(),
+             maxlength: field.maxLength > 0 ? field.maxLength : null };
 })"""
 JS_FOCUS_AND_SELECT = r"""(xpath => {
     let el = null;
@@ -317,6 +349,24 @@ RETYPE_DELAY_MS = 40.0
 
 def _letters(text: str) -> str:
     return re.sub(r"[^0-9a-z]", "", text.lower())
+
+
+def compact_text(typed: str) -> str:
+    """The typed text without spaces, dashes, dots and brackets ('0491 570 156' -> '0491570156')."""
+    return SEPARATORS.sub("", typed)
+
+
+def retype_texts(typed: str, maxlength: int | None) -> list[str]:
+    """What to type again, in order, into a field that kept only part of `typed`: the text itself, then (when it
+    has separators) its compact form. With a `maxlength` that the compact form fits and the text does not, the
+    compact form alone: typing the spaced one again would be cut off the same way (Bunnings' 'Mobile number' held
+    10 characters, '0491 570 1' of '0491 570 156')."""
+    compact = compact_text(typed)
+    if compact == typed or not compact:
+        return [typed]
+    if maxlength and len(compact) <= maxlength < len(typed):
+        return [compact]
+    return [typed, compact]
 
 
 def lost_typed_text(value: str, typed: str) -> bool:
@@ -343,28 +393,50 @@ async def field_value(page: Any, selector: str) -> dict[str, Any] | None:
     return found if isinstance(found, dict) else None
 
 
+async def _retype(page: Any, selector: str, text: str) -> tuple[bool, dict[str, Any] | None]:
+    """Select the field's text and type `text` key by key. Returns whether the field could be focused, and its value
+    afterwards (None if it cannot be read)."""
+    xpath = selector.removeprefix("xpath=")
+    if not await safe_evaluate(page, f"{JS_FOCUS_AND_SELECT}({json.dumps(xpath)})", default=False):
+        return False, None
+    try:
+        await page.type(text, delay=RETYPE_DELAY_MS)
+    except BROWSER_ERRORS as error:
+        log.debug("  Retyping failed: %s", error)
+    return True, await field_value(page, selector)
+
+
 async def keep_typed_text(page: Any, selector: str, typed: str) -> str | None:
     """After a typing step: if the field kept only part of the text (Myer's Address Finder held '1'), select it and
-    type the text again key by key, then check once more. Returns a note for the step's history, None when the field
-    kept the text the first time (or cannot be read). The note never shows the typed value."""
+    type the text again key by key, then check once more. A text with separators that is still cut off (a phone
+    number in a field of 10 characters) is typed once more without them (`retype_texts`). Returns a note for the
+    step's history, None when the field kept the text the first time (or cannot be read). The note never shows the
+    typed value."""
     found = await field_value(page, selector)
     if found is None or found.get("type") in UNCHECKED_TYPES or not lost_typed_text(str(found["value"]), typed):
         return None
-    log.info("  The field kept %d of %d characters; typing it again key by key", len(found["value"]), len(typed))
-    xpath = selector.removeprefix("xpath=")
-    if not await safe_evaluate(page, f"{JS_FOCUS_AND_SELECT}({json.dumps(xpath)})", default=False):
-        return "the field did not keep the typed text and could not be focused to type it again"
-    try:
-        await page.type(typed, delay=RETYPE_DELAY_MS)
-    except BROWSER_ERRORS as error:
-        log.debug("  Retyping failed: %s", error)
-    again = await field_value(page, selector)
-    if again is not None and lost_typed_text(str(again["value"]), typed):
-        return (
-            f"the field did not keep the typed text (it holds {len(_letters(str(again['value'])))} of "
-            f"{len(_letters(typed))} characters, even typed key by key)"
-        )
-    return "the field dropped the pasted text, so it was typed again key by key"
+    maxlength = found.get("maxlength") if isinstance(found.get("maxlength"), int) else None
+    texts = retype_texts(typed, maxlength)
+    log.info("  The field kept %d of %d characters; typing it again key by key%s",
+             len(_letters(str(found["value"]))), len(_letters(typed)),
+             "" if texts == [typed] else " (without spaces if need be)")  # fmt: skip
+    again: dict[str, Any] | None = found
+    for attempt, text in enumerate(texts):
+        focused, again = await _retype(page, selector, text)
+        if not focused:
+            return "the field did not keep the typed text and could not be focused to type it again"
+        if again is None or not lost_typed_text(str(again["value"]), typed):  # unreadable now: taken as kept
+            if text == typed:
+                return "the field dropped the pasted text, so it was typed again key by key"
+            if attempt == 0:
+                return f"the field holds at most {maxlength} characters, so it was typed without spaces"
+            return "the field cut the text off, so it was typed again without spaces"
+    held = len(_letters(str((again or {}).get("value") or "")))
+    without = " or without spaces" if texts != [typed] else ""
+    return (
+        f"the field did not keep the typed text (it holds {held} of {len(_letters(typed))} characters, even typed key "
+        f"by key{without})"
+    )
 
 
 TYPED_ADDRESS = "%address%"
@@ -377,11 +449,15 @@ async def do_step(
     decision was made from (its DOM scan and clickable checks feed the refusals below)."""
     instruction = decision.instruction or "Click the primary button that continues to the next step"
     refuse_closing_cart_panel(instruction, decision.target, observed)
+    dom = observed.dom if observed is not None else {}
+    if collect := collection_refusal(instruction, decision.target, dom, context.get("archetype")):
+        raise SelfExplainedRefusal(collect)
     persona: dict[str, str] = context.get("persona") or {}
     if unknown := unknown_placeholders(instruction, persona):
         # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
         raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
     refuse_bad_typing(instruction, decision.target, observed, bool(context.get("address_manual")))
+    refuse_made_up_detail(instruction, decision.target, persona)
     instruction = canonical_placeholders(instruction, persona)  # %EMAIL% -> %email%: Stagehand matches exact case
     variables = persona_variables(instruction, persona)
     action = decision.target
@@ -404,6 +480,7 @@ async def do_step(
             stagehand, page, instruction,
             action=action, variables=variables or None, hints=context.get("hints") or {},
             timeout_ms=int(context.get("llm_timeout_ms") or 90_000),
+            labels=QUOTED_LABEL.findall(instruction) if CLICK_VERB.search(instruction) else (),
         )  # fmt: skip
     except TargetDisabled as disabled:
         raise SelfExplainedRefusal(disabled_message(disabled.name, observed, context)) from disabled
@@ -959,15 +1036,21 @@ async def _after_typing_address(
     history.append(f"step {step}: {NO_SUGGESTION}")
 
 
-def _address_item(found: dict[str, Any], follow: AddressFollowUp, street: str, url: str) -> tuple[Any, str]:
+def _address_item(
+    found: dict[str, Any], follow: AddressFollowUp, street: str, url: str, manual_entry: bool = False
+) -> tuple[Any, str]:
     """The address control to click this step and what it is: the pending suggestion, a pending manual-entry link,
-    or a 'Use this address' confirmation. (None, '') if there is none."""
+    or a 'Use this address' confirmation. (None, '') if there is none.
+
+    Never the confirmation once the address is entered by hand (`manual_entry`): on a manual form 'Confirm Address'
+    is the form's own submit, pressed by the model once the fields are filled (Bunnings: the follow-up pressed it
+    twice while every field was still empty)."""
     manual, follow.manual = follow.manual, None
     if street and found["suggestions"] and follow.allow("suggestion", url):
         return found["suggestions"][0], "address suggestion"
     if manual is not None and follow.allow("manual", url):
         return (found.get("manual") or manual), "manual address link"
-    if found["confirm"] and follow.allow("confirm", url):
+    if found["confirm"] and not manual_entry and follow.allow("confirm", url):
         return found["confirm"], "address confirmation"
     return None, ""
 
@@ -986,7 +1069,7 @@ async def _address_step(
     street, follow.street = follow.street, ""
     url = await _url(page)
     found = await address_controls(page, street, field_xpath=_field_xpath(follow.field_selector))
-    item, label = _address_item(found, follow, street, url)
+    item, label = _address_item(found, follow, street, url, bool(context.get("address_manual")))
     if item is None:
         return False, None
     text = str(item.get("text") or "")
@@ -1003,6 +1086,27 @@ async def _address_step(
             context["address_manual"] = True
             history.append(f"step {step}: {MANUAL_DONE}")
     return True, result
+
+
+def chose_manual_entry(decision: NextAction | None, history_line: str) -> bool:
+    """True for a click step that worked ('-> ok') and chose the page's 'Enter address manually' (by its instruction
+    or its target's description)."""
+    if decision is None or not CLICK_VERB.search(decision.instruction or "") or "-> ok" not in history_line:
+        return False
+    description = str(getattr(decision.target, "description", "") or "") if decision.target is not None else ""
+    return bool(MANUAL_ADDRESS.search(decision.instruction or "") or MANUAL_ADDRESS.search(description))
+
+
+def _after_manual_click(step: int, decision: NextAction, context: dict[str, Any], history: list[str]) -> None:
+    """After the model itself clicked 'Enter address manually': the address is typed by hand from now on, as when the
+    address follow-up clicked the link (`_address_step`). Without this the follow-up took the manual form's 'Confirm
+    Address' for the lookup's confirmation."""
+    if context.get("address_manual") or not history or not history[-1].startswith(f"step {step}:"):
+        return
+    if chose_manual_entry(decision, history[-1]):
+        context["address_manual"] = True
+        context["address_pending"] = False
+        history.append(f"step {step}: {MANUAL_DONE}")
 
 
 BACK_TO_PRODUCT = (
@@ -1032,6 +1136,36 @@ async def _back_to_product(
     return True
 
 
+BACK_TO_CHECKOUT = (
+    "the last click left the checkout for '{heading}', a terms / privacy / help page that does not move the order on: "
+    "went back to the checkout. Never click Terms & Conditions, Privacy or help links; press the step's own button"
+)
+
+
+async def _back_to_checkout(
+    page: Any, step: int, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> bool:
+    """After a click that left the checkout for a terms, privacy or help page (Bunnings: a click beside 'Continue to
+    checkout' opened the Terms and Conditions of Sale, and nothing brought the run back): go back to the last checkout
+    page, at most twice per checkout page. True if it went back (this step's action)."""
+    tracker: StageTracker | None = context.get("stages")
+    checkout = tracker.checkout_url if tracker is not None else ""
+    if not checkout:
+        return False
+    url = await _url(page)
+    if not url or url == checkout:
+        return False
+    dom = await scan_dom(page)
+    if not is_aside(dom, url) or not follow.allow("back_to_checkout", checkout):
+        return False
+    heading = next((str(h) for h in dom.get("headings") or [] if str(h).strip()), "") or urlparse(url).path
+    log.info("Step %d: %s is not part of the checkout; back to %s", step + 1, url, checkout)
+    await page.goto(checkout)
+    await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
+    history.append(f"step {step}: {BACK_TO_CHECKOUT.format(heading=heading[:60])}")
+    return True
+
+
 async def _before_decision(
     stagehand: Any,
     page: Any,
@@ -1041,8 +1175,10 @@ async def _before_decision(
     follow: AddressFollowUp,
     history: list[str],
 ) -> tuple[bool, dict[str, Any] | None]:
-    """What a step does before observing: get past a late Microsoft sign-in bounce, then click a pending address
-    suggestion or a 'Yes, use this address' confirmation as this step. Returns (acted, terminal result or None)."""
+    """What a step does before observing: get past a late Microsoft sign-in bounce; go back to the product page after
+    an add to cart that did not take, or to the checkout after a click that opened a terms / privacy / help page;
+    else click a pending address suggestion or a 'Yes, use this address' confirmation as this step. Returns (acted,
+    terminal result or None)."""
     if is_microsoft_login(url := await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
         try:
             await clear_microsoft_login(page, context.get("hints") or {}, bool(context.get("headless")))
@@ -1053,6 +1189,8 @@ async def _before_decision(
             return False, browser_closed(step, gone, url, history, entry)
     try:
         if await _back_to_product(page, step, context, follow, history):
+            return True, None
+        if await _back_to_checkout(page, step, context, follow, history):
             return True, None
     except LoginWallBlocked as blocked:
         return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
@@ -1200,6 +1338,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
             return result
         stagnation.record(history[-1] if history else "")
         await _after_typing_address(page, step, decision, context, follow, history)
+        _after_manual_click(step, decision, context, history)
 
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
     final = Observation(dom=await scan_dom(page), url=await _url(page))
