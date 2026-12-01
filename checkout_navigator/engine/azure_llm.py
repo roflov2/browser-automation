@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import random
@@ -585,6 +586,8 @@ class AzureLLM:
                     await self._sleep(wait)
                 continue
             response = raw.parse()
+            if inspect.isawaitable(response):  # Together's AsyncAPIResponse.parse() is async; openai's is not
+                response = await response
             usage = getattr(response, "usage", None)
             used = getattr(usage, "total_tokens", None) if usage is not None else None
             if used is not None:
