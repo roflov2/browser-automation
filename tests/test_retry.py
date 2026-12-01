@@ -144,7 +144,8 @@ def test_the_cooldown_is_shared(caplog: pytest.LogCaptureFixture) -> None:
     assert len(warnings) == 1  # once, however many throttles
     assert re.fullmatch(
         r"  The endpoint is throttling at [\d,]+ tokens in the last minute, below the configured "
-        r"TOKENS_PER_MINUTE=150000; the quota may be shared or lower than configured",
+        r"AZURE_OPENAI_TPM_LIMIT=150000; the quota may be shared or lower than configured\. Set "
+        r"AZURE_OPENAI_TPM_LIMIT just under [\d,]+ so calls are paced before the endpoint refuses them",
         warnings[0],
     )
 

@@ -927,7 +927,8 @@ async def determine_next_step(
             )
             decision = result.data
     except Exception as error:  # noqa: BLE001 - any failed decision falls back to a safe default step
-        log.warning("  Decision call failed (%s); falling back to the first observed element", str(error)[:160])
+        log.warning("  Decision call failed (%s: %s); falling back to the first usable observed element",
+                    type(error).__name__, str(error)[:160])  # fmt: skip
         return _fallback(observed_elements, f"decision failed: {error}")
 
     if decision.blocked_reason:
@@ -958,9 +959,14 @@ async def determine_next_step(
 
 
 def _fallback(observed: Observation, reason: str) -> NextAction:
-    """Without a decision: act on the first observed element."""
-    if observed.actions:
-        first = observed.actions[0]
-        return NextAction(instruction=f"Click {getattr(first, 'description', 'the element')}", target=first,
+    """Without a decision: act on the first observed element that is neither NOT CLICKABLE nor UNAVAILABLE (a covered
+    element would only be refused). With none, the step is stuck, and the loop's stuck handling scrolls and looks
+    again."""
+    for index, action in enumerate(observed.actions):
+        if index in observed.blocked or index in observed.unavailable:
+            continue
+        return NextAction(instruction=f"Click {getattr(action, 'description', 'the element')}", target=action,
                           reason=reason)  # fmt: skip
+    if observed.actions:
+        return NextAction(stuck=True, reason=f"{reason}; every observed element is flagged")
     return NextAction(instruction="Click the primary button that continues to the next step", reason=reason)

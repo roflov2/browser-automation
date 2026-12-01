@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
+from stagehand._generated.models import Action
 
 from checkout_navigator.config import SYSTEM_PROMPT
 from checkout_navigator.engine.azure_llm import AzureLLM
 from checkout_navigator.engine.cdp_guard import Observation
-from checkout_navigator.engine.classifier import NextAction, NextActionModel, determine_next_step
+from checkout_navigator.engine.classifier import NextAction, NextActionModel, _fallback, determine_next_step
 
 
 def _response(text: str) -> Any:
@@ -101,3 +105,32 @@ def test_without_an_llm_stagehand_extract_is_used() -> None:
     decision = asyncio.run(determine_next_step(Stagehand(), observation(), [], {}))
     assert decision.instruction == "Click the 'Continue' button"
     assert len(calls) == 1 and calls[0][1] is NextActionModel
+
+
+def _actions(*descriptions: str) -> list[Action]:
+    return [Action(selector=f"xpath=//b[{i}]", description=d, method="click", arguments=[]) for i, d in
+            enumerate(descriptions, 1)]  # fmt: skip
+
+
+def test_the_fallback_skips_covered_and_unavailable_elements() -> None:
+    actions = _actions("Cookie banner close button", "Size XL", "Navigate to checkout button available")
+    observed = Observation(actions=actions, blocked={0: "covered by 'Item added to your cart!'"},
+                           unavailable={1: "sold out"})  # fmt: skip
+    decision = _fallback(observed, "decision failed")
+    assert decision.target is actions[2] and not decision.stuck
+
+
+def test_the_fallback_is_stuck_when_every_element_is_flagged() -> None:
+    observed = Observation(actions=_actions("Cookie banner close button"), blocked={0: "covered by 'x'"})
+    decision = _fallback(observed, "decision failed: TimeoutError")
+    assert decision.stuck and decision.target is None and decision.instruction is None
+
+
+def test_a_failed_decision_logs_the_error_type(caplog: pytest.LogCaptureFixture) -> None:
+    class Slow:
+        async def structured(self, *_args: Any) -> Any:
+            raise TimeoutError
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(determine_next_step(NoStagehand(), observation(), [], {"llm": Slow()}))
+    assert "Decision call failed (TimeoutError: )" in caplog.text
