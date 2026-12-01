@@ -40,7 +40,7 @@ def test_a_drawer_in_place(tmp_path: Path) -> None:
     async def check(page: Any) -> Any:
         return await actions_checked(page, [action(i) for i in IDS])
 
-    _, blocked = on_page(DRAWER.format(extra="", opened="open"), tmp_path, check, viewport=(1424, 800))
+    _, blocked, _ = on_page(DRAWER.format(extra="", opened="open"), tmp_path, check, viewport=(1424, 800))
     assert blocked == {2: "covered by 'Item added to your cart! Dell 15 × Revie'"}
 
 
@@ -54,7 +54,7 @@ def test_a_drawer_sliding_in_is_checked_once_it_stops(tmp_path: Path) -> None:
         first = await page.evaluate(f"{JS_ELEMENTS_CHECKED}({xpaths}, 3)")
         return first, await actions_checked(page, [action(i) for i in IDS])
 
-    first, (_, blocked) = on_page(html, tmp_path, check, viewport=(1424, 800))
+    first, (_, blocked, _) = on_page(html, tmp_path, check, viewport=(1424, 800))
     assert [pair[1] for pair in first[:2]] == ["moving", "moving"]
     assert 0 not in blocked and 1 not in blocked  # the drawer's Checkout and close buttons are never flagged
 
@@ -73,7 +73,7 @@ def test_moving_is_checked_again_then_never_flagged(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(cdp_guard, "safe_evaluate", fake_evaluate)
     monkeypatch.setattr(cdp_guard.asyncio, "sleep", fake_sleep)
-    _, blocked = asyncio.run(actions_checked(None, [action(i) for i in IDS]))
+    _, blocked, _ = asyncio.run(actions_checked(None, [action(i) for i in IDS]))
     assert blocked == {2: "off-screen"}
     assert len(calls) == 2 and slept == [cdp_guard.MOVING_RECHECK_S]
 
@@ -86,5 +86,5 @@ def test_no_recheck_when_nothing_moves(monkeypatch: pytest.MonkeyPatch) -> None:
         return [["", ""], ["", "hidden"]]
 
     monkeypatch.setattr(cdp_guard, "safe_evaluate", fake_evaluate)
-    assert asyncio.run(actions_checked(None, [action("a"), action("b")])) == ({}, {1: "hidden"})
+    assert asyncio.run(actions_checked(None, [action("a"), action("b")])) == ({}, {1: "hidden"}, {})
     assert len(calls) == 1

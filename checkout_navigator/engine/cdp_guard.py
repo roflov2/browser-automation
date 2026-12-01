@@ -956,6 +956,7 @@ class Observation:
     url: str = ""
     unavailable: dict[int, str] = field(default_factory=dict)  # action index -> why it cannot be chosen
     blocked: dict[int, str] = field(default_factory=dict)  # action index -> why it cannot be clicked (JS_CLICKABLE)
+    twins: dict[int, str] = field(default_factory=dict)  # action index -> xpath of the visible twin of a hidden element
 
     @property
     def controls(self) -> list[dict[str, Any]]:
@@ -1009,12 +1010,18 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
         len(actions), len(dom.get("controls") or []), dom.get("a11y_hidden_count"), dom.get("dialogs"),
         dom.get("overlay"),
     )  # fmt: skip
-    unavailable, blocked = await actions_checked(page, actions)
+    unavailable, blocked, twins = await actions_checked(page, actions)
     if blocked:
         log.debug("  not clickable: %s", "; ".join(
             f"[{i}] {_short_description(actions[i])!r} {r}" for i, r in sorted(blocked.items()) if i < len(actions)
         ))  # fmt: skip
-    observed = Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked)
+    if twins:
+        log.debug("  hidden copies with a visible twin: %s", "; ".join(
+            f"[{i}] {_short_description(actions[i])!r} -> {x}" for i, x in sorted(twins.items()) if i < len(actions)
+        ))  # fmt: skip
+    observed = Observation(
+        actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked, twins=twins
+    )
     log.debug("  observed elements:\n%s", observed.describe())  # the only record of what the model was offered
     return observed
 
@@ -1031,30 +1038,34 @@ MOVING_RECHECK_S = 0.4  # how long a sliding drawer or fading panel gets to come
 
 async def actions_checked(
     page: Any, actions: list[Any], clickable_limit: int = DESCRIBE_LIMIT
-) -> tuple[dict[int, str], dict[int, str]]:
-    """In one evaluate: which observed actions are unavailable options (all of them) and which of the first
-    `clickable_limit` cannot be clicked (JS_CLICKABLE), each by index. Main-frame xpaths only.
+) -> tuple[dict[int, str], dict[int, str], dict[int, str]]:
+    """In one evaluate: which observed actions are unavailable options (all of them), which of the first
+    `clickable_limit` cannot be clicked (JS_CLICKABLE), and which of those are hidden copies of one visible, clickable
+    twin (the twin's xpath; not flagged), each by index. Main-frame xpaths only.
 
     An element still moving (a cart drawer sliding in) is not judged where it is: the whole list is checked once
     more after MOVING_RECHECK_S, and whatever is still moving then counts as clickable."""
     xpaths = [_xpath(str(getattr(a, "selector", "") or "")) or "" for a in actions]
     if not any(xpaths):
-        return {}, {}
+        return {}, {}, {}
     script = f"{JS_ELEMENTS_CHECKED}({json.dumps(xpaths)}, {int(clickable_limit)})"
     found = await safe_evaluate(page, script, default=[])
-    if isinstance(found, list) and any(isinstance(p, list) and len(p) == 2 and p[1] == MOVING for p in found):
+    if isinstance(found, list) and any(isinstance(p, list) and len(p) >= 2 and p[1] == MOVING for p in found):
         log.debug("  clickable check: an element is still moving; checking again in %.1fs", MOVING_RECHECK_S)
         await asyncio.sleep(MOVING_RECHECK_S)
         found = await safe_evaluate(page, script, default=[])
     unavailable: dict[int, str] = {}
     blocked: dict[int, str] = {}
-    for index, pair in enumerate(found if isinstance(found, list) else []):
-        if isinstance(pair, list) and len(pair) == 2:
-            if pair[0]:
-                unavailable[index] = str(pair[0])
-            if pair[1] and pair[1] != MOVING:
-                blocked[index] = str(pair[1])
-    return unavailable, blocked
+    twins: dict[int, str] = {}
+    for index, entry in enumerate(found if isinstance(found, list) else []):
+        if isinstance(entry, list) and len(entry) >= 2:
+            if entry[0]:
+                unavailable[index] = str(entry[0])
+            if entry[1] and entry[1] != MOVING:
+                blocked[index] = str(entry[1])
+            if len(entry) >= 3 and entry[2]:
+                twins[index] = str(entry[2])
+    return unavailable, blocked, twins
 
 
 async def action_blocked(page: Any, action: Any) -> str:
@@ -1272,23 +1283,59 @@ JS_CLICKABLE = r"""
         return reason;
     };
 """
-# Per xpath: [unavailable reason, not-clickable reason]; the second only for the first `clickableCount` xpaths.
+# A hidden element's visible twin: many carts render a second, mobile-only 'Checkout' (display: none) beside the one
+# on screen, and observe() may point at the hidden copy. The twin has the same tag (or role) and the same text (or
+# aria-label). Only when exactly one such element is visible, and it is clickable, is it returned; else null.
+JS_TWIN = r"""
+    const twinXpath = el => {
+        const parts = [];
+        for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+            let i = 1;
+            for (let sib = n.previousElementSibling; sib; sib = sib.previousElementSibling) if (sib.tagName === n.tagName) i++;
+            parts.unshift(`${n.tagName.toLowerCase()}[${i}]`);
+        }
+        return '/' + parts.join('/');
+    };
+    const visibleTwin = el => {
+        const control = el.closest('button, a, [role="button"], [role="link"], input, select, textarea') || el;
+        const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const nameOf = c => norm(c.textContent || c.value || '') || norm(c.getAttribute('aria-label'));
+        const want = nameOf(control);
+        if (!want) return null;
+        const tag = control.tagName.toLowerCase(), role = control.getAttribute('role');
+        const query = role ? `${tag}, [role="${role}"]` : tag;
+        const shown = Array.from(control.ownerDocument.querySelectorAll(query)).filter(c => {
+            if (c === control || c.contains(control) || control.contains(c) || nameOf(c) !== want) return false;
+            const r = c.getBoundingClientRect();
+            return r.width >= 1 && r.height >= 1;
+        });
+        if (shown.length !== 1 || clickableReason(shown[0]) !== '') return null;
+        return twinXpath(shown[0]);
+    };
+"""
+# Per xpath: [unavailable reason, not-clickable reason, visible twin's xpath]; the second and third only for the
+# first `clickableCount` xpaths. A hidden element with one visible, clickable twin is not flagged: its twin is given.
 JS_ELEMENTS_CHECKED = (
     "((xpaths, clickableCount) => {"
     + JS_UNAVAILABLE
     + JS_CLICKABLE
+    + JS_TWIN
     + r"""
     return xpaths.map((xpath, i) => {
-        if (!xpath) return ['', ''];
+        if (!xpath) return ['', '', ''];
         let el = null;
         try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
-        catch (e) { return ['', '']; }
-        if (!el || el.nodeType !== 1) return ['', ''];
+        catch (e) { return ['', '', '']; }
+        if (!el || el.nodeType !== 1) return ['', '', ''];
         const control = el.closest('button, a, [role="button"], [role="option"], [role="radio"], input, select, label') || el;
         const unavailable = unavailableReason(control) || (control !== el ? unavailableReason(el) : '');
-        let blocked = '';
+        let blocked = '', twin = '';
         if (i < clickableCount) { try { blocked = clickableReason(el); } catch (e) { blocked = ''; } }
-        return [unavailable, blocked];
+        if (blocked === 'hidden') {
+            try { twin = visibleTwin(el) || ''; } catch (e) { twin = ''; }
+            if (twin) blocked = '';
+        }
+        return [unavailable, blocked, twin];
     });
 })"""
 )
