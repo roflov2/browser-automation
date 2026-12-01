@@ -302,7 +302,7 @@ def keep_loopback_off_proxy() -> None:
 async def open_session(config: NavigatorConfig) -> AsyncIterator[tuple[Any, Any, Any]]:
     """Launch local Chrome on the persistent profile and a Stagehand client on it. Yields (stagehand, page, llm).
 
-    `llm` is the session's `AzureLLM` when Azure OpenAI is configured (the decision and Step-0 calls go to it
+    `llm` is the session's `AzureLLM` when Azure OpenAI or Together AI is configured (the decision and Step-0 calls go to it
     directly, without Stagehand's accessibility snapshot), else None.
     """
     keep_loopback_off_proxy()
@@ -339,15 +339,22 @@ async def _close_quietly(resource: Any) -> None:
 
 
 async def _model_options(config: NavigatorConfig, stack: contextlib.AsyncExitStack) -> tuple[dict[str, Any], Any]:
-    """Stagehand's model arguments: the Azure OpenAI callback when AZURE_OPENAI_ENDPOINT is set, else a model name.
-    Also returns the `AzureLLM` itself (None without Azure), for the calls made outside Stagehand."""
-    azure = config.llm.azure
-    if azure is None:
-        return config.llm.stagehand_kwargs, None
-    from checkout_navigator.engine.azure_llm import open_azure_llm  # noqa: PLC0415 - optional extras
+    """Stagehand's model arguments: the Azure OpenAI callback when AZURE_OPENAI_ENDPOINT is set, else the Together AI
+    callback when TOGETHER_API_KEY is set, else a model name. Also returns the callback itself (an `AzureLLM`, or None
+    without one), for the calls made outside Stagehand."""
+    azure, together = config.llm.azure, config.llm.together
+    if azure is not None:
+        from checkout_navigator.engine.azure_llm import open_azure_llm  # noqa: PLC0415 - optional extras
 
-    llm = await stack.enter_async_context(open_azure_llm(azure))
-    log.info("Model: Azure OpenAI deployment %s", azure.deployment)
+        llm = await stack.enter_async_context(open_azure_llm(azure))
+        log.info("Model: Azure OpenAI deployment %s", azure.deployment)
+    elif together is not None:
+        from checkout_navigator.engine.together_llm import open_together_llm  # noqa: PLC0415 - optional extras
+
+        llm = await stack.enter_async_context(open_together_llm(together))
+        log.info("Model: Together AI %s", together.model)
+    else:
+        return config.llm.stagehand_kwargs, None
     # AzureLLM returns plain dicts shaped like Stagehand's result TypedDicts; Stagehand validates them.
     return {"model": cast(LLMGenerateCallback, llm)}, llm
 
@@ -1235,9 +1242,7 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
         log.debug("  hidden copies with a visible twin: %s", "; ".join(
             f"[{i}] {_short_description(actions[i])!r} -> {x}" for i, x in sorted(twins.items()) if i < len(actions)
         ))  # fmt: skip
-    observed = Observation(
-        actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked, twins=twins
-    )
+    observed = Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked, twins=twins)
     log.debug("  observed elements:\n%s", observed.describe())  # the only record of what the model was offered
     return observed
 

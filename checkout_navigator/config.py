@@ -23,6 +23,7 @@ DEFAULT_MODEL = "google/gemini-3.8-flash"
 DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
 DEFAULT_AZURE_TPM = 150_000  # the deployment's rate limit (tokens per minute)
 DEFAULT_AZURE_RPM = 900  # the deployment's rate limit (requests per minute)
+DEFAULT_TOGETHER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast"
 LLM_TIMEOUT_MS = 90_000  # Stagehand timeouts are in milliseconds
 
 # Placeholder shopper typed into contact / passenger / guest forms. The email is a real-looking mailbox on a
@@ -107,11 +108,34 @@ class AzureConfig:
 
 
 @dataclass(frozen=True)
+class TogetherConfig:
+    """Together AI, with an API key. Setting it replaces the model name below (Azure wins if both are set)."""
+
+    api_key: str
+    model: str = DEFAULT_TOGETHER_MODEL
+
+
+@dataclass(frozen=True)
 class LLMConfig:
     model: str = DEFAULT_MODEL
     api_key: str | None = None
     timeout_ms: int = LLM_TIMEOUT_MS
     azure: AzureConfig | None = None  # when set, every model call goes to the Azure deployment instead
+    together: TogetherConfig | None = None  # when set (and Azure is not), every model call goes to Together AI
+
+    @property
+    def callback(self) -> AzureConfig | TogetherConfig | None:
+        """The provider reached through Stagehand's LLM callback, if any: Azure first, then Together."""
+        return self.azure or self.together
+
+    @property
+    def description(self) -> str:
+        """The model, as the run log names it."""
+        if self.azure:
+            return f"Azure deployment {self.azure.deployment} ({self.azure.endpoint})"
+        if self.together:
+            return f"Together AI {self.together.model}"
+        return self.model
 
     @property
     def stagehand_kwargs(self) -> dict[str, Any]:
@@ -225,7 +249,15 @@ def load_config(**overrides: Any) -> NavigatorConfig:
         if endpoint
         else None
     )
-    llm = LLMConfig(model=model or DEFAULT_MODEL, api_key=api_key, azure=azure)
+    together_key = _env("TOGETHER_API_KEY")
+    together = (
+        TogetherConfig(
+            api_key=together_key, model=_env("TOGETHER_MODEL", DEFAULT_TOGETHER_MODEL) or DEFAULT_TOGETHER_MODEL
+        )
+        if together_key and azure is None
+        else None
+    )
+    llm = LLMConfig(model=model or DEFAULT_MODEL, api_key=api_key, azure=azure, together=together)
 
     chrome = _env("CHROME_PATH")
     browser = BrowserConfig(

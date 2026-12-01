@@ -59,13 +59,12 @@ async def main_async(args: argparse.Namespace, screenshot_dir: Path | None = Non
         user_data_dir=args.profile_dir,
         clear_site_data=False if args.keep_site_data else None,
     )
-    if config.llm.azure is None and not config.llm.api_key:
+    if config.llm.callback is None and not config.llm.api_key:
         log.warning(
             "No model API key found (MODEL_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY / ANTHROPIC_API_KEY); "
             "Stagehand will rely on its own environment lookup"
         )
-    llm = config.llm
-    model = f"Azure deployment {llm.azure.deployment} ({llm.azure.endpoint})" if llm.azure else llm.model
+    model = config.llm.description
     log.info("Run: %s", url)
     log.info(
         "  model %s | max steps %d | %s", model, config.max_steps, "headless" if config.browser.headless else "headed"
@@ -92,7 +91,7 @@ def error_result(url: str, error: BaseException) -> dict[str, Any]:
 
 
 async def token_usage(stagehand: Any, llm: Any = None) -> dict[str, int] | None:
-    """The model tokens the session spent. With Azure, `AzureLLM`'s own count, which also covers the calls made
+    """The model tokens the session spent. With Azure or Together, `AzureLLM`'s own count, which also covers the calls made
     outside Stagehand (decisions, Step 0); otherwise what Stagehand counted across its act, extract and observe."""
     if llm is not None:
         return {
