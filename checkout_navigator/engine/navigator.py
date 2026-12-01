@@ -52,9 +52,11 @@ from checkout_navigator.engine.cdp_guard import (
 )
 from checkout_navigator.engine.classifier import (
     CLICK_VERB,
+    NO_TYPED_TEXT,
     QUOTED_LABEL,
     TYPE_VERB,
     NextAction,
+    address_part_refusal,
     canonical_placeholders,
     determine_next_step,
     is_at_checkout,
@@ -222,6 +224,18 @@ def refuse_closing_cart_panel(instruction: str, target: Any, observed: Observati
         raise SelfExplainedRefusal(f"the cart panel has a '{label}' button: click that instead of closing the panel")
 
 
+def refuse_bad_typing(instruction: str, target: Any, observed: Observation | None) -> None:
+    """A typing step must say what it types: without a placeholder or quoted text, cdp_act's observe() would make
+    the text up (it typed a field's own label, 'Suburb', into it). And on a page with an address lookup, the
+    suburb, state and postcode are never typed by hand: the lookup's suggestion fills them."""
+    if not TYPE_VERB.search(instruction):
+        return
+    if typed_text(instruction) is None:
+        raise SelfExplainedRefusal(NO_TYPED_TEXT)
+    if observed is not None and (message := address_part_refusal(instruction, target, observed.dom)) is not None:
+        raise SelfExplainedRefusal(message)
+
+
 async def do_step(
     stagehand: Any, page: Any, decision: NextAction, context: dict[str, Any], observed: Observation | None = None
 ) -> bool:
@@ -233,6 +247,7 @@ async def do_step(
     if unknown := unknown_placeholders(instruction, persona):
         # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
         raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
+    refuse_bad_typing(instruction, decision.target, observed)
     instruction = canonical_placeholders(instruction, persona)  # %EMAIL% -> %email%: Stagehand matches exact case
     variables = persona_variables(instruction, persona)
     action = decision.target
