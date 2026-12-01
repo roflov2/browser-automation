@@ -31,6 +31,7 @@ from checkout_navigator.engine.archetype import (
 )
 from checkout_navigator.engine.cdp_guard import (
     BROWSER_ERRORS,
+    DESCRIBE_LIMIT,
     ActionRefused,
     CheckoutReachedInterrupt,
     LoginWallBlocked,
@@ -171,9 +172,63 @@ def typing_action(instruction: str, target: Any) -> Any:
     return None
 
 
-async def do_step(stagehand: Any, page: Any, decision: NextAction, context: dict[str, Any]) -> bool:
-    """Run the model's one safety-checked action. True if it did something."""
+# Closing a popup: the instruction or the chosen element names a close / dismiss control or the x sign.
+CLOSES = re.compile(r"^\W*(?:close|dismiss)\b|\bclose\b|\bdismiss\b|[×✕✖]", re.IGNORECASE)
+CART_PANEL_BUTTON = re.compile(r"^(?:checkout|check out|view cart|review cart|view bag|go to cart)$", re.IGNORECASE)
+# An observed element's description that starts with such a label ("Checkout button in the cart drawer").
+CART_PANEL_DESCRIPTION = re.compile(
+    r"^\W*(?:the\s+)?['\"‘“]?(?:checkout|check out|view cart|review cart|view bag|go to cart)\b",
+    re.IGNORECASE,
+)
+NOT_IN_PANEL = re.compile(r"\bheader\b|\bnavigation\b|\bnav\b|\bmenu\b|\bicon\b", re.IGNORECASE)
+
+
+def _closes_something(instruction: str, target: Any) -> bool:
+    description = str(getattr(target, "description", "") or "") if target is not None else ""
+    if not (CLICK_VERB.search(instruction) or re.match(r"^\W*(?:close|dismiss)\b", instruction, re.IGNORECASE)):
+        return False
+    return bool(CLOSES.search(instruction) or CLOSES.search(description))
+
+
+def cart_panel_checkout(observed: Observation | None) -> str | None:
+    """The label of a clickable 'Checkout' / 'View cart' / 'Review cart' / 'View bag' / 'Go to cart' button in an open
+    panel: a scanned control inside a dialog, or an observed element described as one that the clickable check did
+    not flag (so it is not under the popup). None if there is none."""
+    if observed is None:
+        return None
+    for control in observed.controls:
+        if not isinstance(control, dict) or not control.get("in_dialog") or control.get("disabled"):
+            continue
+        if not (control.get("tag") in ("a", "button") or control.get("role") in ("button", "link")):
+            continue
+        text = " ".join(str(control.get("text") or control.get("label") or "").split())
+        if CART_PANEL_BUTTON.match(text):
+            return text
+    for index, action in enumerate(observed.actions[:DESCRIBE_LIMIT]):
+        description = " ".join(str(getattr(action, "description", "") or "").split())
+        if index in observed.blocked or index in observed.unavailable or NOT_IN_PANEL.search(description):
+            continue
+        if (found := CART_PANEL_DESCRIPTION.match(description)) is not None:
+            return found.group(0).strip(" '\"‘“")
+    return None
+
+
+def refuse_closing_cart_panel(instruction: str, target: Any, observed: Observation | None) -> None:
+    """After 'Add to cart' a cart drawer opens with a 'Checkout' button: closing it (or a popup over it) first only
+    costs steps. Refused only when such a button is there and clickable."""
+    if not _closes_something(instruction, target):
+        return
+    if (label := cart_panel_checkout(observed)) is not None:
+        raise SelfExplainedRefusal(f"the cart panel has a '{label}' button: click that instead of closing the panel")
+
+
+async def do_step(
+    stagehand: Any, page: Any, decision: NextAction, context: dict[str, Any], observed: Observation | None = None
+) -> bool:
+    """Run the model's one safety-checked action. True if it did something. `observed` is the observation the
+    decision was made from (its DOM scan and clickable checks feed the refusals below)."""
     instruction = decision.instruction or "Click the primary button that continues to the next step"
+    refuse_closing_cart_panel(instruction, decision.target, observed)
     persona: dict[str, str] = context.get("persona") or {}
     if unknown := unknown_placeholders(instruction, persona):
         # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
@@ -315,7 +370,7 @@ async def _act(
     hints: dict[str, Any] = context.get("hints") or {}
     url_before = elements.url
     try:
-        done = await do_step(stagehand, page, decision, context)
+        done = await do_step(stagehand, page, decision, context, elements)
         if await _url(page) != url_before:
             await _arrive(page, hints, bool(context.get("headless")))  # a navigation: SSO, queue, hydration
     except CheckoutReachedInterrupt as brake:
