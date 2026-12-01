@@ -126,7 +126,7 @@ def test_clickability_in_a_real_page(tmp_path: Path) -> None:
         after = await page.evaluate("[window.scrollX, window.scrollY]")
         return found, before, after
 
-    (_, blocked), before, after = on_page(PAGE, tmp_path, check)
+    (_, blocked, _), before, after = on_page(PAGE, tmp_path, check)
     by_id = {IDS[index]: reason for index, reason in blocked.items()}
     assert by_id == {
         "s4": "off-screen",

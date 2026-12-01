@@ -248,6 +248,19 @@ def popup_target(instruction: str, observed: Observation | None) -> Action | Non
                   method="click", arguments=[])  # fmt: skip
 
 
+def on_visible_twin(action: Any, observed: Observation | None) -> Any:
+    """The observed action, moved to its visible twin when it points at a hidden copy of a button (a cart's mobile-only
+    'Checkout' with display: none beside the one on screen). Description and method are kept; cdp_act still runs the
+    payment brake on the redirected action."""
+    if action is None or observed is None or not observed.twins or not hasattr(action, "model_copy"):
+        return action
+    index = next((i for i, a in enumerate(observed.actions) if a is action), None)
+    if index is None or index not in observed.twins:
+        return action
+    log.info("  %r is a hidden copy; acting on its visible twin", str(getattr(action, "description", ""))[:60])
+    return action.model_copy(update={"selector": f"xpath={observed.twins[index]}"})
+
+
 def refuse_bad_typing(instruction: str, target: Any, observed: Observation | None) -> None:
     """A typing step must say what it types: without a placeholder or quoted text, cdp_act's observe() would make
     the text up (it typed a field's own label, 'Suburb', into it). And on a page with an address lookup, the
@@ -283,6 +296,7 @@ async def do_step(
         action = None
     elif action is None:
         action = popup_target(instruction, observed)  # a panel button the observe() list did not include
+    action = on_visible_twin(action, observed)
     outcome = await cdp_act(
         stagehand, page, instruction,
         action=action, variables=variables or None, hints=context.get("hints") or {},
