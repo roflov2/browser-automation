@@ -42,6 +42,7 @@ from checkout_navigator.engine.cdp_guard import (
     LoginWallBlocked,
     Observation,
     SelfExplainedRefusal,
+    TargetDisabled,
     UnknownPlaceholder,
     address_controls,
     browser_close_cause,
@@ -68,7 +69,9 @@ from checkout_navigator.engine.classifier import (
     canonical_placeholders,
     described_cart_button,
     determine_next_step,
+    form_blockers,
     is_at_checkout,
+    is_cart_panel,
     persona_variables,
     target_matches_instruction,
     typed_text,
@@ -303,12 +306,26 @@ async def do_step(
         # 'Close' button' named a hidden 'Similar products' panel's x, off-screen, while the bag drawer's x was open.
         action = popup_target(instruction, observed) or action
     action = on_visible_twin(action, observed)
-    outcome = await cdp_act(
-        stagehand, page, instruction,
-        action=action, variables=variables or None, hints=context.get("hints") or {},
-        timeout_ms=int(context.get("llm_timeout_ms") or 90_000),
-    )  # fmt: skip
+    try:
+        outcome = await cdp_act(
+            stagehand, page, instruction,
+            action=action, variables=variables or None, hints=context.get("hints") or {},
+            timeout_ms=int(context.get("llm_timeout_ms") or 90_000),
+        )  # fmt: skip
+    except TargetDisabled as disabled:
+        raise SelfExplainedRefusal(disabled_message(disabled.name, observed, context)) from disabled
     return outcome.success
+
+
+def disabled_message(name: str, observed: Observation | None, context: dict[str, Any]) -> str:
+    """Why a disabled button cannot be pressed yet: what the form still needs, as far as the scan can tell."""
+    blockers = form_blockers(observed.dom if observed else {}, bool(context.get("address_pending")))
+    if blockers:
+        return f"'{name}' is disabled until the form is finished: {'; '.join(blockers)}. Fix those first"
+    return (
+        f"'{name}' is disabled: a required field or choice is still unfinished. Scroll to find it, or check the "
+        "fields already filled"
+    )
 
 
 # A click meant to open another page: a product card, tile or link. Clicks meant to stay on the page (option
@@ -400,6 +417,58 @@ def cart_badge(dom: dict[str, Any]) -> tuple[int, str] | None:
     return None
 
 
+NO_EFFECT_NOTE = re.compile(r"-> (?:no effect|no visible effect)")
+
+
+def click_key(decision: NextAction | None) -> str:
+    """What a click step presses, for counting repeats: its target's xpath, else the labels it quotes, else the
+    instruction itself. '' for any other step."""
+    if decision is None or not CLICK_VERB.search(decision.instruction or ""):
+        return ""
+    selector = str(getattr(decision.target, "selector", "") or "") if decision.target is not None else ""
+    if selector:
+        return selector
+    instruction = decision.instruction or ""
+    labels = QUOTED_LABEL.findall(instruction)
+    return "|".join(" ".join(label.lower().split()) for label in labels) or " ".join(instruction.lower().split())
+
+
+@dataclass
+class RepeatGuard:
+    """A click that changed nothing `limit` times on one page is not pressed again until something else changes the
+    page: the press cannot work, and repeating it only spends the step budget (JB clicked 'Continue to shipping' five
+    times past a postcode error)."""
+
+    limit: int = 2
+    url: str = ""
+    misses: dict[str, int] = field(default_factory=dict)
+
+    def refused(self, url: str, decision: NextAction | None) -> bool:
+        key = click_key(decision)
+        return bool(key) and url == self.url and self.misses.get(key, 0) >= self.limit
+
+    def record(self, url: str, decision: NextAction | None, history_line: str) -> None:
+        """After a step on `url`: count a click that changed nothing; any step that changed the page clears the
+        other clicks' counts (the form is not what it was)."""
+        if url != self.url:
+            self.url, self.misses = url, {}
+        key = click_key(decision)
+        if NO_EFFECT_NOTE.search(history_line):
+            if key:
+                self.misses[key] = self.misses.get(key, 0) + 1
+        elif "-> ok" in history_line:
+            self.misses = {k: v for k, v in self.misses.items() if k == key}
+
+
+def repeat_message(decision: NextAction, observed: Observation, context: dict[str, Any], limit: int) -> str:
+    """The refusal for a click pressed `limit` times on this page with no effect, naming what blocks the form."""
+    blockers = form_blockers(observed.dom, bool(context.get("address_pending")))
+    line = f"it was pressed {limit} times on this page with no effect; don't press it again"
+    if blockers:
+        return f"{line}. The form is not finished: {'; '.join(blockers)}. Fix those first"
+    return f"{line}. Choose a different element, or scroll to find what the page still needs"
+
+
 async def _step_zero(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> EntryClassification:
     """Classify the landing page and bind its strategy into `context` for the rest of the run."""
     await snapshot(page, context, "step-00_landing")
@@ -430,6 +499,12 @@ async def _act(
     the terminal status dictionary if the run must end here, else None."""
     hints: dict[str, Any] = context.get("hints") or {}
     url_before = elements.url
+    repeats: RepeatGuard = context.setdefault("repeats", RepeatGuard())
+    if repeats.refused(url_before, decision):
+        message = repeat_message(decision, elements, context, repeats.limit)
+        log.info("  Refused: %s", message)
+        history.append(f"step {step}: {decision.instruction} refused: {message}")
+        return None
     try:
         done = await do_step(stagehand, page, decision, context, elements)
         if await _url(page) != url_before:
@@ -462,6 +537,7 @@ async def _act(
     after = await scan_dom(page) if done and url_after == url_before else {}
     note = _outcome_note(done, elements, after, url_after, decision)
     history.append(f"step {step}: {decision.instruction} -> {note}")
+    repeats.record(url_before, decision, history[-1])
     return None
 
 
@@ -504,18 +580,23 @@ class Stagnation:
         if "-> ok" in history_line and "did not open" not in history_line:
             self.count = 0
 
-    def message(self, observed: Observation | None = None) -> str:
-        """What to do instead, from the current observation: the first element that is not flagged, else a neutral
-        line. A popup is named only when the DOM scan sees one."""
+    def message(self, observed: Observation | None = None, context: dict[str, Any] | None = None) -> str:
+        """What to do instead, from the page's state: with a popup open, its own buttons; with a form that has
+        errors or empty fields, those fields; otherwise the first element that is not flagged, or a scroll."""
         line = f"{self.count} actions in a row changed nothing on this page."
+        dom = observed.dom if observed is not None else {}
+        if dom.get("overlay"):
+            text = " ".join(str(dom.get("overlay_text") or "").split())[:40]
+            shown = f" ('{text}')" if text else ""
+            if observed is not None and is_cart_panel(observed):
+                return f"{line} A cart panel is open{shown}: click its Checkout / View cart button."
+            return f"{line} A popup is open{shown}: close it with its own close button first."
+        blockers = form_blockers(dom, bool((context or {}).get("address_pending")))
+        if blockers:
+            return f"{line} The form is not finished: {'; '.join(blockers)}. Fix those before pressing a submit button."
         if (usable := first_unflagged(observed)) is not None:
-            line += f" Try '{usable}' instead."
-        else:
-            line += " Choose a different element, a visible product card or the site search."
-        if observed is not None and observed.dom.get("overlay"):
-            text = " ".join(str(observed.dom.get("overlay_text") or "").split())[:40]
-            line += f" A popup is open ('{text}')." if text else " A popup is open."
-        return line
+            return f"{line} Try '{usable}' instead."
+        return f"{line} Scroll, or choose a different element, a visible product card or the site search."
 
 
 STAGNATION_HINT = re.compile(r"^step \d+: \d+ actions in a row changed nothing on this page\.")
@@ -557,7 +638,7 @@ async def _recover(
     """The page did not change since the last step. True: scrolled to recover, observe again. False: capped, so the
     model is told and decides from the observation it already has (scrolling again would only buy another observe)."""
     if not stagnation.should_scroll(url):
-        note_stagnation(history, f"step {step}: {stagnation.message(observed)}")
+        note_stagnation(history, f"step {step}: {stagnation.message(observed, context)}")
         return False
     history.append(f"step {step}: no visible change after the last action; scrolled to recover")
     await snapshot(page, context, f"step-{step + 1:02d}_no-change")

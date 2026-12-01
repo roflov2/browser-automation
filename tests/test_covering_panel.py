@@ -101,8 +101,15 @@ def test_the_stagnation_hint_names_the_first_usable_element() -> None:
     assert first_unflagged(Observation(actions=[action(0, "x")], blocked={0: COVERED})) is None
     popup = Observation(dom={"overlay": True, "overlay_text": "Seen it cheaper?"})
     assert guard.message(popup) == (
-        "3 actions in a row changed nothing on this page. Choose a different element, a visible product card or the "
-        "site search. A popup is open ('Seen it cheaper?')."
+        "3 actions in a row changed nothing on this page. A popup is open ('Seen it cheaper?'): close it with its own "
+        "close button first."
+    )
+    cart = Observation(dom={"overlay": True, "overlay_text": "Added to bag", "popup_controls": [{"text": "Checkout"}]})
+    assert "click its Checkout / View cart button" in guard.message(cart)
+    form = Observation(dom={"controls": [{"tag": "input", "label": "Postcode", "error": "Enter a valid postcode"}]})
+    assert guard.message(form) == (
+        "3 actions in a row changed nothing on this page. The form is not finished: field errors: 'Postcode' — "
+        '"Enter a valid postcode". Fix those before pressing a submit button.'
     )
     assert "popup" not in guard.message(Observation()).lower()
 

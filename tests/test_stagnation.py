@@ -27,7 +27,7 @@ def test_the_failed_runs_sequence_scrolls_twice_then_stops() -> None:
         scrolled.append(guard.should_scroll(HOME))
     assert scrolled == [True, True, False, False]
     assert guard.message() == (
-        "4 actions in a row changed nothing on this page. Choose a different element, a visible product card or the "
+        "4 actions in a row changed nothing on this page. Scroll, or choose a different element, a visible product card or the "
         "site search."
     )
 

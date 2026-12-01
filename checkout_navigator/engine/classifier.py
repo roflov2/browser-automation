@@ -209,7 +209,9 @@ DECISION_PROMPT = (
     "'off-screen in a carousel' may you click that carousel's next arrow, and only when the arrow is in the observed "
     "list; otherwise choose a visible item. Never click an element that is not in the observed list. "
     "Fill required fields one at a time; a disabled "
-    "Continue button usually means a required field or choice is still empty.\n"
+    "Continue button usually means a required field or choice is still empty. If a field shows an error (listed "
+    "first under 'Field errors'), fix that field before clicking any submit button: pressing the button again will "
+    "not get past the error.\n"
     "ADDRESS: an address lookup (an Address / Address finder / 'Start typing your address' field, often with a "
     "search icon) comes FIRST, before suburb, state or postcode: type %address% into it, then on the next step click "
     "the first matching suggestion; the field is not set until a suggestion is chosen. Never type suburb, "
@@ -558,13 +560,22 @@ def _unavailable_line(controls: Sequence[dict[str, Any]], choose_options: bool) 
     return f"- Unavailable (greyed out / crossed out / sold out; never choose): {'; '.join(names[:10])}{more}"
 
 
-def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: str = "") -> str:
-    """What the DOM scan knows and the observed descriptions do not: required fields still empty, fields already
-    filled, option groups with nothing chosen yet (on a product page, or while a submit button is disabled),
-    disabled and available submit buttons, current selections and what is inside an open dialog. One line per
-    non-empty category."""
-    persona = persona or {}
-    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+ADDRESS_PENDING = "Address lookup not finished: pick a suggestion under the address field (or confirm the address)"
+
+
+@dataclass(frozen=True)
+class FormGaps:
+    """What keeps the page's form from going on: field errors, empty required fields, empty fields while a form
+    button is disabled, and the disabled buttons themselves."""
+
+    errors: list[dict[str, Any]]
+    empty_required: list[dict[str, Any]]
+    empty_fields: list[dict[str, Any]]
+    disabled_buttons: list[dict[str, Any]]
+
+
+def form_gaps(controls: Sequence[dict[str, Any]]) -> FormGaps:
+    errors = [c for c in controls if str(c.get("error") or "").strip() and not c.get("disabled")]
     empty_required = [
         c for c in controls
         if c.get("required") and not c.get("disabled")
@@ -582,6 +593,63 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: 
         not NOT_FORM_BUTTON.search(f"{_control_name(c)} {c.get('label') or ''}") for c in disabled_buttons
     )
     empty_fields = [c for c in controls if form_blocked and _is_empty_text_field(c) and c not in empty_required]
+    return FormGaps(errors, empty_required, empty_fields, disabled_buttons)
+
+
+def _error_lines(errors: Sequence[dict[str, Any]], limit: int = 4) -> str:
+    """"'Postcode' — "Enter a valid postal code for New South Wales"; 'Email' — invalid"."""
+    parts = []
+    for control in errors:
+        error = " ".join(str(control.get("error") or "").split())[:80]
+        part = f"'{_field_name(control)}' — " + ("invalid" if error == "invalid" else f'"{error}"')
+        if part not in parts:
+            parts.append(part)
+    more = f" (+{len(parts) - limit} more)" if len(parts) > limit else ""
+    return "; ".join(parts[:limit]) + more
+
+
+def form_blockers(dom: dict[str, Any], address_pending: bool = False) -> list[str]:
+    """What must be fixed before a submit button can work, most important first: field errors, an unfinished
+    address lookup, required fields still empty, and empty fields while a form button is disabled. [] if nothing
+    is known to block the form."""
+    gaps = form_gaps([c for c in dom.get("controls") or [] if isinstance(c, dict)])
+    blockers = []
+    if gaps.errors:
+        blockers.append(f"field errors: {_error_lines(gaps.errors)}")
+    if address_pending:
+        blockers.append("the address lookup is not finished (pick its suggestion)")
+    if gaps.empty_required:
+        blockers.append(f"required but empty: {_names(gaps.empty_required, 6)}")
+    if gaps.empty_fields:
+        blockers.append(f"empty fields: {_names(gaps.empty_fields, 6)}")
+    return blockers
+
+
+def _gap_lines(gaps: FormGaps, address_pending: bool) -> list[str]:
+    """The form state's first lines: what keeps the form from going on, field errors first."""
+    lines = []
+    if gaps.errors:
+        lines.append(f"- Field errors (fix these before any submit button): {_error_lines(gaps.errors)}")
+    if address_pending:
+        lines.append(f"- {ADDRESS_PENDING}")
+    if gaps.empty_required:
+        lines.append(f"- Required but still empty: {_names(gaps.empty_required, 8)}")
+    if gaps.empty_fields:
+        lines.append(f"- Empty fields (a disabled button below likely needs them): {_names(gaps.empty_fields, 8)}")
+    return lines
+
+
+def form_state(
+    dom: dict[str, Any], persona: dict[str, str] | None = None, url: str = "", address_pending: bool = False
+) -> str:
+    """What the DOM scan knows and the observed descriptions do not: field errors first, an unfinished address
+    lookup, required fields still empty, fields already filled, option groups with nothing chosen yet (on a product
+    page, or while a submit button is disabled), disabled and available submit buttons, current selections and what
+    is inside an open dialog. One line per non-empty category."""
+    persona = persona or {}
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    gaps = form_gaps(controls)
+    empty_required, disabled_buttons = gaps.empty_required, gaps.disabled_buttons
     # The options of an open suggestion / autocomplete list (outside a dialog): something to pick, not a selection.
     # The highlighted one carries aria-selected, so it must not read as 'Already selected'.
     suggestions = [c for c in controls if c.get("role") == "option" and not c.get("in_dialog") and _can_choose(c)]
@@ -601,11 +669,7 @@ def form_state(dom: dict[str, Any], persona: dict[str, str] | None = None, url: 
     prompting = [c for c in controls if _shows_prompt(c) and c not in empty_required]
     in_dialog = [c for c in controls if c.get("in_dialog")]
     submits = [c for c in controls if _is_button(c) and not c.get("disabled") and SUBMIT_TEXT.search(_control_name(c))]
-    lines = []
-    if empty_required:
-        lines.append(f"- Required but still empty: {_names(empty_required, 8)}")
-    if empty_fields:
-        lines.append(f"- Empty fields (a disabled button below likely needs them): {_names(empty_fields, 8)}")
+    lines = _gap_lines(gaps, address_pending)
     if suggestions:
         lines.append(f"- Open suggestions (pick one to set the field): {_names(suggestions, 3)}")
     if prompting:
@@ -745,7 +809,9 @@ def _decision_prompt(observed: Observation, history: Sequence[str], context: dic
         url=observed.url,
         headings="; ".join(observed.dom.get("headings") or []) or "(none)",
         overlay=overlay_line(observed.dom, cart_panel=is_cart_panel(observed)),
-        form_state=form_state(observed.dom, context.get("persona") or {}, observed.url),
+        form_state=form_state(
+            observed.dom, context.get("persona") or {}, observed.url, bool(context.get("address_pending"))
+        ),
         panel=f"{panel}\n" if panel else "",
         elements=observed.describe(),
         history="\n".join(f"- {h}" for h in history[-6:]) or "(none yet)",
