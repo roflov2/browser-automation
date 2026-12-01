@@ -1056,6 +1056,53 @@ def compute_dom_hash(observed: Observation | list[Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Address lookups: the suggestion to pick and the 'Use this address' confirmation (no model call)
+# ---------------------------------------------------------------------------
+# `suggestions`: visible suggestion items of an open address list (role=option, a listbox's items, Google's
+# .pac-item, an element whose class says suggestion) whose text contains `street` (case-insensitive), innermost
+# first in page order, up to 5. `confirm`: a visible button or link reading 'Use this address' / 'Yes, use this
+# address' / 'Use suggested address' / 'Confirm address'. Each comes with an absolute xpath for acting on it.
+CONFIRM_ADDRESS = re.compile(
+    r"^(?:yes,?\s*)?use this address$|^use (?:the )?suggested address$|^confirm (?:the )?address$", re.IGNORECASE
+)
+JS_ADDRESS_CONTROLS = r"""((street, confirmPattern) => {
+    const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+    const vis = el => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05; };
+    const xpathOf = el => {
+        const parts = [];
+        for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+            let i = 1;
+            for (let sib = n.previousElementSibling; sib; sib = sib.previousElementSibling) if (sib.tagName === n.tagName) i++;
+            parts.unshift(`${n.tagName.toLowerCase()}[${i}]`);
+        }
+        return '/' + parts.join('/');
+    };
+    const ITEMS = '[role="option"], [role="listbox"] li, .pac-item, [class*="suggestion" i]';
+    const want = String(street || '').toLowerCase();
+    const items = Array.from(document.querySelectorAll(ITEMS)).filter(vis);
+    const leaves = items.filter(el => !items.some(other => other !== el && el.contains(other)));
+    const suggestions = want ? leaves.filter(el => clean(el.innerText).toLowerCase().includes(want)).slice(0, 5)
+        .map(el => ({ text: clean(el.innerText).slice(0, 80), xpath: xpathOf(el) })) : [];
+    const CONFIRM = new RegExp(confirmPattern, 'i');
+    const button = Array.from(document.querySelectorAll('button, [role="button"], a[href], input[type="submit"], input[type="button"]'))
+        .find(el => vis(el) && !el.disabled && CONFIRM.test(clean(el.innerText || el.value || el.getAttribute('aria-label'))));
+    const confirm = button ? { text: clean(button.innerText || button.value || button.getAttribute('aria-label')).slice(0, 60),
+                               xpath: xpathOf(button) } : null;
+    return { suggestions, confirm };
+})"""
+
+
+async def address_controls(page: Any, street: str = "") -> dict[str, Any]:
+    """`JS_ADDRESS_CONTROLS` on the page: {'suggestions': [{text, xpath}...], 'confirm': {text, xpath} | None}."""
+    script = f"{JS_ADDRESS_CONTROLS}({json.dumps(street)}, {json.dumps(CONFIRM_ADDRESS.pattern)})"
+    found = await safe_evaluate(page, script, default={})
+    if not isinstance(found, dict):
+        return {"suggestions": [], "confirm": None}
+    return {"suggestions": list(found.get("suggestions") or []), "confirm": found.get("confirm") or None}
+
+
+# ---------------------------------------------------------------------------
 # Acting
 # ---------------------------------------------------------------------------
 JS_ELEMENT_TEXT = r"""(xpath => {

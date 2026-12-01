@@ -18,9 +18,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from stagehand import Action
 
 from checkout_navigator.config import SYSTEM_PROMPT
 from checkout_navigator.engine.archetype import (
@@ -38,6 +41,7 @@ from checkout_navigator.engine.cdp_guard import (
     Observation,
     SelfExplainedRefusal,
     UnknownPlaceholder,
+    address_controls,
     cdp_act,
     cdp_observe,
     clear_site_data,
@@ -470,6 +474,129 @@ async def _recover(
     return True
 
 
+# Words before the street name in an address's first part: '1 Jeffcott Place', 'Unit 3/12 Smith St'.
+UNIT_WORDS = frozenset({"unit", "u", "apt", "apartment", "flat", "suite", "level", "lvl", "shop", "lot", "villa"})
+ADDRESS_TOKEN = re.compile(r"[A-Za-z0-9/'-]+")
+SUGGESTION_WAIT_S = 2.0
+SUGGESTION_POLL_S = 0.25
+NO_SUGGESTION = "No address suggestion appeared; check the address field and the 'Is this address correct?' prompt"
+
+
+def street_word(address: str) -> str:
+    """The first word of the street name, which every suggestion for the address shows: '1 Jeffcott Place, Latham
+    ACT 2615' -> 'Jeffcott'; 'Unit 3/12 Smith St, ...' -> 'Smith'. '' if there is none."""
+    for part in address.split(","):  # 'Level 2, 10 Queen St': the street is in the second part
+        for token in ADDRESS_TOKEN.findall(part):
+            if any(ch.isdigit() for ch in token) or token.lower().strip("'-") in UNIT_WORDS or len(token) < 2:
+                continue
+            return str(token)
+    return ""
+
+
+def typed_address(decision: NextAction | None) -> bool:
+    """True for a step that typed the %address% placeholder."""
+    return (
+        decision is not None
+        and bool(TYPE_VERB.search(decision.instruction or ""))
+        and (typed_text(decision.instruction) or "").lower() == "%address%"
+    )
+
+
+@dataclass
+class AddressFollowUp:
+    """What the ADDRESS rule asks for, done without a decision call: pick the lookup's suggestion right after
+    %address% is typed, and click 'Yes, use this address' when the site asks. Each at most `limit` times per page,
+    so a suggestion list that keeps reopening cannot take over the run."""
+
+    limit: int = 2
+    street: str = ""  # set after %address% was typed and a matching suggestion showed: pick it next step
+    counts: dict[tuple[str, str], int] = field(default_factory=dict)
+
+    def allow(self, kind: str, url: str) -> bool:
+        key = (kind, url)
+        if self.counts.get(key, 0) >= self.limit:
+            return False
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return True
+
+
+async def wait_for_suggestion(page: Any, street: str) -> bool:
+    """Up to SUGGESTION_WAIT_S for an address suggestion containing `street` to show."""
+    deadline = time.monotonic() + SUGGESTION_WAIT_S
+    while True:
+        if (await address_controls(page, street))["suggestions"]:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(SUGGESTION_POLL_S)
+
+
+async def _after_typing_address(
+    page: Any, step: int, decision: NextAction, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> None:
+    """After a step typed %address% successfully: line up its suggestion for the next step, or say none came."""
+    if not typed_address(decision) or not history or not history[-1].startswith(f"step {step}:"):
+        return
+    if "-> ok" not in history[-1]:
+        return
+    street = street_word(str((context.get("persona") or {}).get("address") or ""))
+    if street and await wait_for_suggestion(page, street):
+        follow.street = street
+    else:
+        history.append(f"step {step}: {NO_SUGGESTION}")
+
+
+async def _address_step(
+    stagehand: Any,
+    page: Any,
+    step: int,
+    context: dict[str, Any],
+    entry: EntryClassification,
+    follow: AddressFollowUp,
+    history: list[str],
+) -> tuple[bool, dict[str, Any] | None]:
+    """Click the pending address suggestion, or a 'Use this address' confirmation, as this step (no decision call).
+    Returns (acted, terminal result or None)."""
+    street, follow.street = follow.street, ""
+    url = await _url(page)
+    found = await address_controls(page, street)
+    item, label = None, ""
+    if street and found["suggestions"] and follow.allow("suggestion", url):
+        item, label = found["suggestions"][0], "address suggestion"
+    elif found["confirm"] and follow.allow("confirm", url):
+        item, label = found["confirm"], "address confirmation"
+    if item is None:
+        return False, None
+    text = str(item.get("text") or "")
+    target = Action(
+        selector=f"xpath={item.get('xpath')}", description=f"{label} '{text}'", method="click", arguments=[]
+    )
+    decision = NextAction(instruction=f"Click the {label} '{text}'", target=target, reason="address lookup")
+    log.info("Step %d: %s | %s", step + 1, decision.instruction, decision.reason)
+    before = Observation(dom=await scan_dom(page), url=url)
+    return True, await _act(stagehand, page, step, decision, before, context, entry, history)
+
+
+async def _before_decision(
+    stagehand: Any,
+    page: Any,
+    step: int,
+    context: dict[str, Any],
+    entry: EntryClassification,
+    follow: AddressFollowUp,
+    history: list[str],
+) -> tuple[bool, dict[str, Any] | None]:
+    """What a step does before observing: get past a late Microsoft sign-in bounce, then click a pending address
+    suggestion or a 'Yes, use this address' confirmation as this step. Returns (acted, terminal result or None)."""
+    if is_microsoft_login(await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
+        try:
+            await clear_microsoft_login(page, context.get("hints") or {}, bool(context.get("headless")))
+        except LoginWallBlocked as blocked:
+            await snapshot(page, context, f"step-{step + 1:02d}_blocked")
+            return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
+    return await _address_step(stagehand, page, step, context, entry, follow, history)
+
+
 async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
     """Navigate from `start_url` to the payment wall and stop there. Returns the terminal status dictionary."""
     hints: dict[str, Any] = context.get("hints") or {}
@@ -486,14 +613,16 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     entry = await _step_zero(stagehand, page, start_url, context)
     prev_state: tuple[str, str] | None = None
     stagnation = Stagnation()
+    follow = AddressFollowUp()
 
     for step in range(int(context["max_steps"])):
-        if is_microsoft_login(await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
-            try:
-                await clear_microsoft_login(page, hints, bool(context.get("headless")))
-            except LoginWallBlocked as blocked:
-                await snapshot(page, context, f"step-{step + 1:02d}_blocked")
-                return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
+        acted, result = await _before_decision(stagehand, page, step, context, entry, follow, history)
+        if result is not None:
+            return result
+        if acted:
+            stagnation.record(history[-1] if history else "")
+            prev_state = None
+            continue
         # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
         page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
         instruction = observe_instruction(entry.archetype, page_scan)
@@ -537,6 +666,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         if (result := await _act(stagehand, page, step, decision, elements, context, entry, history)) is not None:
             return result
         stagnation.record(history[-1] if history else "")
+        await _after_typing_address(page, step, decision, context, follow, history)
 
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
     final = Observation(dom=await scan_dom(page), url=await _url(page))
