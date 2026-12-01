@@ -1221,6 +1221,18 @@ async def determine_next_step(
             decision = await asyncio.wait_for(
                 llm.structured(system, prompt, NextActionModel, "next_action"), timeout_ms / 1000
             )
+            if not decision.instruction and not decision.blocked_reason:
+                # Without strict mode some models (DeepSeek on Together) drop `instruction` and put the action in
+                # `reason` only ("I'll type a search term"); a click guessed from target_index would then loop.
+                log.info("  the decision left out its instruction (%r); asking once more", decision.reason[:160])
+                again = (
+                    f"{prompt}\n\nYour previous answer left `instruction` out: {decision.model_dump_json()}. Answer "
+                    "again with `instruction` set to the ONE atomic action your reason describes, e.g. \"Type "
+                    "'socks' into the 'Search' field\" for a text field. Null only when blocked."
+                )
+                decision = await asyncio.wait_for(
+                    llm.structured(system, again, NextActionModel, "next_action"), timeout_ms / 1000
+                )
         else:
             result = await with_frame_retry(
                 lambda: stagehand.extract(prompt, NextActionModel, timeout=timeout_ms), "decide next step"

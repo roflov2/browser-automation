@@ -134,3 +134,35 @@ def test_a_failed_decision_logs_the_error_type(caplog: pytest.LogCaptureFixture)
     with caplog.at_level(logging.WARNING):
         asyncio.run(determine_next_step(NoStagehand(), observation(), [], {"llm": Slow()}))
     assert "Decision call failed (TimeoutError: )" in caplog.text
+
+
+def test_a_decision_without_an_instruction_is_asked_again() -> None:
+    # DeepSeek on Together drops `instruction` and only describes the action in `reason`; clicking the target
+    # instead would loop on a search box that needs typing.
+    first = {"target_index": 0, "reason": "The search box needs text; type a product name into it"}
+    second = {"target_index": 0, "instruction": "Type 'socks' into the 'Search' field", "reason": "search"}
+    llm, completions = fake_llm([json.dumps(first), json.dumps(second)])
+    decision = asyncio.run(determine_next_step(NoStagehand(), observation(), [], {"llm": llm}))
+    assert decision.instruction == "Type 'socks' into the 'Search' field"
+    assert len(completions.requests) == 2
+    assert "left `instruction` out" in completions.requests[1]["messages"][-1]["content"]
+
+
+def test_an_async_raw_response_is_awaited() -> None:
+    # Together's AsyncAPIResponse.parse() is a coroutine; openai's is not.
+    reply = _response(json.dumps({"instruction": "Click 'Next'", "reason": "form done"}))
+
+    class AsyncRaw:
+        async def parse(self) -> Any:
+            return reply
+
+    class Completions:
+        def __init__(self) -> None:
+            self.with_raw_response = self
+
+        async def create(self, **_request: Any) -> Any:
+            return AsyncRaw()
+
+    llm = AzureLLM(SimpleNamespace(chat=SimpleNamespace(completions=Completions())), "deepseek")
+    answer = asyncio.run(llm.structured("system", "user", NextActionModel, "next_action"))
+    assert answer.instruction == "Click 'Next'" and llm.total_tokens == 120
