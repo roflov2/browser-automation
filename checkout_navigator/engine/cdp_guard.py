@@ -1311,7 +1311,8 @@ JS_ELEMENTS_UNAVAILABLE = (
 #               A carousel inside a closed panel is plain off-screen. Kept strict: a false "carousel" sends the model
 #               looking for arrows that do not exist.
 #   covered by '<text>'  after scrolling it to the vertical centre, the point at its centre belongs to a fixed or
-#               sticky element that does not contain it (a popup). The scroll positions are restored.
+#               sticky element that does not contain it (a popup), and that is not part of the element's own fixed
+#               box (a drawer's sticky header over its own close button). The scroll positions are restored.
 # aria-hidden alone does not count: a closed modal can leave it on a page whose controls still work.
 JS_CLICKABLE = (
     JS_CAROUSEL
@@ -1388,7 +1389,17 @@ JS_CLICKABLE = (
                     const position = view.getComputedStyle(n).position;
                     if (position === 'fixed' || position === 'sticky') { cover = n; break; }
                 }
-                if (cover && !cover.contains(el)) {
+                // A drawer's own fixed parts (a sticky header bar, a nested fixed footer) do not cover its buttons:
+                // the cover sits inside the element's own fixed box. A full-screen app shell does not count as one.
+                let own = null;
+                for (let n = el.parentElement; n && n.nodeType === 1; n = n.parentElement) {
+                    const position = view.getComputedStyle(n).position;
+                    if (position === 'fixed' || position === 'sticky') { own = n; break; }
+                }
+                const ownBox = own ? own.getBoundingClientRect() : null;
+                const shell = ownBox && ownBox.width * ownBox.height >= 0.95 * view.innerWidth * view.innerHeight;
+                const selfCover = !!(cover && own && !shell && own.contains(cover));
+                if (cover && !cover.contains(el) && !selfCover) {
                     const text = clean(cover.innerText || cover.getAttribute('aria-label') || '').slice(0, 40);
                     reason = `covered by '${text || 'a fixed element'}'`;
                 }
