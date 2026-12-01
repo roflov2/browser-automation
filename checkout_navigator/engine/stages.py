@@ -1,0 +1,101 @@
+"""Where a run is in the funnel, from signals the scan already has: no model call, no per-site code.
+
+    landing -> browse -> product -> cart -> form -> address -> payment_gate
+
+`page_stage` names the stage one page is at. `StageTracker` follows the run: the furthest stage reached (which
+becomes `failure_stage` in result.json when the run does not end DONE), how many steps were spent in the current
+stage (an archetype's `stage_budget` turns that into a fallback hint, see archetype.py), and the last product page
+(an empty bag after 'Add to cart' sends the run back there).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlsplit
+
+from checkout_navigator.engine.archetype import CART_PATH, is_product_page
+from checkout_navigator.engine.classifier import NOT_FORM_FIELD, TEXT_FIELD_SKIP_TYPES, address_lookup
+
+STAGES = ("landing", "browse", "product", "cart", "form", "address", "payment_gate")
+INFRA = "infra"  # the run ended for a reason outside the funnel: browser closed, network sign-in, waiting room, 429
+
+# A checkout form's own fields: contact, name and delivery details (not a site search, newsletter or promo code).
+FORM_FIELD = re.compile(
+    r"e-?mail|phone|mobile|first\s*name|last\s*name|surname|full\s*name|given\s*name|family\s*name|address"
+    r"|post\s*code|postal|\bzip\b|suburb|\bcity\b|\bstate\b|street",
+    re.IGNORECASE,
+)
+MIN_FORM_FIELDS = 2
+# LoginWallBlocked messages that are the network's, not the site's (cdp_guard / navigator).
+INFRA_BLOCK = re.compile(r"Microsoft \(Azure\)|virtual waiting room|rate limit|\b429\b", re.IGNORECASE)
+
+
+def _form_fields(dom: dict[str, Any]) -> list[dict[str, Any]]:
+    fields = []
+    for control in dom.get("controls") or []:
+        if not isinstance(control, dict) or control.get("tag") not in ("input", "textarea", "select"):
+            continue
+        if str(control.get("type") or "").lower() in TEXT_FIELD_SKIP_TYPES:
+            continue
+        name = f"{control.get('label') or ''} {control.get('text') or ''}"
+        if FORM_FIELD.search(name) and not NOT_FORM_FIELD.search(name):
+            fields.append(control)
+    return fields
+
+
+def has_checkout_form(dom: dict[str, Any]) -> bool:
+    """Two or more contact / name / delivery fields are on screen."""
+    return len(_form_fields(dom)) >= MIN_FORM_FIELDS
+
+
+def page_stage(dom: dict[str, Any], url: str = "") -> str:
+    """The funnel stage this page is at (never 'landing' or 'payment_gate': the run decides those)."""
+    if has_checkout_form(dom):
+        return "address" if address_lookup(dom) is not None else "form"
+    path = urlsplit(url or str(dom.get("url") or "")).path
+    if CART_PATH.search(path):
+        return "cart"
+    if is_product_page(dom, url):
+        return "product"
+    return "browse"
+
+
+def stage_index(stage: str) -> int:
+    return STAGES.index(stage) if stage in STAGES else -1
+
+
+@dataclass
+class StageTracker:
+    """The run's place in the funnel, updated once per observed page."""
+
+    furthest: str = "landing"
+    current: str = "landing"
+    steps_in_current: int = 0
+    product_url: str = ""  # the last product page seen
+    seen: dict[str, int] = field(default_factory=dict)  # stage -> steps spent there in all
+
+    def see(self, stage: str, url: str = "") -> None:
+        """One step observed a page at `stage`."""
+        if stage == self.current:
+            self.steps_in_current += 1
+        else:
+            self.current, self.steps_in_current = stage, 1
+        self.seen[stage] = self.seen.get(stage, 0) + 1
+        if stage_index(stage) > stage_index(self.furthest):
+            self.furthest = stage
+        if stage == "product" and url:
+            self.product_url = url
+
+    def failure_stage(self, result: dict[str, Any]) -> str | None:
+        """`failure_stage` for result.json: None for DONE, 'infra' when the run ended outside the funnel, else the
+        furthest stage reached."""
+        status = str(result.get("status") or "")
+        if status == "DONE":
+            return None
+        if status == "ERROR":
+            return INFRA
+        if status == "BLOCKED" and INFRA_BLOCK.search(str(result.get("reason") or "")):
+            return INFRA
+        return self.furthest
