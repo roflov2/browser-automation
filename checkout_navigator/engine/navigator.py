@@ -408,6 +408,7 @@ async def do_step(
     except TargetDisabled as disabled:
         raise SelfExplainedRefusal(disabled_message(disabled.name, observed, context)) from disabled
     context["acted_selector"] = outcome.selector
+    context["unchosen"] = outcome.unchosen
     if outcome.success and TYPE_VERB.search(instruction) and page is not None and outcome.selector:
         if typing_address:
             context["typed_field"] = outcome.selector
@@ -572,6 +573,10 @@ def cart_badge(dom: dict[str, Any]) -> tuple[int, str] | None:
 
 
 NO_EFFECT_NOTE = re.compile(r"-> (?:no effect|no visible effect)")
+# A pick-one option (a size, a colour) that is still not selected after its click and a direct click (`cdp_act`).
+# Starts with 'no effect' so NO_EFFECT_NOTE counts it and RepeatGuard stops a third press.
+UNCHOSEN_MARK = "is still not selected; the page did not accept the choice"
+UNCHOSEN_NOTE = "no effect ('{name}' " + UNCHOSEN_MARK + ")"
 
 
 def click_key(decision: NextAction | None) -> str:
@@ -596,6 +601,7 @@ class RepeatGuard:
     limit: int = 2
     url: str = ""
     misses: dict[str, int] = field(default_factory=dict)
+    unchosen: set[str] = field(default_factory=set)  # keys whose miss was an option the page would not select
 
     def refused(self, url: str, decision: NextAction | None) -> bool:
         key = click_key(decision)
@@ -605,21 +611,31 @@ class RepeatGuard:
         """After a step on `url`: count a click that changed nothing; any step that changed the page clears the
         other clicks' counts (the form is not what it was)."""
         if url != self.url:
-            self.url, self.misses = url, {}
+            self.url, self.misses, self.unchosen = url, {}, set()
         key = click_key(decision)
         if NO_EFFECT_NOTE.search(history_line):
             if key:
                 self.misses[key] = self.misses.get(key, 0) + 1
+                if UNCHOSEN_MARK in history_line:
+                    self.unchosen.add(key)
         elif "-> ok" in history_line:
             self.misses = {k: v for k, v in self.misses.items() if k == key}
+            self.unchosen &= set(self.misses)
 
 
-def repeat_message(decision: NextAction, observed: Observation, context: dict[str, Any], limit: int) -> str:
-    """The refusal for a click pressed `limit` times on this page with no effect, naming what blocks the form."""
+def repeat_message(
+    decision: NextAction, observed: Observation, context: dict[str, Any], limit: int, unchosen: bool = False
+) -> str:
+    """The refusal for a click pressed `limit` times on this page with no effect, naming what blocks the form.
+    `unchosen`: the presses were on an option the page would not select (a size, a colour)."""
     blockers = form_blockers(observed.dom, bool(context.get("address_pending")))
     line = f"it was pressed {limit} times on this page with no effect; don't press it again"
+    if unchosen:
+        line = f"{line}. The page does not accept that option. Choose another option of that group, or another colour"
     if blockers:
         return f"{line}. The form is not finished: {'; '.join(blockers)}. Fix those first"
+    if unchosen:
+        return line
     return f"{line}. Choose a different element, or scroll to find what the page still needs"
 
 
@@ -655,7 +671,9 @@ async def _act(
     url_before = elements.url
     repeats: RepeatGuard = context.setdefault("repeats", RepeatGuard())
     if repeats.refused(url_before, decision):
-        message = repeat_message(decision, elements, context, repeats.limit)
+        message = repeat_message(
+            decision, elements, context, repeats.limit, unchosen=click_key(decision) in repeats.unchosen
+        )
         log.info("  Refused: %s", message)
         history.append(f"step {step}: {decision.instruction} refused: {message}")
         return None
@@ -703,6 +721,9 @@ async def _step_note(
     after = await scan_dom(page) if done and url_after == before.url else {}
     note = _outcome_note(done, before, after, url_after, decision)
     selector = str(context.pop("acted_selector", "") or "")
+    if unchosen := str(context.pop("unchosen", "") or ""):
+        # The DOM hash changes when the clicked option only gains focus: that is not 'ok'.
+        return UNCHOSEN_NOTE.format(name=unchosen)
     if note == DID_NOT_OPEN:
         hints, headless = context.get("hints") or {}, bool(context.get("headless"))
         note = await _open_link_directly(page, selector, before.url, hints, headless) or note
