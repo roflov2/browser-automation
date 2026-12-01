@@ -166,3 +166,10 @@ def test_an_async_raw_response_is_awaited() -> None:
     llm = AzureLLM(SimpleNamespace(chat=SimpleNamespace(completions=Completions())), "deepseek")
     answer = asyncio.run(llm.structured("system", "user", NextActionModel, "next_action"))
     assert answer.instruction == "Click 'Next'" and llm.total_tokens == 120
+
+
+def test_the_schema_requires_an_instruction() -> None:
+    # Optional, DeepSeek leaves it out; required (and nullable, for a block), it answers it.
+    schema = NextActionModel.model_json_schema()
+    assert "instruction" in schema["required"]
+    assert NextActionModel.model_validate({"instruction": None, "reason": "blocked"}).instruction is None

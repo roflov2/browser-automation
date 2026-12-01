@@ -2,7 +2,7 @@
 
 Goal: any CATALOG_RETAIL site reaches the payment wall (`DONE`), or stops for a reason that is genuinely the site's
 (sign-in with no guest path, CAPTCHA, item not sold online). It must never stop for a reason that is ours: a loop, a
-misread page or a broken model answer. We get there by running the 50 Australian retail sites below one at a time,
+misread page or a broken model answer. We get there by running the 48 Australian retail sites below one at a time,
 diagnosing every failure from what the run recorded, and fixing it **generically**.
 
 This plan is written for the agent doing the work (Claude), and for the user reviewing it.
@@ -67,20 +67,19 @@ point is a baseline and a failure census, not an early win.
 python -m checkout_navigator.preflight && while read -r url; do python main.py --url "$url"; done < docs/retail-sites.txt
 ```
 
-`docs/retail-sites.txt` holds the 50 URLs below. Expected outcomes are set **before** running, so a "correct
+`docs/retail-sites.txt` holds the 48 URLs below (liquor sites left out). Expected outcomes are set **before** running, so a "correct
 block" isn't mistaken for a bug, and a bug isn't excused as a block:
 
 | Expectation | Sites | Why |
 | --- | --- | --- |
 | DONE expected | Bunnings, Kmart, JB Hi-Fi, Big W, Harvey Norman, Officeworks, Target, Kogan, Chemist Warehouse, Myer, IKEA, The Good Guys, Supercheap Auto, The Iconic, EB Games, Spotlight, David Jones, Rebel, ASOS, Cotton On, BCF, Fantastic Furniture, Priceline, Booktopia, Best & Less, Mecca, City Beach, HP, Forever New, Adore Beauty, Bonds, SurfStitch, Sephora, Jeanswest, Showpo, Nourished Life, Birdsnest, Marks & Spencer, Beserk, Anaconda, Microsoft | Standard browse → product → cart → guest checkout |
 | Step 0 decides | Woolworths, Coles | Grocery: an address or delivery slot comes first. Expected to be classed LOCATION_DELIVERY; if it's classed CATALOG_RETAIL, the retail profile must still cope with "set your delivery address" |
-| Gate expected | Dan Murphy's, Naked Wines | Age confirmation (generic: answer with the persona's date of birth). Naked Wines may be SUBSCRIPTION_OR_GATED |
 | Legit BLOCKED acceptable | Amazon Australia (sign-in with no guest checkout), Ozsale (members only) | Success = `BLOCKED` with an honest reason inside 8 steps, not 30 steps of wandering |
 | Probably not completable | Vistaprint (design editor before cart), GraysOnline (auctions), Catch (stopped trading in 2025) | Success = a correct early stop. Catch is a check that a dead site ends quickly |
 
-Budget for Phase 1: 50 runs × ≤200k = **≤10M tokens** worst case. Average runs should land near 100k.
+Budget for Phase 1: 48 runs × ≤200k = **≤9.6M tokens** worst case. Average runs should land near 100k.
 
-Exit: 50 ledger rows, and a census table in the ledger that counts runs by `failure_stage` × diagnosis category.
+Exit: 48 ledger rows, and a census table in the ledger that counts runs by `failure_stage` × diagnosis category.
 
 ## Phase 2: diagnose and fix, one failure class at a time
 
@@ -130,8 +129,8 @@ over a product grid.
 **D. Contract breaks and loops.** These are mostly handled by Phase 0. Add a test whenever a new provider or model
 quirk appears: a missing key, a wrong type, or prose around the JSON.
 
-**E. Gates.** Age gates ("Are you over 18?", a date-of-birth dropdown), country/region pickers and cookie walls.
-Handle them in the generic popup and overlay path, using the persona's date of birth and Australia as the country.
+**E. Gates.** Country/region pickers and cookie walls, handled in the generic popup and overlay path with Australia
+as the country. Age gates are out of scope with the liquor sites.
 
 **F. Search and product selection.** A search box that needs typing, products with configurators (laptops, phones,
 furniture). Retail strategy: avoid "Customise / Build" products in favour of ones with a direct "Add to cart"
@@ -164,18 +163,23 @@ New classes found in Phase 1 are added to this list with the sites that show the
 | Phase | Runs | Cap |
 | --- | --- | --- |
 | 0 | preflight + 1 Myer run | ~0.2M |
-| 1 | 50 | ≤ 10M |
+| 1 | 48 | ≤ 9.6M |
 | 2 | ≤ 3 per failing site, ~25 sites | ≤ 15M |
 | 3 | regression + 82 confidence + 5 held-out | ≤ 20M |
 
 If the campaign passes **30M tokens**, stop and report the ledger before going on.
 
-## Open decisions for the user
+## Decisions (2026-12-02)
 
-1. **Grocery** (Woolworths, Coles): leave it to Step 0 (LOCATION_DELIVERY expected), or add a
-   `GROCERY_DELIVERY` archetype? Recommendation: leave it to Step 0, and only add the archetype if both sites fail
-   the same way under LOCATION_DELIVERY.
-2. **Age-gated liquor** (Dan Murphy's, Naked Wines): in scope? The persona would have to confirm 18+.
-3. **Provider**: run the campaign on Together/DeepSeek (cheap, but it breaks the schema contract more often) or on
-   Azure gpt-4o (the benchmark baseline)? Recommendation: run Phase 1 on both for 10 sites to measure contract
-   violations, then pick one and keep it for the whole campaign so the numbers stay comparable.
+1. **Provider: DeepSeek on Together AI** for the whole campaign. DeepSeek drops optional JSON keys: with
+   `instruction` optional it left it out of every answer in an A/B test on real decision prompts (6/6), and each
+   such answer cost a second call (15 of 52 calls in the Phase 0 exit run). `instruction` is now required (still
+   nullable for a block): 0/6 left out. The re-ask stays as a backstop and is counted as `missing_instruction`.
+2. **Liquor is out of scope**: Dan Murphy's and Naked Wines are not run.
+3. **Grocery** (Woolworths, Coles) is left to Step 0. A grocery archetype is only added if both fail the same way.
+
+## Found in Phase 0, for Phase 2
+
+- **A transient "Something went wrong, please retry."** after a form's submit (Myer exit run): the model cancelled and
+  re-edited the address instead of retrying. Class A addition: when the page's own message asks for a retry, press
+  the same button once more before changing anything else.
