@@ -142,8 +142,9 @@ class NextActionModel(BaseModel):
         description="The [index] of the observed element to act on. It MUST be the same element your instruction "
         "names; if no listed element is exactly that one, null. The element at this index is the one acted on",
     )
+    # Required (though nullable): with it optional, DeepSeek left it out of every answer in an A/B test on real
+    # decision prompts, and each answer then needed a second call; required, it was never left out.
     instruction: str | None = Field(
-        default=None,
         description="ONE atomic action in imperative form naming the exact element, e.g. \"Click the 'Accept "
         "cookies' button\", \"Type %email% into the 'Email' field\", \"Type 'Sydney' into the 'Destination' "
         "field\", \"Select 'Mr' in the 'Title' dropdown\" or \"Click 'Add to cart'\". Never a payment, place-order "
