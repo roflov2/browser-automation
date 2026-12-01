@@ -850,7 +850,8 @@ JS_POPUP = r"""
             // The panel's text without a close glyph in front of it ('× Item added to your cart!').
             const text = (panel.innerText || panel.getAttribute('aria-label') || box.innerText || '').replace(/\s+/g, ' ')
                 .trim().replace(/^(?:[×✕✖]\s*)+/, '').slice(0, 60).trim();
-            found.push({ text, controls: popupControls(panel, view), panel });
+            const long = (panel.innerText || panel.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+            found.push({ text, long, controls: popupControls(panel, view), panel });
         }
         return found;
     };
@@ -1019,10 +1020,17 @@ JS_SCAN = (
         + '[class*="consent" i], [class*="age-gate" i], [id*="onetrust" i]';
     for (const el of document.querySelectorAll(overlaySel)) {
         const r = el.getBoundingClientRect();
-        if (vis(el) && r.width > 120 && r.height > 50) { out.overlay = true; if (el.matches('[role="dialog"], [aria-modal="true"]')) out.dialogs++; }
+        if (vis(el) && r.width > 120 && r.height > 50) {
+            out.overlay = true;
+            if (el.matches('[role="dialog"], [aria-modal="true"]')) {
+                out.dialogs++;
+                if (!out.overlay_long) out.overlay_long = clean(el.innerText).slice(0, 400);
+            }
+        }
     }
     if (popups.length) {
         out.overlay = true; out.overlay_text = popups[0].text; out.popup_controls = popups[0].controls.slice(0, 12);
+        out.overlay_long = popups[0].long;
     }
     const headings = Array.from(document.querySelectorAll('h1, h2, [role="heading"]')).filter(vis);
     out.headings = headings.map(h => clean(h.innerText).slice(0, 80)).filter(Boolean).slice(0, 8);
