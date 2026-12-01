@@ -623,7 +623,8 @@ class AzureLLM:
             self._warned_throttle = True
             log.warning(
                 f"  The endpoint is throttling at {used:,} tokens in the last minute, below the configured "
-                f"TOKENS_PER_MINUTE={limiter.tokens_per_minute}; the quota may be shared or lower than configured"
+                f"AZURE_OPENAI_TPM_LIMIT={limiter.tokens_per_minute}; the quota may be shared or lower than configured. "
+                f"Set AZURE_OPENAI_TPM_LIMIT just under {used:,} so calls are paced before the endpoint refuses them"
             )
 
     async def _checked(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> tuple[Any, Any | None]:
