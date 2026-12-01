@@ -23,7 +23,7 @@ import sys
 import time
 import urllib.request
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, Any, TypeVar, cast
 from urllib.parse import urlparse
@@ -741,6 +741,41 @@ JS_CAROUSEL = r"""
     const carouselOf = el => { try { return el.closest(CAROUSEL); } catch (e) { return null; } };
     const inCarousel = el => !!carouselOf(el);
 """
+# Choice-like controls (a size or colour picker, a shipping method), shared by JS_SCAN and the after-click check
+# (JS_CHOICE_STATE) so the two never disagree. isChoice: radios, options, toggle buttons and buttons inside a radio
+# group, listbox or fieldset (checkboxes too). isSingleChoice: one option of a pick-one group, not a checkbox
+# (`_is_single_choice` in classifier.py). isChecked: checked / aria-checked / aria-selected / aria-pressed, or
+# data-state 'checked' / 'on' (some libraries set only that). choiceOf: the choice control an element belongs to (the
+# element, the choice control around it (a click often lands on the <span> inside), or a <label>'s control); null if
+# none.
+JS_CHOICE = r"""
+    const groupBox = '[role="radiogroup"], [role="listbox"], fieldset';
+    const CHOICE = 'input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"], [role="option"], '
+        + 'button[aria-pressed], [role="button"][aria-pressed], button, [role="button"]';
+    const isChoice = el => { const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+        const role = el.getAttribute('role') || '';
+        return (tag === 'input' && (type === 'radio' || type === 'checkbox')) || ['radio', 'checkbox', 'option'].includes(role)
+            || ((tag === 'button' || role === 'button') && (el.hasAttribute('aria-pressed') || !!el.closest(groupBox))); };
+    const isSingleChoice = el => isChoice(el)
+        && !(el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'checkbox')
+        && el.getAttribute('role') !== 'checkbox';
+    const isChecked = el => !!(el.checked || el.getAttribute('aria-checked') === 'true'
+        || el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true'
+        || ['checked', 'on'].includes(el.getAttribute('data-state') || ''));
+    const choiceOf = el => {
+        if (!el || el.nodeType !== 1) return null;
+        if (isChoice(el)) return el;
+        for (let n = el.parentElement; n && n.nodeType === 1; n = n.parentElement) {
+            let hit = null;
+            try { hit = n.closest(CHOICE); } catch (e) {}
+            if (!hit) break;
+            if (isChoice(hit)) return hit;
+            n = hit;
+        }
+        const label = el.closest('label');
+        return label && label.control && isChoice(label.control) ? label.control : null;
+    };
+"""
 JS_POPUP = r"""
     const CLOSE_TEXT = /^(×|✕|✖|x|close|dismiss|no thanks|not now|maybe later)$/i;
     // 'close' or 'dismiss' as a word of an id, class, name or data-* value: slide-panel-close-button, btnClose,
@@ -863,6 +898,7 @@ JS_SCAN = (
     "(() => {"
     + JS_UNAVAILABLE
     + JS_CAROUSEL
+    + JS_CHOICE
     + r"""
     const clean = s => (s || '').replace(/\s+/g, ' ').trim();
 """
@@ -879,13 +915,7 @@ JS_SCAN = (
         const wrap = el.closest('label'); if (wrap) parts.push(wrap.innerText);
         return clean(parts.filter(Boolean).join(' | ')).slice(0, 160);
     };
-    // Choice-like controls (a size or colour picker, a shipping method): radios, options, toggle buttons and
-    // buttons inside a radio group, listbox or fieldset. Checkboxes get a group too, but never count as one choice.
-    const groupBox = '[role="radiogroup"], [role="listbox"], fieldset';
-    const isChoice = el => { const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
-        const role = el.getAttribute('role') || '';
-        return (tag === 'input' && (type === 'radio' || type === 'checkbox')) || ['radio', 'checkbox', 'option'].includes(role)
-            || ((tag === 'button' || role === 'button') && (el.hasAttribute('aria-pressed') || !!el.closest(groupBox))); };
+    // Choice-like controls (isChoice, groupBox: JS_CHOICE). Checkboxes get a group too, but never count as one choice.
     const short = s => clean(s).replace(/:.*$/, '').slice(0, 40);
     const labelText = (el, doc) => { const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
         const byId = ids.map(id => (doc.getElementById(id) || {}).innerText || '').join(' ');
@@ -988,8 +1018,7 @@ JS_SCAN = (
             const control = { tag, role: el.getAttribute('role') || '', type: el.getAttribute('type') || '',
                 text: tag === 'input' || tag === 'textarea' ? '' : text, label: labelOf(el, doc),
                 value: tag === 'input' || tag === 'select' || tag === 'textarea' ? clean(String(el.value || '')).slice(0, 60) : '',
-                checked: !!(el.checked || el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true'
-                    || el.getAttribute('aria-pressed') === 'true'),
+                checked: isChecked(el),
                 disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'),
                 required: !!(el.required || el.getAttribute('aria-required') === 'true'),
                 unavailable: unavailableReason(el),
@@ -1652,6 +1681,47 @@ JS_DISABLED = r"""(xpath => {
     const control = el.closest('button, [role="button"], input[type="submit"], input[type="button"], a') || el;
     return !!(control.disabled || control.getAttribute('aria-disabled') === 'true');
 })"""
+# Whether the option an xpath names (or the choice control around it: JS_CHOICE's choiceOf) is chosen:
+# {checked, name}. null when the element is missing, or is not one option of a pick-one group whose state the DOM
+# shows: a radio, or a control with aria-checked / aria-selected / aria-pressed or a checked/unchecked data-state.
+# A button picker that marks its choice only with a CSS class, a plain button in a <fieldset> and a stand-alone
+# aria-pressed toggle (it toggles back like a checkbox) are not checked: their state cannot be read reliably.
+JS_CHOICE_STATE = (
+    "(xpath => {"
+    + JS_CHOICE
+    + r"""
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return null; }
+    const choice = choiceOf(el);
+    if (!choice || !isSingleChoice(choice)) return null;
+    const tag = choice.tagName, role = choice.getAttribute('role') || '';
+    const radio = tag === 'INPUT' && (choice.getAttribute('type') || '').toLowerCase() === 'radio';
+    const stated = ['aria-checked', 'aria-selected'].some(a => choice.hasAttribute(a))
+        || ['checked', 'unchecked', 'on', 'off'].includes(choice.getAttribute('data-state') || '')
+        || (choice.hasAttribute('aria-pressed') && (role === 'radio' || role === 'option' || !!choice.closest(groupBox)));
+    if (!radio && !stated) return null;
+    const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+    const label = (choice.labels && choice.labels[0]) || choice.closest('label');
+    const name = clean(choice.getAttribute('aria-label')) || (label ? clean(label.innerText) : '')
+        || clean(radio ? '' : choice.value) || clean(choice.innerText) || clean(choice.value);
+    return { checked: isChecked(choice), name: name.slice(0, 40) };
+})"""
+)
+# One direct (JS) click on the choice control an xpath names: the radio or option itself, not the <span> inside it.
+JS_CLICK_CHOICE = (
+    "(xpath => {"
+    + JS_CHOICE
+    + r"""
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return false; }
+    const choice = choiceOf(el);
+    if (!choice || !isSingleChoice(choice)) return false;
+    choice.click();
+    return true;
+})"""
+)
 JS_PAGE_STATE = r"""(() => {
     const text = document.body ? document.body.innerText : '';
     let hash = 0;
@@ -1683,6 +1753,19 @@ async def element_disabled(page: Any, selector: str) -> bool:
     if not xpath:
         return False
     return bool(await safe_evaluate(page, f"{JS_DISABLED}({json.dumps(xpath)})", default=False))
+
+
+async def choice_state(page: Any, selector: str) -> dict[str, Any] | None:
+    """{'checked': bool, 'name': str} for one option of a pick-one group (a size, a colour, a shipping method) whose
+    chosen state the DOM shows, the element itself or the choice control around it; None for anything else, or
+    when it cannot be read (main frame only)."""
+    xpath = _xpath(selector)
+    if not xpath:
+        return None
+    value = await safe_evaluate(page, f"{JS_CHOICE_STATE}({json.dumps(xpath)})", default=None)
+    if not isinstance(value, dict):
+        return None
+    return {"checked": bool(value.get("checked")), "name": str(value.get("name") or "")}
 
 
 CLICK_METHODS = frozenset({"click", "doubleClick"})
@@ -1757,6 +1840,7 @@ class ActOutcome:
     success: bool
     description: str
     selector: str = ""
+    unchosen: str = ""  # a pick-one option clicked (and clicked again directly) that is still not selected: its name
 
 
 async def _page_state(page: Any) -> str | None:
@@ -1803,6 +1887,9 @@ async def cdp_act(
     await brake_check(page, action, None, never_click)
     await _refuse_if_blocked(page, action)
     await _refuse_if_disabled(page, action)
+    choice_selector = str(getattr(action, "selector", "") or "")
+    clicking = str(getattr(action, "method", "") or "") in CLICK_METHODS
+    before_choice = await choice_state(page, choice_selector) if clicking else None
     before = await _page_state(page)
     try:
         result = await stagehand.act(action, **options)
@@ -1827,7 +1914,55 @@ async def cdp_act(
         outcome = _outcome(result, action)
     if settle_after:
         await settle(page, int(hints.get("settle_ms") or 1500))
+    after_choice = None
+    if before_choice is not None and outcome.success and outcome.selector == choice_selector:
+        outcome, after_choice = await _verify_choice(page, outcome, before_choice)
+    log.debug("  acted on %s%s", outcome.selector or "(no selector)", _choice_text(before_choice, after_choice))
     return outcome
+
+
+CHOICE_RECHECK_S = 0.5  # a picker that marks its choice a moment after the page settles gets this long more
+CHOICE_SETTLE_MS = 1000
+
+
+def _choice_text(before: dict[str, Any] | None, after: dict[str, Any] | None) -> str:
+    """The acted-on log line's " (choice 'Bath Towel': unchecked -> checked)"; '' for anything but an option."""
+    if before is None:
+        return ""
+
+    def word(state: dict[str, Any] | None) -> str:
+        return "?" if state is None else ("checked" if state["checked"] else "unchecked")
+
+    return f" (choice {before['name']!r}: {word(before)} -> {word(after)})"
+
+
+async def _verify_choice(
+    page: Any, outcome: ActOutcome, before: dict[str, Any]
+) -> tuple[ActOutcome, dict[str, Any] | None]:
+    """After a click on an unchosen option of a pick-one group (a size, a colour): if the option is still not
+    selected, click the choice control once directly (a JS click, on the control the brake already passed: the
+    clicked element or the radio / option around it). Still not selected: the outcome names it in `unchosen`.
+    Never for checkboxes (a second click unticks them): `choice_state` reads only single choices. Returns the
+    outcome and the option's last state read (None: gone or unreadable)."""
+    after = await choice_state(page, outcome.selector)
+    if before["checked"] or after is None or after["checked"]:
+        return outcome, after  # chosen already, now chosen, or gone (a list that closed on the choice)
+    await asyncio.sleep(CHOICE_RECHECK_S)
+    after = await choice_state(page, outcome.selector)
+    if after is None or after["checked"]:
+        return outcome, after
+    name = after["name"] or before["name"]
+    log.info("  %r was clicked but is still not selected; trying a direct click", name)
+    if await safe_evaluate(page, f"{JS_CLICK_CHOICE}({json.dumps(_xpath(outcome.selector))})", default=False):
+        await settle(page, CHOICE_SETTLE_MS)
+    after = await choice_state(page, outcome.selector)
+    if after is not None and after["checked"]:
+        log.info("  %r selected by a direct click", name)
+        return outcome, after
+    if after is None:
+        return outcome, after  # the picker re-rendered without it: nothing known to be wrong
+    log.info("  %r is still not selected after a direct click", name)
+    return replace(outcome, unchosen=name), after
 
 
 def _outcome(result: Any, action: Any) -> ActOutcome:
