@@ -51,7 +51,9 @@ Step-0 classification → genuine block**. Each one is checked from recorded dat
    have (`instruction` without `blocked_reason`), or when its `reason` names a verb (type/select) its `instruction`
    doesn't. The count goes into `result.json`, so the ledger shows which model or provider breaks the contract.
 7. **Ledger writer**: `run.py` appends one JSON line per run to `logs/ledger.jsonl` (machine-readable, local), and
-   `scripts/ledger_md.py` renders it into `docs/retail-ledger.md` (committed). Columns: date, site, archetype,
+   `python -m checkout_navigator.ledger render` renders it into `docs/retail-ledger.md` (committed); `ledger note
+   <run timestamp> --category ... --diagnosis ... [--fix <sha>]` records a diagnosis, `ledger backfill` adds runs
+   from before the ledger. Columns: date, site, archetype,
    status, failure_stage, steps, tokens, code_version, run folder, diagnosis, fix commit.
 
 Exit: preflight passes, `pytest` is green, and a Myer run is recorded in the ledger with a clean `code_version`.

@@ -20,6 +20,7 @@ cp .env.example .env                     # then set GOOGLE_GENERATIVE_AI_API_KEY
 python main.py --url https://shop.example.com.au
 python main.py --url https://shop.example.com.au --max-steps 20 --headless
 python -m checkout_navigator.run --url ...          # same thing; `checkout-navigator --url ...` once installed
+python -m checkout_navigator.preflight              # Chrome, profile and one tiny model call, before spending a run
 ```
 
 | Option | Default | Purpose |
@@ -40,7 +41,7 @@ It prints one JSON status dictionary and exits with 0 for `DONE` and 1 for anyth
  "tokens": {"input": 84210, "cached_input": 0, "output": 3120, "reasoning": 0, "total": 87330}}
 ```
 
-`tokens` adds up every model call in the run, as Stagehand counts them (Azure calls included). `code_version` is the commit the run's code came from (`-dirty` with uncommitted changes), so runs of different code can be told apart. A run that does not end `DONE` also has `failure_stage`: the furthest funnel stage it reached (`landing`, `browse`, `product`, `cart`, `form`, `address`, `payment_gate`), or `infra` when it ended outside the funnel (browser closed, network sign-in, waiting room, `ERROR`). [docs/benchmark-sites.md](docs/benchmark-sites.md) lists the sites to compare runs on. It is followed by a one-line summary, e.g. `Finished: DONE after 7 steps in 94s | tokens 87,330 (84,210 in, 3,120 out)`.
+`tokens` adds up every model call in the run, as Stagehand counts them (Azure calls included). `code_version` is the commit the run's code came from (`-dirty` with uncommitted changes), so runs of different code can be told apart. A run that does not end `DONE` also has `failure_stage`: the furthest funnel stage it reached (`landing`, `browse`, `product`, `cart`, `form`, `address`, `payment_gate`), or `infra` when it ended outside the funnel (browser closed, network sign-in, waiting room, `ERROR`). `contract_violations` counts the model answers that broke the decision contract (`missing_instruction`, `reason_contradicts_instruction`, `schema_reask`). Every run is also appended to `logs/ledger.jsonl`; `python -m checkout_navigator.ledger render` writes it to [docs/retail-ledger.md](docs/retail-ledger.md). [docs/benchmark-sites.md](docs/benchmark-sites.md) lists the sites to compare runs on. It is followed by a one-line summary, e.g. `Finished: DONE after 7 steps in 94s | tokens 87,330 (84,210 in, 3,120 out)`.
 
 Every run also gets its own folder, `logs/<site>/<date>_<time>/` (e.g. `logs/www.qantas.com/2026-11-30_14-05-09/`), holding:
 
@@ -53,7 +54,8 @@ Every run also gets its own folder, `logs/<site>/<date>_<time>/` (e.g. `logs/www
 | `DONE` | The payment page was detected, or the safety brake refused a final-purchase action (`"stopped_by": "safety_brake"`) |
 | `BLOCKED` | A CAPTCHA or bot check, a virtual queue that never let it through, a sign-in with no guest path, or a Microsoft (Azure) network sign-in that a headless run cannot complete (a headed run waits for you to sign in; automatic SSO bounces are waited out) |
 | `MAX_STEPS_EXCEEDED` | The step budget ran out |
-| `ERROR` | The browser or the model failed outright (the message is in `error`). A browser window that was closed, or a lost connection to it, ends as `ERROR` with `"reason": "browser closed"`, the last known URL in `last_url`, and `close_cause`: `browser process gone` (the window was closed or Chrome crashed), `tab closed` (Chrome still runs with no page open) or `connection dropped` (Chrome and its tab are still there) |
+| `TOKEN_BUDGET` | The run spent `MAX_RUN_TOKENS` model tokens; `failure_stage` is where it had got to |
+| `ERROR` | The browser or the model failed outright (the message is in `error`). Broken model plumbing (the same decision error three steps in a row, or five model calls with no token usage) ends the run as `ERROR` with `"error": "model plumbing: ..."` instead of letting the fallback click on blind. A browser window that was closed, or a lost connection to it, ends as `ERROR` with `"reason": "browser closed"`, the last known URL in `last_url`, and `close_cause`: `browser process gone` (the window was closed or Chrome crashed), `tab closed` (Chrome still runs with no page open) or `connection dropped` (Chrome and its tab are still there) |
 
 ## How it works
 
@@ -145,6 +147,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Setting | Default | Variables |
 | --- | --- | --- |
 | Step budget | 30 | `MAX_STEPS` |
+| Token budget per run | 200,000 (0: no cap) | `MAX_RUN_TOKENS` |
 | Delivery address | `1 Jeffcott Place, Latham ACT 2615`, typed as `%address%`; its parts (`%street_address%`, `%suburb%`, `%postcode%`, state `ACT`) are read from it for forms with no lookup | `DEFAULT_ADDRESS` |
 | Search defaults | `CBR → SYD`, city `Sydney`, 1 guest | `SEARCH_ORIGIN`, `SEARCH_DESTINATION`, `SEARCH_CITY`, `SEARCH_GUESTS` |
 | Placeholder shopper | Alex Testbooking, `roflov3@gmail.com`, `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
@@ -207,9 +210,12 @@ checkout_navigator/
 ├── config.py               # defaults, env/.env loading, Azure and Together settings, system prompt
 ├── site_hints.yaml         # optional per-domain timing / never-click data
 ├── run.py                  # CLI: parse --url, open the session, run the loop, print the status
+├── preflight.py            # Chrome, profile and one tiny model call, checked before a run
+├── ledger.py               # every run in logs/ledger.jsonl; backfill, note a diagnosis, render docs/retail-ledger.md
 └── engine/
     ├── navigator.py        # the loop: Are we at checkout? -> what next? -> do
     ├── archetype.py        # Step 0: landing-page archetype (one vision call) and its profile (strategy, stage budgets)
+    ├── run_guard.py        # token cap, broken-plumbing tripwire, model-contract counters
     ├── stages.py           # where a run is in the funnel, the failure_stage of one that did not finish, pages beside it
     ├── classifier.py       # is_at_checkout (no model call) and determine_next_step (one model call)
     ├── cdp_guard.py        # frame retries, waits, profile-lock cleanup, DOM hashing, cdp_act and the payment brake
