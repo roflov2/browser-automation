@@ -1,0 +1,4 @@
+# Optional: Together AI (checkout_navigator/engine/together_llm.py). jsonschema checks answers before Stagehand does.
+-r requirements.txt
+together==3.6.0
+jsonschema==4.26.0

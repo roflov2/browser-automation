@@ -11,7 +11,7 @@ Requires Python 3.11+ and Google Chrome or Chromium.
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt          # or: pip install -e .
-cp .env.example .env                     # then set GOOGLE_GENERATIVE_AI_API_KEY (or Azure, below)
+cp .env.example .env                     # then set GOOGLE_GENERATIVE_AI_API_KEY (or Azure / Together AI, below)
 ```
 
 ## Usage
@@ -150,6 +150,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Placeholder shopper | Alex Testbooking, `roflov3@gmail.com`, `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
 | Model | `google/gemini-3.8-flash` | `NAVIGATOR_MODEL`, `GOOGLE_GENERATIVE_AI_API_KEY` or `MODEL_API_KEY` |
 | Azure OpenAI (replaces the model) | off | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_MANAGED_IDENTITY` |
+| Together AI (replaces the model; Azure wins if both are set) | off | `TOGETHER_API_KEY`, `TOGETHER_MODEL` (default `deepseek-ai/DeepSeek-V4.1-Flash-1017-fast`) |
 | Azure rate limits (paced to stay under) | 150,000 tokens/min, 900 requests/min | `AZURE_OPENAI_TPM_LIMIT`, `AZURE_OPENAI_RPM_LIMIT` (0 = no pacing) |
 | Browser | headed, `.chrome-profile/`, no proxy | `HEADLESS`, `CHROME_PATH`, `CHROME_PROFILE_DIR`, `BROWSER_PROXY_SERVER`, `BROWSER_PROXY_BYPASS` |
 | Clear the start site's data before the run | on | `CLEAR_SITE_DATA` (`0` keeps it; CLI `--keep-site-data`) |
@@ -186,12 +187,24 @@ Requirements:
 - The signed-in identity needs the *Cognitive Services OpenAI User* role on the resource.
 - The deployment must accept JSON-schema response formats: gpt-4o 2024-08-06 or later, with API version 2024-08-01-preview or later.
 
+### Together AI
+
+`checkout_navigator/engine/together_llm.py` plugs Together AI in the same way, through Stagehand's LLM callback, using the `together` SDK. Together's chat completions take the same request shape as OpenAI's, so it reuses the Azure adapter: schema repair, the re-ask, retries, token counting and the direct decision and Step-0 calls all work as above. Calls are not paced (there is no TPM/RPM setting); a 429 is retried as the endpoint asks.
+
+```bash
+pip install -r requirements-together.txt
+export TOGETHER_API_KEY=...      # optional: TOGETHER_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1017-fast (the default)
+python main.py --url https://shop.example.com.au
+```
+
+The model must support Together's `json_schema` response format. Step 0 sends a screenshot, so a text-only model fails that call; the run then carries on without the Step-0 classification.
+
 ## Code layout
 
 ```
 main.py                     # entry point: python main.py --url ...
 checkout_navigator/
-├── config.py               # defaults, env/.env loading, Azure settings, system prompt
+├── config.py               # defaults, env/.env loading, Azure and Together settings, system prompt
 ├── site_hints.yaml         # optional per-domain timing / never-click data
 ├── run.py                  # CLI: parse --url, open the session, run the loop, print the status
 └── engine/
@@ -200,7 +213,8 @@ checkout_navigator/
     ├── stages.py           # where a run is in the funnel, the failure_stage of one that did not finish, pages beside it
     ├── classifier.py       # is_at_checkout (no model call) and determine_next_step (one model call)
     ├── cdp_guard.py        # frame retries, waits, profile-lock cleanup, DOM hashing, cdp_act and the payment brake
-    └── azure_llm.py        # Azure OpenAI as Stagehand's LLM callback
+    ├── azure_llm.py        # Azure OpenAI as Stagehand's LLM callback
+    └── together_llm.py     # Together AI as Stagehand's LLM callback (reuses the Azure adapter)
 ```
 
 ## Development

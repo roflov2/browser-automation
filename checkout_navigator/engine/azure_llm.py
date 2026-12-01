@@ -158,7 +158,7 @@ def parse_json(text: str) -> Any:
     try:
         return json.loads(fenced.group(1) if fenced else text)
     except json.JSONDecodeError as error:
-        raise ValueError(f"Azure OpenAI did not return valid JSON: {text[:200]!r}") from error
+        raise ValueError(f"The model did not return valid JSON: {text[:200]!r}") from error
 
 
 def _resolve(schema: Any, root: dict[str, Any]) -> Any:
@@ -306,7 +306,7 @@ def reply_text(response: Any) -> str:
     """The text of a chat completion's first choice; raises if the model refused."""
     choice = response.choices[0]
     if getattr(choice.message, "refusal", None):
-        raise ValueError(f"Azure OpenAI refused the request: {choice.message.refusal}")
+        raise ValueError(f"The model refused the request: {choice.message.refusal}")
     return str(choice.message.content or "")
 
 
@@ -430,7 +430,9 @@ class RateLimiter:
         requests_per_minute: int,
         sleep: Any = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
+        provider: str = "Azure OpenAI",
     ) -> None:
+        self.provider = provider  # named in log lines
         self.tokens_per_minute = tokens_per_minute
         self.requests_per_minute = requests_per_minute
         self._sleep = sleep
@@ -481,7 +483,7 @@ class RateLimiter:
                     self._booked.append(entry)
                     return entry
                 if cooling >= wait:
-                    log.info(f"  Azure OpenAI call {call}: waiting {wait:.1f}s, as the endpoint asked (Retry-After)")
+                    log.info(f"  {self.provider} call {call}: waiting {wait:.1f}s, as the endpoint asked (Retry-After)")
                     self.waited_seconds += wait
                     await self._sleep(wait)
                     continue
@@ -492,7 +494,7 @@ class RateLimiter:
                 if self.requests_per_minute:
                     counts.append(f"{len(self._booked)}/{self.requests_per_minute} requests")
                 log.info(
-                    f"  Azure OpenAI call {call}: pausing {wait:.1f}s to stay under the rate limit "
+                    f"  {self.provider} call {call}: pausing {wait:.1f}s to stay under the rate limit "
                     f"({', '.join(counts)} in the last minute; this call ~{tokens:,} tokens)"
                 )
                 self.waited_seconds += wait
@@ -526,9 +528,11 @@ class AzureLLM:
         sleep: Any = asyncio.sleep,
         limiter: RateLimiter | None = None,
         clock: Callable[[], float] = time.monotonic,
+        provider: str = "Azure OpenAI",
     ) -> None:
         self.client = client
         self.deployment = deployment
+        self.provider = provider  # named in log lines; the adapter also drives Together AI (together_llm.py)
         self._sleep = sleep
         self._clock = clock
         self.limiter = limiter
@@ -553,7 +557,7 @@ class AzureLLM:
                 )
             except asyncio.CancelledError:
                 log.warning(
-                    f"  Azure OpenAI call {call} abandoned after {time.monotonic() - started:.1f}s "
+                    f"  {self.provider} call {call} abandoned after {time.monotonic() - started:.1f}s "
                     f"(attempt {attempt}): the caller timed out or was cancelled"
                 )
                 raise
@@ -567,7 +571,7 @@ class AzureLLM:
                 request_id = _header(headers, "apim-request-id") or _header(headers, "x-request-id")
                 limit = "" if status == 429 else f"/{MAX_ATTEMPTS}"
                 detail = (
-                    f"Azure OpenAI call {call} failed after {time.monotonic() - started:.1f}s "
+                    f"{self.provider} call {call} failed after {time.monotonic() - started:.1f}s "
                     f"(attempt {attempt}{limit}): {status or type(error).__name__} {endpoint_message(error)}"
                     + (f" | request id {request_id}" if request_id else "")
                 )
@@ -591,7 +595,7 @@ class AzureLLM:
                 RateLimiter.settle(booking, used)
             tokens = f"{used:,} tokens" if used is not None else "tokens unknown"
             log.debug(
-                f"  Azure OpenAI call {call}: {time.monotonic() - started:.1f}s, {tokens}"
+                f"  {self.provider} call {call}: {time.monotonic() - started:.1f}s, {tokens}"
                 f" | {self.total_tokens:,} tokens over {call} calls so far"
             )
             return response
@@ -641,7 +645,7 @@ class AzureLLM:
         if not errors:
             return response, None
         log.warning(
-            f"  Azure OpenAI call {self.calls}: the {name} answer does not fit its schema "
+            f"  {self.provider} call {self.calls}: the {name} answer does not fit its schema "
             f"({'; '.join(errors[:MAX_REPORTED_ERRORS])}); asking once more"
         )
         again = [
@@ -655,7 +659,9 @@ class AzureLLM:
         ]
         retried = await self._complete(again, options)
         if still := schema_errors(structured_answer(reply_text(retried), schema), schema):
-            log.warning(f"  Azure OpenAI call {self.calls}: the second {name} answer does not fit either ({still[0]})")
+            log.warning(
+                f"  {self.provider} call {self.calls}: the second {name} answer does not fit either ({still[0]})"
+            )
         return response, retried
 
     async def __call__(self, params: Any) -> dict[str, Any]:
