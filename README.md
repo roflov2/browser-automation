@@ -40,20 +40,20 @@ It prints one JSON status dictionary and exits with 0 for `DONE` and 1 for anyth
  "tokens": {"input": 84210, "cached_input": 0, "output": 3120, "reasoning": 0, "total": 87330}}
 ```
 
-`tokens` adds up every model call in the run, as Stagehand counts them (Azure calls included). It is followed by a one-line summary, e.g. `Finished: DONE after 7 steps in 94s | tokens 87,330 (84,210 in, 3,120 out)`.
+`tokens` adds up every model call in the run, as Stagehand counts them (Azure calls included). `code_version` is the commit the run's code came from (`-dirty` with uncommitted changes), so runs of different code can be told apart. A run that does not end `DONE` also has `failure_stage`: the furthest funnel stage it reached (`landing`, `browse`, `product`, `cart`, `form`, `address`, `payment_gate`), or `infra` when it ended outside the funnel (browser closed, network sign-in, waiting room, `ERROR`). [docs/benchmark-sites.md](docs/benchmark-sites.md) lists the sites to compare runs on. It is followed by a one-line summary, e.g. `Finished: DONE after 7 steps in 94s | tokens 87,330 (84,210 in, 3,120 out)`.
 
 Every run also gets its own folder, `logs/<site>/<date>_<time>/` (e.g. `logs/www.qantas.com/2026-11-30_14-05-09/`), holding:
 
 - `run.log`: every log line at DEBUG level, with timestamps and the module that wrote it, plus Stagehand's own `[stagehand]` lines and the per-request HTTP lines that the console leaves out. A failed run's traceback is here.
 - `result.json`: the final status dictionary.
-- `screenshots/`: `step-00_landing.jpg` (what Step 0 classified), then one JPEG of the viewport per step, taken after the model decides and before it acts, named after the action (e.g. `step-03_click-the-continue-button.jpg`), plus `final.jpg` or one for how the run ended (`checkout-reached`, `safety-brake`, `no-change`).
+- `screenshots/`: `step-00_landing.jpg` (what Step 0 classified), then one JPEG of the viewport per step, taken after the model decides and before it acts, named after the action (e.g. `step-03_click-the-continue-button.jpg`), plus `final.jpg` or one for how the run ended (`checkout-reached`, `safety-brake`, `no-change`). A run that does not end `DONE` also leaves `final.html`, the page's DOM when it stopped, to turn into a fixture test without visiting the site again.
 
 | Status | Meaning |
 | --- | --- |
 | `DONE` | The payment page was detected, or the safety brake refused a final-purchase action (`"stopped_by": "safety_brake"`) |
 | `BLOCKED` | A CAPTCHA or bot check, a virtual queue that never let it through, a sign-in with no guest path, or a Microsoft (Azure) network sign-in that a headless run cannot complete (a headed run waits for you to sign in; automatic SSO bounces are waited out) |
 | `MAX_STEPS_EXCEEDED` | The step budget ran out |
-| `ERROR` | The browser or the model failed outright (the message is in `error`). A browser window that was closed, or a lost connection to it, ends as `ERROR` with `"reason": "browser closed"` and the last known URL in `last_url` |
+| `ERROR` | The browser or the model failed outright (the message is in `error`). A browser window that was closed, or a lost connection to it, ends as `ERROR` with `"reason": "browser closed"`, the last known URL in `last_url`, and `close_cause`: `browser process gone` (the window was closed or Chrome crashed), `tab closed` (Chrome still runs with no page open) or `connection dropped` (Chrome and its tab are still there) |
 
 ## How it works
 
@@ -77,11 +77,17 @@ On each step:
 
 1. **Observe.** Stagehand's `observe()` lists the elements that matter (buttons, empty fields, pickers, popups), and one in-page script reads every visible control.
 2. **Are we at checkout?** This check needs no model call. It counts as checkout when there is a payment-provider frame (Stripe, PayPal, Adyen, Braintree, Afterpay, Klarna and others) alongside a payment button. It also counts when at least two signals are present: card number, expiry, CVV or billing-postcode fields, or "Place order", "Pay now", "Complete purchase", "Pay with card" or "Submit payment" buttons. Frames are read from the parent page, so cross-origin payment frames count.
-3. **Stuck?** If the URL and the page's controls (text, values, checked states, open dialogs) are both unchanged since the last step, the last action did nothing. The navigator scrolls down to reveal off-screen buttons and sticky footers, and loops. After two such scrolls on one page it stops scrolling and adds one history line, updated each step, that names the first element not flagged NOT CLICKABLE to try instead.
+3. **Stuck?** If the URL and the page's controls (text, values, checked states, open dialogs) are both unchanged since the last step, the last action did nothing. The navigator scrolls down to reveal off-screen buttons and sticky footers, and loops. After two such scrolls on one page it stops scrolling and adds one history line, updated each step, that depends on the page: with a popup open, its own buttons (a cart panel's Checkout); with a form that has errors or empty fields, those fields; otherwise the first element not flagged NOT CLICKABLE.
 4. **What next?** One structured model call (with Azure, made directly with the prompt alone; otherwise Stagehand's `extract()`) returns a single atomic instruction, such as "Click the 'Accept cookies' button", "Type 'Sydney' into the 'Destination' field" or "Type %email% into the 'Email' field", and, where it can, the observed element to act on, so the act needs no second model call. A typing step types into that element directly too: the placeholder or the quoted text goes in as the action's argument, and Stagehand fills in `%name%` values without a model call. The prompt carries the Step-0 strategy and the test data (address, search values, dates, shopper placeholders). Cookie banners, date pickers, option choices, guest checkout and forms are all handled by the model this way, one action per step. If a CAPTCHA, bot check or sign-in with no guest path blocks the way, the model reports it and the run ends `BLOCKED`.
-5. **Do it** through `cdp_act`, then loop. A few steps are refused before they reach the page, with a message that tells the model what to do instead: a typing step that names no placeholder and no quoted text (observe() would make the text up); a suburb, state or postcode typed by hand on a page with an address lookup; and closing a cart panel that has a clickable 'Checkout' / 'View cart' button. An element that is still moving (a drawer sliding in) is checked again after 0.4 s rather than flagged as off-screen or covered. An element under a popup or panel is flagged NOT CLICKABLE ("do not choose"), and one line above the element list says what covers it: for a cart panel (found even when it has no dialog role, e.g. a drawer inside a full-screen backdrop), its own 'Review cart' / 'Checkout' buttons to use; for any other popup, its close button. A click that names one of the panel's buttons goes to it even when observe() did not list it. An element that observe() found only as a hidden copy (a cart's mobile-only 'Checkout') is clicked through its one visible twin. If the decision call fails, the first element that is not flagged is clicked; with none, the step counts as stuck.
+5. **Do it** through `cdp_act`, then loop. A few steps are refused before they reach the page, with a message that tells the model what to do instead: a typing step that names no placeholder and no quoted text (observe() would make the text up); a suburb, state or postcode typed by hand on a page with an address lookup (unless the run chose its 'Enter address manually'); a click on a disabled button, with what blocks the form (field errors, an unfinished address lookup, empty fields); a click that changed nothing twice on one page, until another step changes the page; and closing a cart panel that has a clickable 'Checkout' / 'View cart' button. An element that is still moving (a drawer sliding in) is checked again after 0.4 s rather than flagged as off-screen or covered. An element under a popup or panel is flagged NOT CLICKABLE ("do not choose"), and one line above the element list says what covers it: for a cart panel (found even when it has no dialog role, e.g. a drawer inside a full-screen backdrop), its own 'Review cart' / 'Checkout' buttons to use; for any other popup, its close button. A click that names one of the panel's buttons goes to it even when observe() did not list it. An element that observe() found only as a hidden copy (a cart's mobile-only 'Checkout') is clicked through its one visible twin. If the decision call fails, the first element that is not flagged is clicked; with none, the step counts as stuck.
 
-**Address lookups.** After `%address%` is typed, the navigator waits up to 2 s for a suggestion that shows the street name and clicks it as the next step; when the site then asks "Is this address correct?", it clicks 'Yes, use this address'. Neither needs a model call, and each happens at most twice per page.
+**Form feedback.** The DOM scan reads each field's validation error (`aria-invalid`, `aria-errormessage` / `aria-describedby` text, an alert or error-styled text in the field's group, `:user-invalid`), and the form state leads with them: `- Field errors (fix these before any submit button): 'Postcode' — "Enter a valid postal code for New South Wales"`. Every typed field is read back: one that kept only part of the text (a controlled input that held "1" of the address) is typed again key by key, and the step's history says so.
+
+**Address lookups.** The lookup is found from the field just typed into, not by class names: first the field's `aria-controls` / `aria-owns` / `aria-activedescendant`, then the usual suggestion markup, then whatever appeared within 400 px under or over the field after typing. After `%address%` is typed, the navigator waits up to 4 s for a suggestion that shows the street name and clicks it as the next step. With none, an ARIA combobox that still has the focus gets ArrowDown + Enter; else an 'Enter address manually' / "Can't find your address?" link is clicked, and the parts are typed as `%street_address%`, `%suburb%` and `%postcode%` (the state is chosen). When the site then asks "Is this address correct?", it clicks 'Yes, use this address'. None of this needs a model call, and each happens at most twice per page. Until the lookup is finished, the form state says so.
+
+**Cart panels.** An open popup is read by what it does: a panel with Checkout / View cart / Continue is used, a cart that says it is empty means the add to cart failed (the run goes back to the last product page), and anything else (newsletter, promo, cookies) is closed. A drawer's own fixed parts never count as covering its buttons.
+
+**Links that don't open.** When a click on a product card leaves the page as it was, the card's link (the `<a>` it is in, or the one page its links go to) is opened directly, on the same site only.
 
 **Unavailable options.** On retail pages a size, colour, variant or product that is greyed out, crossed out or sold out cannot be chosen. One in-page check (`JS_UNAVAILABLE` in `engine/cdp_guard.py`) flags such controls by:
 
@@ -97,11 +103,11 @@ The form state reports these options per group (a group with no available option
 
 ### Step 0: landing-page archetype
 
-What sits between the landing page and payment depends less on what a site sells than on its first gate, so there is no single plan for every site. Before the loop, `checkout_navigator/engine/archetype.py` makes one structured call on the viewport screenshot (with Azure, the screenshot alone; otherwise `extract()` with the screenshot attached) and picks one of five entry archetypes. An overlay the model reports is dismissed only if the DOM scan sees one too, and the page is classified again only if the dismiss changed it. Only that archetype's strategy goes into the decision prompt:
+What sits between the landing page and payment depends less on what a site sells than on its first gate, so there is no single plan for every site. Before the loop, `checkout_navigator/engine/archetype.py` makes one structured call on the viewport screenshot (with Azure, the screenshot alone; otherwise `extract()` with the screenshot attached) and picks one of five entry archetypes. An overlay the model reports is dismissed only if the DOM scan sees one too, and the page is classified again only if the dismiss changed it. Each archetype binds a profile (`ArchetypeProfile`): its strategy text, the `observe()` instruction for a page, the funnel stages it expects, a step budget per stage, and a fallback hint once a stage has taken longer. Only that archetype's strategy goes into the decision prompt:
 
 | Archetype | What the landing page shows | Strategy in the decision prompt |
 | --- | --- | --- |
-| `CATALOG_RETAIL` | Product grid, "Shop now" hero, category nav, prices on cards | Open an in-stock product, select required variants (only available ones: never greyed out, crossed out or sold out), Buy now / Add to cart, guest checkout. If Add to cart does nothing, look for an unselected option instead of clicking again |
+| `CATALOG_RETAIL` | Product grid, "Shop now" hero, category nav, prices on cards | Browse first (after 6 browse steps without a product page, use the site search), open an in-stock product, select required variants (only available ones: never greyed out, crossed out or sold out), Buy now / Add to cart, guest checkout. If Add to cart does nothing, look for an unselected option instead of clicking again |
 | `LOCATION_DELIVERY` | Address or postcode bar, Delivery / Pickup toggle, store finder | Set the delivery address first (Delivery, never click and collect or pickup), then add items, meet any minimum spend, pick the first time slot |
 | `DATE_BOOKING` | Origin / destination, check-in / check-out, guest counters, "Search flights / stays / cars" | Main form first: fill each unfilled field in order (the date picker in several steps), submit, pick the base fare or room, skip upsells, enter passenger / guest details |
 | `EVENT_TICKETING` | Event cards with venues and dates, "Get tickets", seat-map previews | Open an event, use "Best available" or a ticket tier with quantity 1 instead of the seat map, free delivery method, contact details |
@@ -111,6 +117,7 @@ What sits between the landing page and payment depends less on what a site sells
 - **A prior, not a rule.** The prompt says the live page wins: a postcode modal on a retail site is still handled first. The strategy never goes into `observe()` or into the act calls.
 - **Pinning.** A domain entry in `site_hints.yaml` with `archetype: DATE_BOOKING` (any of the five) skips the call.
 - **Failure.** If the call fails, the prompt gets a neutral "follow what the page shows" line. "Main form first" is only ever given to `DATE_BOOKING`.
+- **Stage budgets.** The run's stage comes from the scan (a checkout form's fields, an address lookup, the cart path, a product page's buy button). Once a stage has used its budget, the decision prompt gets a `TAKING TOO LONG:` line with the profile's fallback, e.g. "Browsing has not opened a product page in 7 steps: use the site search now".
 - **Telemetry.** The log line `Step 0: <url> | archetype <X> | <reasoning>` and the `archetype` / `archetype_reasoning` result keys let you audit misclassifications.
 - **Cost.** One extra model call per run (two with an overlay). With Azure OpenAI the screenshot is sent at `detail: low` (about 85 image tokens). Stagehand has no such setting for other providers, which get the viewport at normal resolution.
 
@@ -134,7 +141,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Setting | Default | Variables |
 | --- | --- | --- |
 | Step budget | 30 | `MAX_STEPS` |
-| Delivery address | `1 Jeffcott Place, Latham ACT 2615` | `DEFAULT_ADDRESS` |
+| Delivery address | `1 Jeffcott Place, Latham ACT 2615`, typed as `%address%`; its parts (`%street_address%`, `%suburb%`, `%postcode%`, state `ACT`) are read from it for forms with no lookup | `DEFAULT_ADDRESS` |
 | Search defaults | `CBR → SYD`, city `Sydney`, 1 guest | `SEARCH_ORIGIN`, `SEARCH_DESTINATION`, `SEARCH_CITY`, `SEARCH_GUESTS` |
 | Placeholder shopper | Alex Testbooking, `roflov3@gmail.com`, `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
 | Model | `google/gemini-3.8-flash` | `NAVIGATOR_MODEL`, `GOOGLE_GENERATIVE_AI_API_KEY` or `MODEL_API_KEY` |
@@ -185,7 +192,8 @@ checkout_navigator/
 ├── run.py                  # CLI: parse --url, open the session, run the loop, print the status
 └── engine/
     ├── navigator.py        # the loop: Are we at checkout? -> what next? -> do
-    ├── archetype.py        # Step 0: landing-page archetype (one vision call) and its strategy prompts
+    ├── archetype.py        # Step 0: landing-page archetype (one vision call) and its profile (strategy, stage budgets)
+    ├── stages.py           # where a run is in the funnel, and the failure_stage of one that did not finish
     ├── classifier.py       # is_at_checkout (no model call) and determine_next_step (one model call)
     ├── cdp_guard.py        # frame retries, waits, profile-lock cleanup, DOM hashing, cdp_act and the payment brake
     └── azure_llm.py        # Azure OpenAI as Stagehand's LLM callback
@@ -199,7 +207,11 @@ ruff check . && ruff format --check .
 mypy
 ```
 
-There is no test suite. The navigator is validated by running it against real sites.
+```bash
+pytest
+```
+
+The tests run without a model. Those that check in-page scripts open small fixture pages in a headless Chrome and are skipped when none is found (set `CHROME_PATH`). The navigator as a whole is validated by running it against the sites in [docs/benchmark-sites.md](docs/benchmark-sites.md).
 
 ## Limits
 
