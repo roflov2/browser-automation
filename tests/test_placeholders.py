@@ -31,11 +31,11 @@ def _field(label: str, value: str) -> dict[str, Any]:
 
 
 def test_unknown_placeholder_is_reported(persona: dict[str, str]) -> None:
-    assert unknown_placeholders("Type '%postcode%' into 'Postcode'", persona) == ["postcode"]
+    assert unknown_placeholders("Type '%zip%' into 'Zip'", persona) == ["zip"]
 
 
 def test_unknown_placeholders_are_case_insensitive_and_listed_once(persona: dict[str, str]) -> None:
-    assert unknown_placeholders("Type %POSTCODE% then %postcode% and %Suburb%", persona) == ["postcode", "suburb"]
+    assert unknown_placeholders("Type %ZIP% then %zip% and %Town%", persona) == ["zip", "town"]
 
 
 @pytest.mark.parametrize("instruction", ["Type %email% into 'Email'", "Type %EMAIL% into 'Email'"])
@@ -54,12 +54,13 @@ def test_persona_variables_ignore_case(persona: dict[str, str]) -> None:
 
 def test_canonical_placeholders_respell_known_keys_only(persona: dict[str, str]) -> None:
     assert canonical_placeholders("Type %EMAIL% and %Address%", persona) == "Type %email% and %address%"
-    assert canonical_placeholders("Type %postcode%", persona) == "Type %postcode%"
+    assert canonical_placeholders("Type %zip%", persona) == "Type %zip%"
 
 
 def test_message_lists_typed_placeholders_and_the_lookup(persona: dict[str, str]) -> None:
-    message = unknown_placeholder_message(["postcode"], persona)
-    assert message.startswith("%postcode% is not a shopper detail.")
+    message = unknown_placeholder_message(["zip"], persona)
+    assert message.startswith("%zip% is not a shopper detail.")
+    assert "%street_address%, %suburb% and %postcode%" in message
     assert ", ".join(typed_placeholders(persona)) in message
     assert "%address%" in message
     assert "%country%" not in message  # chosen from a list, not typed

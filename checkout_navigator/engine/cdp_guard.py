@@ -1273,14 +1273,38 @@ def compute_dom_hash(observed: Observation | list[Any]) -> str:
 # ---------------------------------------------------------------------------
 # Address lookups: the suggestion to pick and the 'Use this address' confirmation (no model call)
 # ---------------------------------------------------------------------------
-# `suggestions`: visible suggestion items of an open address list (role=option, a listbox's items, Google's
-# .pac-item, an element whose class says suggestion) whose text contains `street` (case-insensitive), innermost
-# first in page order, up to 5. `confirm`: a visible button or link reading 'Use this address' / 'Yes, use this
-# address' / 'Use suggested address' / 'Confirm address'. Each comes with an absolute xpath for acting on it.
+# A suggestion list is found from the field that was typed into, not by its class names (Myer's showed
+# "1 Jeffcott Place, LATHAM ACT 2615" under the field and matched none of them), in this order:
+#   aria      the field's (or its combobox wrapper's) aria-controls / aria-owns / aria-activedescendant
+#   selector  the usual item markup: role=option, a listbox's items, Google's .pac-item, a 'suggestion' class
+#   geometry  elements that appeared after typing (`mark_visible` ran just before), within 400 px below or above
+#             the field and overlapping it horizontally
+# Each route keeps only rows whose text contains `street` (case-insensitive): the innermost element showing it,
+# widened to its row (an li / option / tr, or up while the parent shows no other match and stays short), up to 5,
+# with an absolute xpath for acting on it. `confirm`: a visible button or link reading 'Use this address' / 'Yes, use
+# this address' / 'Use suggested address' / 'Confirm address'. `manual`: an 'Enter address manually' / 'Can't find
+# your address?' link near the field. `field`: the typed field's xpath, value, and whether it is an ARIA combobox
+# that still has the focus (ArrowDown + Enter can pick its first suggestion).
 CONFIRM_ADDRESS = re.compile(
     r"^(?:yes,?\s*)?use this address$|^use (?:the )?suggested address$|^confirm (?:the )?address$", re.IGNORECASE
 )
-JS_ADDRESS_CONTROLS = r"""((street, confirmPattern) => {
+MANUAL_ADDRESS = re.compile(
+    r"(?:enter|add|type|input)\s+(?:(?:the|your|an|my)\s+)?(?:address\s+)?manually|manual(?:ly)?\s+(?:address|entry)"
+    r"|(?:can'?t|can’t|cannot|unable\s+to|didn'?t|did\s+not)\s+(?:you\s+)?find\s+(?:your\s+|the\s+|my\s+)?address",
+    re.IGNORECASE,
+)
+JS_MARK_VISIBLE = r"""(() => {
+    const seen = new WeakSet();
+    for (const el of document.querySelectorAll('*')) {
+        const r = el.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1) continue;
+        if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+        seen.add(el);
+    }
+    window.__cnSeen = seen;
+    return true;
+})()"""
+JS_ADDRESS_CONTROLS = r"""((street, confirmPattern, fieldXpath, manualPattern) => {
     const clean = s => (s || '').replace(/\s+/g, ' ').trim();
     const vis = el => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
         return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05; };
@@ -1293,28 +1317,107 @@ JS_ADDRESS_CONTROLS = r"""((street, confirmPattern) => {
         }
         return '/' + parts.join('/');
     };
-    const ITEMS = '[role="option"], [role="listbox"] li, .pac-item, [class*="suggestion" i]';
+    const byXpath = x => { if (!x) return null;
+        try { return document.evaluate(x, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+        catch (e) { return null; } };
+    const TEXT_INPUT = 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"])'
+        + ':not([type="button"]), textarea';
     const want = String(street || '').toLowerCase();
-    const items = Array.from(document.querySelectorAll(ITEMS)).filter(vis);
-    const leaves = items.filter(el => !items.some(other => other !== el && el.contains(other)));
-    const suggestions = want ? leaves.filter(el => clean(el.innerText).toLowerCase().includes(want)).slice(0, 5)
-        .map(el => ({ text: clean(el.innerText).slice(0, 80), xpath: xpathOf(el) })) : [];
-    const CONFIRM = new RegExp(confirmPattern, 'i');
-    const button = Array.from(document.querySelectorAll('button, [role="button"], a[href], input[type="submit"], input[type="button"]'))
-        .find(el => vis(el) && !el.disabled && CONFIRM.test(clean(el.innerText || el.value || el.getAttribute('aria-label'))));
-    const confirm = button ? { text: clean(button.innerText || button.value || button.getAttribute('aria-label')).slice(0, 60),
-                               xpath: xpathOf(button) } : null;
-    return { suggestions, confirm };
+    let field = byXpath(fieldXpath);
+    if (field && field.nodeType === 1 && !field.matches(TEXT_INPUT)) field = field.querySelector(TEXT_INPUT);
+    const active = document.activeElement;
+    if (!field && active && active.matches && active.matches(TEXT_INPUT)) field = active;
+    if (!field && want) field = Array.from(document.querySelectorAll(TEXT_INPUT))
+        .find(i => vis(i) && String(i.value || '').toLowerCase().includes(want)) || null;
+
+    const ROW = 'li, [role="option"], tr, .pac-item';
+    const LIST = 'ul, ol, [role="listbox"], [role="list"], table, tbody';
+    const shows = el => !!want && clean(el.innerText).toLowerCase().includes(want);
+    const rowsOf = nodes => {
+        const hits = nodes.filter(el => el.nodeType === 1 && vis(el) && shows(el) && !(field && (el === field || el.contains(field))));
+        const inner = hits.filter(el => !hits.some(o => o !== el && el.contains(o)));
+        const out = [];
+        for (let el of inner) {
+            for (let p = el.parentElement; p && p !== document.body && !el.matches(ROW); p = p.parentElement) {
+                if (p.matches(LIST) || clean(p.innerText).length > 160 || (field && p.contains(field))) break;
+                if (inner.some(o => o !== el && p.contains(o))) break;
+                el = p;
+            }
+            if (!out.includes(el)) out.push(el);
+        }
+        return out;
+    };
+    let route = '', rows = [];
+    if (field) {
+        const owners = [field, field.closest('[role="combobox"]')].filter(Boolean);
+        const boxes = [];
+        for (const owner of owners) for (const attr of ['aria-controls', 'aria-owns'])
+            for (const id of (owner.getAttribute(attr) || '').split(/\s+/).filter(Boolean)) {
+                const box = document.getElementById(id); if (box) boxes.push(box); }
+        const activeId = field.getAttribute('aria-activedescendant');
+        const activeItem = activeId ? document.getElementById(activeId) : null;
+        if (activeItem) boxes.push(activeItem.closest(LIST) || activeItem.parentElement || activeItem);
+        for (const box of boxes) for (const row of rowsOf([box, ...box.querySelectorAll('*')])) if (!rows.includes(row)) rows.push(row);
+        if (rows.length) route = 'aria';
+    }
+    if (!rows.length) {
+        const items = Array.from(document.querySelectorAll('[role="option"], [role="listbox"] li, .pac-item, [class*="suggestion" i]')).filter(vis);
+        rows = items.filter(el => !items.some(o => o !== el && el.contains(o))).filter(shows)
+            .filter(el => !(field && el.contains(field)));
+        if (rows.length) route = 'selector';
+    }
+    if (!rows.length && field && window.__cnSeen) {
+        const f = field.getBoundingClientRect();
+        const near = el => { const r = el.getBoundingClientRect();
+            const below = r.top >= f.top && r.top <= f.bottom + 400, above = r.bottom <= f.bottom && r.bottom >= f.top - 400;
+            return (below || above) && r.left < f.right && r.right > f.left; };
+        rows = rowsOf(Array.from(document.body.querySelectorAll('*')).filter(el => !window.__cnSeen.has(el) && near(el)));
+        if (rows.length) route = 'geometry';
+    }
+    const suggestions = rows.slice(0, 5).map(el => ({ text: clean(el.innerText).slice(0, 80), xpath: xpathOf(el) }));
+
+    const CONFIRM = new RegExp(confirmPattern, 'i'), MANUAL = new RegExp(manualPattern, 'i');
+    const buttons = Array.from(document.querySelectorAll('button, [role="button"], a[href], a[role="link"], [role="link"], '
+        + 'input[type="submit"], input[type="button"]')).filter(el => vis(el) && !el.disabled);
+    const name = el => clean(el.innerText || el.value || el.getAttribute('aria-label'));
+    const button = buttons.find(el => CONFIRM.test(name(el)));
+    const confirm = button ? { text: name(button).slice(0, 60), xpath: xpathOf(button) } : null;
+    const nearField = el => { if (!field) return true;
+        const form = field.closest('form'); if (form && form.contains(el)) return true;
+        const a = field.getBoundingClientRect(), b = el.getBoundingClientRect();
+        return Math.abs((a.top + a.bottom) / 2 - (b.top + b.bottom) / 2) <= 600; };
+    const link = buttons.find(el => MANUAL.test(name(el)) && nearField(el));
+    const manual = link ? { text: name(link).slice(0, 60), xpath: xpathOf(link) } : null;
+    const combobox = !!field && (field.getAttribute('role') === 'combobox' || field.hasAttribute('aria-autocomplete')
+        || !!field.closest('[role="combobox"]'));
+    return { suggestions, confirm, manual, route,
+             field: field ? { xpath: xpathOf(field), value: String(field.value || ''), combobox,
+                              focused: document.activeElement === field } : null };
 })"""
 
 
-async def address_controls(page: Any, street: str = "") -> dict[str, Any]:
-    """`JS_ADDRESS_CONTROLS` on the page: {'suggestions': [{text, xpath}...], 'confirm': {text, xpath} | None}."""
-    script = f"{JS_ADDRESS_CONTROLS}({json.dumps(street)}, {json.dumps(CONFIRM_ADDRESS.pattern)})"
+async def mark_visible(page: Any) -> None:
+    """Remember what is on screen now, so `address_controls` can tell which elements appeared after typing."""
+    await safe_evaluate(page, JS_MARK_VISIBLE, default=None)
+
+
+async def address_controls(page: Any, street: str = "", field_xpath: str = "") -> dict[str, Any]:
+    """`JS_ADDRESS_CONTROLS` on the page: {'suggestions': [{text, xpath}...], 'confirm': {text, xpath} | None,
+    'manual': {text, xpath} | None, 'route': 'aria' | 'selector' | 'geometry' | '', 'field': {...} | None}."""
+    script = (
+        f"{JS_ADDRESS_CONTROLS}({json.dumps(street)}, {json.dumps(CONFIRM_ADDRESS.pattern)}, "
+        f"{json.dumps(field_xpath)}, {json.dumps(MANUAL_ADDRESS.pattern)})"
+    )
     found = await safe_evaluate(page, script, default={})
     if not isinstance(found, dict):
-        return {"suggestions": [], "confirm": None}
-    return {"suggestions": list(found.get("suggestions") or []), "confirm": found.get("confirm") or None}
+        found = {}
+    return {
+        "suggestions": list(found.get("suggestions") or []),
+        "confirm": found.get("confirm") or None,
+        "manual": found.get("manual") or None,
+        "route": str(found.get("route") or ""),
+        "field": found.get("field") or None,
+    }
 
 
 # ---------------------------------------------------------------------------
