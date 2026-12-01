@@ -889,6 +889,7 @@ def missing_click_label(instruction: str, observed: Observation) -> str | None:
         return None  # nothing quoted, or a key press ('Enter'), which no control carries
     names = [str(getattr(a, "description", "") or "") for a in observed.actions]
     names += [f"{_control_name(c)} {c.get('label') or ''}" for c in observed.controls if isinstance(c, dict)]
+    names += popup_buttons(observed.dom)
     if any(target_matches_instruction(instruction, name) for name in names):
         return None
     return str(labels[0])
