@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime
@@ -26,6 +27,28 @@ CONSOLE_FORMAT = "%(asctime)s %(message)s"
 TIME_FORMAT = "%H:%M:%S"
 FILE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 CONSOLE_ONLY_ABOVE_INFO = ("httpx", "httpcore", "openai", "azure")  # per-request chatter: file only, unless -v
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+GIT_TIMEOUT_S = 5.0
+
+
+def _git(*args: str) -> str:
+    done = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), *args], capture_output=True, text=True, timeout=GIT_TIMEOUT_S, check=True
+    )
+    return done.stdout.strip()
+
+
+def code_version() -> str:
+    """The commit this run's code came from, for result.json: 'baaf7a8', or 'baaf7a8-dirty' with uncommitted
+    changes to tracked files. 'unknown' outside a git checkout."""
+    try:
+        commit = _git("rev-parse", "--short", "HEAD")
+        dirty = bool(_git("status", "--porcelain", "--untracked-files=no"))
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return f"{commit}-dirty" if dirty else commit
 
 
 class _BelowWarningFromChattyLibraries(logging.Filter):

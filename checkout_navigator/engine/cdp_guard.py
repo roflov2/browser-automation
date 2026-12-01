@@ -387,6 +387,36 @@ def _websocket_url(cdp_url: str) -> str:
         return str(json.loads(response.read())["webSocketDebuggerUrl"])
 
 
+PROBE_TIMEOUT_S = 3.0
+
+
+def _page_targets(cdp_url: str) -> list[dict[str, Any]]:
+    """The browser's open tabs (DevTools /json/list), Stagehand's own extension pages left out."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    base = cdp_url.replace("ws://", "http://").replace("wss://", "https://").split("/devtools/")[0]
+    with opener.open(base.rstrip("/") + "/json/list", timeout=PROBE_TIMEOUT_S) as response:
+        targets = json.loads(response.read())
+    return [
+        t for t in targets
+        if isinstance(t, dict) and t.get("type") == "page" and not str(t.get("url") or "").startswith("chrome-extension:")
+    ]  # fmt: skip
+
+
+async def browser_close_cause(stagehand: Any) -> str:
+    """Who ended a run with 'browser closed', told apart by asking the browser itself (Stagehand's page objects
+    report no close event): 'browser process gone' (the window was closed or Chrome crashed), 'tab closed' (Chrome
+    still runs but has no page open: a tab closed by hand), or 'connection dropped' (Chrome and its tab are still
+    there: the driver's socket went away). 'unknown' without a DevTools endpoint."""
+    cdp_url = getattr(getattr(stagehand, "browser", None), "cdp_url", None)
+    if not cdp_url:
+        return "unknown"
+    try:
+        pages = await asyncio.to_thread(_page_targets, str(cdp_url))
+    except Exception:  # noqa: BLE001 - an unreachable endpoint is the answer
+        return "browser process gone"
+    return "connection dropped" if pages else "tab closed"
+
+
 CDPCall = Callable[..., Awaitable[dict[str, Any]]]
 
 

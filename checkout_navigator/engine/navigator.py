@@ -44,6 +44,7 @@ from checkout_navigator.engine.cdp_guard import (
     SelfExplainedRefusal,
     UnknownPlaceholder,
     address_controls,
+    browser_close_cause,
     cdp_act,
     cdp_observe,
     clear_site_data,
@@ -74,6 +75,7 @@ from checkout_navigator.engine.classifier import (
     unknown_placeholder_message,
     unknown_placeholders,
 )
+from checkout_navigator.engine.stages import StageTracker, page_stage
 
 log = logging.getLogger(__name__)
 
@@ -701,8 +703,50 @@ async def _start(stagehand: Any, page: Any, start_url: str, context: dict[str, A
     return None
 
 
+FINAL_HTML_TIMEOUT_S = 10.0
+
+
+async def save_final_html(page: Any, context: dict[str, Any]) -> None:
+    """Write the page's DOM as <screenshot_dir>/final.html, so a stuck page can become a test fixture without
+    visiting the site again. Best effort: a closed browser or a slow page only skips it."""
+    directory: Path | None = context.get("screenshot_dir")
+    if directory is None:
+        return
+    try:
+        html = await asyncio.wait_for(page.evaluate("document.documentElement.outerHTML"), FINAL_HTML_TIMEOUT_S)
+        if isinstance(html, str) and html:
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "final.html").write_text(html, encoding="utf-8")
+            log.debug("  Saved the final DOM: %s", directory / "final.html")
+    except Exception as error:  # noqa: BLE001 - a debugging aid only
+        log.debug("  Could not save the final DOM: %s", repr(error)[:160])
+
+
 async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
-    """Navigate from `start_url` to the payment wall and stop there. Returns the terminal status dictionary."""
+    """Navigate from `start_url` to the payment wall and stop there. Returns the terminal status dictionary, with a
+    `failure_stage` (the furthest funnel stage reached, or 'infra') when it is not DONE. A run that does not end DONE
+    also leaves final.html (and final.jpg) beside the screenshots; one that ends with a closed browser says how it
+    closed (`close_cause`)."""
+    tracker = context.setdefault("stages", StageTracker())
+    result = await _walk(stagehand, page, start_url, context)
+    if result.get("status") == "DONE":
+        tracker.see("payment_gate")
+        return result
+    result["failure_stage"] = tracker.failure_stage(result)
+    if result.get("reason") == "browser closed":
+        result["close_cause"] = await browser_close_cause(stagehand)
+        log.info("  Browser close cause: %s", result["close_cause"])
+    else:
+        if not (context.get("screenshot_dir") and (context["screenshot_dir"] / "final.jpg").exists()):
+            await snapshot(page, context, "final")
+        await save_final_html(page, context)
+    log.info("  Failure stage: %s", result["failure_stage"])
+    return result
+
+
+async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
+    """The control loop behind `reach_checkout`."""
+    tracker: StageTracker = context["stages"]
     hints: dict[str, Any] = context.get("hints") or {}
     timeout = int(context.get("llm_timeout_ms") or 90_000)
     history: list[str] = []
@@ -727,6 +771,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
         instruction = observe_instruction(entry.archetype, page_scan)
         elements = await cdp_observe(stagehand, page, instruction=instruction, timeout=timeout)
+        tracker.see(page_stage(elements.dom, elements.url), elements.url)
 
         # 1. Are we at checkout? If yes: done.
         if await is_at_checkout(page, elements):

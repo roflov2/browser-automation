@@ -23,7 +23,7 @@ if __package__ in (None, ""):  # run as a script: make the package importable
 from checkout_navigator.config import load_config
 from checkout_navigator.engine.cdp_guard import load_site_hints, open_session
 from checkout_navigator.engine.navigator import reach_checkout
-from checkout_navigator.run_log import DEFAULT_LOG_DIR, RunLog
+from checkout_navigator.run_log import DEFAULT_LOG_DIR, RunLog, code_version
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ async def main_async(args: argparse.Namespace, screenshot_dir: Path | None = Non
 def error_result(url: str, error: BaseException) -> dict[str, Any]:
     log.error("Run failed: %s: %s", type(error).__name__, error)
     log.debug("Traceback", exc_info=error)
-    return {"status": "ERROR", "url": url, "error": f"{type(error).__name__}: {error}"}
+    return {"status": "ERROR", "url": url, "error": f"{type(error).__name__}: {error}", "failure_stage": "infra"}
 
 
 async def token_usage(stagehand: Any, llm: Any = None) -> dict[str, int] | None:
@@ -131,6 +131,7 @@ def main(argv: list[str] | None = None) -> None:
         result = {"status": "INTERRUPTED", "url": args.url}
     except Exception as error:  # noqa: BLE001 - any failure becomes the ERROR status
         result = error_result(args.url, error)
+    result["code_version"] = code_version()
     print(json.dumps(result, indent=2, default=str))
     summary = f"Finished: {result.get('status')} after {result.get('steps', '?')} steps in {run_log.elapsed():.0f}s"
     if tokens := result.get("tokens"):
