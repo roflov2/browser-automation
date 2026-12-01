@@ -1,0 +1,184 @@
+"""The run ledger: one line per live run, so no run goes unrecorded.
+
+`run.py` appends each run's summary to `<log dir>/ledger.jsonl` when it finishes, whatever its status (an ERROR at
+start included). The run folders under `logs/` are not committed; the ledger is rendered into a committed Markdown
+file with each run's diagnosis.
+
+    python -m checkout_navigator.ledger backfill                 # add runs from logs/ that predate the ledger
+    python -m checkout_navigator.ledger note <run folder> --category page_state --diagnosis "..." [--fix <sha>]
+    python -m checkout_navigator.ledger render                   # -> docs/retail-ledger.md
+
+Diagnosis categories, in the order a failed run is checked (docs/retail-hardening-plan.md): environment, contract,
+loop, page_state, step0, genuine_block, expected; `ok` for a DONE run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from checkout_navigator.run_log import DEFAULT_LOG_DIR
+
+log = logging.getLogger(__name__)
+
+LEDGER_NAME = "ledger.jsonl"
+DEFAULT_MARKDOWN = Path("docs/retail-ledger.md")
+CATEGORIES = ("ok", "environment", "contract", "loop", "page_state", "step0", "genuine_block", "expected")
+MAX_REASON = 160
+
+
+def entry_for(result: dict[str, Any], run_dir: Path) -> dict[str, Any]:
+    """The ledger line for one run's result.json."""
+    url = str(result.get("url") or "")
+    reason = str(result.get("reason") or result.get("error") or "")
+    try:
+        started = datetime.strptime(run_dir.name, "%Y-%m-%d_%H-%M-%S").isoformat(sep=" ")  # noqa: DTZ007 - local
+    except ValueError:
+        started = ""
+    tokens = result.get("tokens") or {}
+    return {
+        "run": str(run_dir),
+        "started": started,
+        "site": urlparse(url).hostname or run_dir.parent.name,
+        "url": url,
+        "archetype": result.get("archetype") or "",
+        "status": result.get("status") or "",
+        "failure_stage": result.get("failure_stage") or "",
+        "steps": result.get("steps"),
+        "tokens": tokens.get("total") if isinstance(tokens, dict) else None,
+        "contract_violations": result.get("contract_violations") or {},
+        "code_version": result.get("code_version") or "",
+        "reason": " ".join(reason.split())[:MAX_REASON],
+        "category": "ok" if result.get("status") == "DONE" else "",
+        "diagnosis": "",
+        "fix": "",
+    }
+
+
+def read(log_dir: Path = DEFAULT_LOG_DIR) -> list[dict[str, Any]]:
+    path = log_dir / LEDGER_NAME
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def write(entries: list[dict[str, Any]], log_dir: Path = DEFAULT_LOG_DIR) -> None:
+    path = log_dir / LEDGER_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(e, default=str) + "\n" for e in entries), encoding="utf-8")
+
+
+def record_run(result: dict[str, Any], run_dir: Path, log_dir: Path = DEFAULT_LOG_DIR) -> None:
+    """Append this run to the ledger. Never raises: a ledger problem must not replace the run's own result."""
+    try:
+        path = log_dir / LEDGER_NAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(entry_for(result, run_dir), default=str) + "\n")
+    except Exception as error:  # noqa: BLE001
+        log.warning("Could not record the run in the ledger: %s", error)
+
+
+def backfill(log_dir: Path = DEFAULT_LOG_DIR) -> int:
+    """Add every run folder with a result.json that the ledger does not list yet. Returns how many were added."""
+    entries = read(log_dir)
+    known = {e["run"] for e in entries}
+    added = []
+    for result_path in sorted(log_dir.glob("*/*/result.json")):
+        run_dir = result_path.parent
+        if str(run_dir) in known:
+            continue
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        added.append(entry_for(result, run_dir))
+    write(sorted([*entries, *added], key=lambda e: (e.get("started") or "", e["run"])), log_dir)
+    return len(added)
+
+
+def note(run: str, category: str, diagnosis: str, fix: str = "", log_dir: Path = DEFAULT_LOG_DIR) -> dict[str, Any]:
+    """Set a run's diagnosis. `run` is its folder, or any unique suffix of it (e.g. its timestamp)."""
+    if category not in CATEGORIES:
+        raise SystemExit(f"category must be one of {', '.join(CATEGORIES)}")
+    entries = read(log_dir)
+    matches = [e for e in entries if e["run"].rstrip("/").endswith(run.rstrip("/"))]
+    if len(matches) != 1:
+        raise SystemExit(f"{len(matches)} ledger runs match {run!r}; give more of the folder")
+    matches[0].update(category=category, diagnosis=" ".join(diagnosis.split()), **({"fix": fix} if fix else {}))
+    write(entries, log_dir)
+    return matches[0]
+
+
+def _cell(value: Any) -> str:
+    return str(value if value not in (None, "") else "-").replace("|", "\\|")
+
+
+def render(entries: list[dict[str, Any]]) -> str:
+    """The ledger as Markdown: a census by failure stage and category, then every run, newest first."""
+    total_tokens = sum(int(e.get("tokens") or 0) for e in entries)
+    done = sum(1 for e in entries if e.get("status") == "DONE")
+    lines = [
+        "# Retail run ledger",
+        "",
+        "Generated by `python -m checkout_navigator.ledger render` from `logs/ledger.jsonl`; do not edit by hand.",
+        "Plan and diagnosis order: [retail-hardening-plan.md](retail-hardening-plan.md).",
+        "",
+        f"{len(entries)} runs, {done} DONE, {total_tokens:,} tokens in all.",
+        "",
+        "## Census",
+        "",
+    ]
+    census = Counter((e.get("failure_stage") or ("-" if e.get("status") == "DONE" else "?"),
+                      e.get("category") or "undiagnosed") for e in entries)  # fmt: skip
+    lines += ["| Failure stage | Category | Runs |", "| --- | --- | --- |"]
+    lines += [f"| {_cell(stage)} | {_cell(category)} | {n} |" for (stage, category), n in sorted(census.items())]
+    lines += [
+        "",
+        "## Runs",
+        "",
+        "| Started | Site | Archetype | Status | Stage | Steps | Tokens | Contract | Version | Category | Diagnosis | "
+        "Fix | Reason |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for e in sorted(entries, key=lambda e: e.get("started") or "", reverse=True):
+        contract = ", ".join(f"{k} {v}" for k, v in (e.get("contract_violations") or {}).items())
+        tokens = f"{int(e['tokens']):,}" if e.get("tokens") is not None else ""
+        cells = (e.get("started"), e.get("site"), e.get("archetype"), e.get("status"), e.get("failure_stage"),
+                 e.get("steps"), tokens, contract, e.get("code_version"), e.get("category"), e.get("diagnosis"),
+                 e.get("fix"), e.get("reason"))  # fmt: skip
+        lines.append("| " + " | ".join(_cell(c) for c in cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="The run ledger: backfill, annotate and render it.")
+    parser.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("backfill", help="Add runs from the log dir that the ledger does not list yet")
+    noting = commands.add_parser("note", help="Record a run's diagnosis")
+    noting.add_argument("run", help="The run folder, or a unique suffix of it such as its timestamp")
+    noting.add_argument("--category", required=True, choices=CATEGORIES)
+    noting.add_argument("--diagnosis", required=True)
+    noting.add_argument("--fix", default="", help="The commit that fixed it")
+    rendering = commands.add_parser("render", help="Write the Markdown ledger")
+    rendering.add_argument("--out", type=Path, default=DEFAULT_MARKDOWN)
+    args = parser.parse_args(argv)
+
+    if args.command == "backfill":
+        print(f"{backfill(args.log_dir)} runs added")  # noqa: T201 - CLI output
+    elif args.command == "note":
+        print(json.dumps(note(args.run, args.category, args.diagnosis, args.fix, args.log_dir), indent=2))  # noqa: T201
+    else:
+        args.out.write_text(render(read(args.log_dir)), encoding="utf-8")
+        print(f"Wrote {args.out}")  # noqa: T201 - CLI output
+
+
+if __name__ == "__main__":
+    main()

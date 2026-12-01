@@ -3,7 +3,7 @@
     python -m checkout_navigator.run --url https://example-shop.com.au
     python checkout_navigator/run.py --url https://example-shop.com.au --max-steps 20 --headless
 
-Prints the terminal status dictionary as JSON (status DONE, BLOCKED, MAX_STEPS_EXCEEDED or ERROR) and exits 0 for DONE,
+Prints the terminal status dictionary as JSON (status DONE, BLOCKED, MAX_STEPS_EXCEEDED, TOKEN_BUDGET or ERROR) and exits 0 for DONE,
 1 for anything else. It never fills payment details and never submits an order.
 """
 
@@ -23,6 +23,8 @@ if __package__ in (None, ""):  # run as a script: make the package importable
 from checkout_navigator.config import load_config
 from checkout_navigator.engine.cdp_guard import load_site_hints, open_session
 from checkout_navigator.engine.navigator import reach_checkout
+from checkout_navigator.engine.run_guard import RunGuard, token_usage
+from checkout_navigator.ledger import record_run
 from checkout_navigator.run_log import DEFAULT_LOG_DIR, RunLog, code_version
 
 log = logging.getLogger(__name__)
@@ -81,6 +83,8 @@ async def main_async(args: argparse.Namespace, screenshot_dir: Path | None = Non
         tokens = await token_usage(stagehand, llm)
         if tokens is not None:
             result["tokens"] = tokens
+        guard = context.get("guard")
+        result["contract_violations"] = guard.report(llm) if isinstance(guard, RunGuard) else {}
         return result
 
 
@@ -88,35 +92,6 @@ def error_result(url: str, error: BaseException) -> dict[str, Any]:
     log.error("Run failed: %s: %s", type(error).__name__, error)
     log.debug("Traceback", exc_info=error)
     return {"status": "ERROR", "url": url, "error": f"{type(error).__name__}: {error}", "failure_stage": "infra"}
-
-
-async def token_usage(stagehand: Any, llm: Any = None) -> dict[str, int] | None:
-    """The model tokens the session spent. With Azure or Together, `AzureLLM`'s own count, which also covers the calls made
-    outside Stagehand (decisions, Step 0); otherwise what Stagehand counted across its act, extract and observe."""
-    if llm is not None:
-        return {
-            "input": llm.input_tokens,
-            "cached_input": 0,
-            "output": llm.output_tokens,
-            "reasoning": 0,
-            "total": llm.input_tokens + llm.output_tokens,
-        }
-    try:
-        metrics = await stagehand.metrics()
-        # Stagehand 4.4 returns a pydantic StagehandMetrics model; accept a plain dict too.
-        fields = metrics if isinstance(metrics, dict) else metrics.model_dump()
-        prompt = int(fields.get("total_prompt_tokens") or 0)
-        completion = int(fields.get("total_completion_tokens") or 0)
-        return {
-            "input": prompt,
-            "cached_input": int(fields.get("total_cached_input_tokens") or 0),
-            "output": completion,
-            "reasoning": int(fields.get("total_reasoning_tokens") or 0),
-            "total": prompt + completion,
-        }
-    except Exception as error:  # noqa: BLE001 - the count is a nice-to-have; never let it replace the run's result
-        log.debug("Could not read Stagehand metrics: %s", error)
-        return None
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -138,6 +113,7 @@ def main(argv: list[str] | None = None) -> None:
     log.info(summary)
     log.info("Log: %s", run_log.path)
     run_log.close(result)
+    record_run(result, run_log.directory, args.log_dir)  # every run, including one that failed to start
     sys.exit(0 if result.get("status") == "DONE" else 1)
 
 

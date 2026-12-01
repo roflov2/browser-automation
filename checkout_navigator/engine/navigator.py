@@ -89,6 +89,7 @@ from checkout_navigator.engine.classifier import (
     unknown_placeholder_message,
     unknown_placeholders,
 )
+from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import StageTracker, is_aside, page_stage
 
 log = logging.getLogger(__name__)
@@ -1178,7 +1179,9 @@ async def _before_decision(
     """What a step does before observing: get past a late Microsoft sign-in bounce; go back to the product page after
     an add to cart that did not take, or to the checkout after a click that opened a terms / privacy / help page;
     else click a pending address suggestion or a 'Yes, use this address' confirmation as this step. Returns (acted,
-    terminal result or None)."""
+    terminal result or None). First of all, the run guard may end the run (broken model plumbing, token budget)."""
+    if (stop := await _guard_stop(stagehand, page, step, context, entry, history)) is not None:
+        return False, stop
     if is_microsoft_login(url := await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
         try:
             await clear_microsoft_login(page, context.get("hints") or {}, bool(context.get("headless")))
@@ -1273,6 +1276,22 @@ async def _observe(
     return elements
 
 
+async def _guard_stop(stagehand: Any, page: Any, step: int, context: dict[str, Any], entry: EntryClassification,
+                      history: list[str]) -> dict[str, Any] | None:  # fmt: skip
+    """The run guard's verdict before a step (run_guard.py): ERROR when the model plumbing is broken (judged on the
+    decisions so far), TOKEN_BUDGET once the run has spent MAX_RUN_TOKENS, else None."""
+    guard: RunGuard = context.setdefault("guard", RunGuard(max_tokens=int(context.get("max_run_tokens") or 0)))
+    llm = context.get("llm")
+    if (broken := guard.plumbing_failure(llm)) is not None:
+        log.error("  Model plumbing looks broken (%s); stopping", broken)
+        return _done("ERROR", step, await _url(page), error=f"model plumbing: {broken}", history=history, entry=entry)
+    if (spent := await guard.over_budget(stagehand, llm)) is not None:
+        log.warning("  Token budget spent: %s of %s tokens; stopping", f"{spent:,}", f"{guard.max_tokens:,}")
+        reason = f"{spent:,} tokens spent (cap {guard.max_tokens:,}, MAX_RUN_TOKENS)"
+        return _done("TOKEN_BUDGET", step, await _url(page), reason=reason, history=history, entry=entry)
+    return None
+
+
 async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
     """The control loop behind `reach_checkout`."""
     hints: dict[str, Any] = context.get("hints") or {}
@@ -1314,6 +1333,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         # 2. If no, what must we do to get there?
         decision = await determine_next_step(stagehand, elements, history, context)
         log.info("Step %d: %s | %s", step + 1, decision.instruction or "", decision.reason)
+        context["guard"].note_decision(decision.instruction, decision.reason)
         await snapshot(
             page, context, f"step-{step + 1:02d}_{decision.instruction or ('stuck' if decision.stuck else 'blocked')}"
         )

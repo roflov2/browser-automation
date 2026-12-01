@@ -539,6 +539,7 @@ class AzureLLM:
         self.limiter = limiter
         self._warned_throttle = False
         self.calls = 0
+        self.schema_reasks = 0  # answers that did not fit their schema and were asked again (run_guard reports it)
         self.total_tokens = 0
         self.input_tokens = 0
         self.output_tokens = 0
@@ -647,6 +648,7 @@ class AzureLLM:
         errors = schema_errors(structured_answer(text, schema), schema)
         if not errors:
             return response, None
+        self.schema_reasks += 1
         log.warning(
             f"  {self.provider} call {self.calls}: the {name} answer does not fit its schema "
             f"({'; '.join(errors[:MAX_REPORTED_ERRORS])}); asking once more"

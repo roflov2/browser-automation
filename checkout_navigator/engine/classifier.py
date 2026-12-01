@@ -1225,6 +1225,8 @@ async def determine_next_step(
                 # Without strict mode some models (DeepSeek on Together) drop `instruction` and put the action in
                 # `reason` only ("I'll type a search term"); a click guessed from target_index would then loop.
                 log.info("  the decision left out its instruction (%r); asking once more", decision.reason[:160])
+                if (guard := context.get("guard")) is not None:
+                    guard.note_violation("missing_instruction")
                 again = (
                     f"{prompt}\n\nYour previous answer left `instruction` out: {decision.model_dump_json()}. Answer "
                     "again with `instruction` set to the ONE atomic action your reason describes, e.g. \"Type "
