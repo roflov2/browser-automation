@@ -143,3 +143,61 @@ def test_popup_details_are_not_hashed() -> None:
     richer = {**dom, "overlay_text": "x", "popup_controls": [{"text": "Checkout", "xpath": "/a"}],
               "controls": [{"tag": "button", "text": "Checkout", "in_popup": True}]}  # fmt: skip
     assert compute_dom_hash(Observation(dom=dom)) == compute_dom_hash(Observation(dom=richer))
+
+
+X_ICON = '<svg width="24" height="24" viewBox="0 0 24 24"><path d="M5 5L19 19M19 5L5 19" stroke="#000"/></svg>'
+
+
+def bag_drawer(close_attrs: str) -> str:
+    """Myer's empty-bag drawer: a fixed panel whose x is an svg in a button with no text, aria-label or title."""
+    return (
+        '<div style="position: fixed; top: 0; right: 0; width: 500px; height: 100vh; background: #fff; z-index: 1006">'
+        f'<div style="position: relative"><h2>Your Bag is empty</h2><button type="submit" {close_attrs}'
+        f' style="position: absolute; top: 16px; right: 12px">{X_ICON}</button></div>'
+        '<p>Spend $99.00 more to get FREE standard delivery</p><a href="/">Continue Shopping</a></div>'
+    )
+
+
+@needs_chrome
+@pytest.mark.parametrize(
+    "close_attrs",
+    ['data-automation="slide-panel-close-button"', 'class="drawer__close"', 'id="btnClose"', 'data-testid="dismiss"'],
+)
+def test_an_icon_only_close_button_named_by_its_attributes_makes_a_popup(close_attrs: str, tmp_path: Path) -> None:
+    dom = scan(HEADER + bag_drawer(close_attrs), tmp_path)
+    assert dom["overlay"] is True
+    assert dom["overlay_text"].startswith("Your Bag is empty")
+    assert "Close" in {c["label"] for c in dom["popup_controls"]}
+
+
+@needs_chrome
+@pytest.mark.parametrize("attrs", ['class="is-closed"', 'data-automation="disclose-terms"', 'id="enclosure"', ""])
+def test_other_icon_buttons_are_not_close_controls(attrs: str, tmp_path: Path) -> None:
+    dom = scan(HEADER + bag_drawer(attrs), tmp_path)
+    assert dom["overlay"] is False
+
+
+def test_a_flagged_close_target_goes_to_the_popups_own_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Myer run: observe() offered only a hidden 'Similar products' x (off-screen) while the bag drawer was
+    open; 'Click the 'Close' button' must click the drawer's x by its scanned xpath."""
+    hidden_x = Action(selector="xpath=//aside[2]//button", description="Close button for 'Similar products' modal.",
+                      method="click", arguments=[])  # fmt: skip
+    dom = {"overlay": True, "overlay_text": "Your Bag is empty",
+           "popup_controls": [{"text": "", "label": "Close", "xpath": "/html[1]/body[1]/div[9]/div[1]/button[1]"},
+                              {"text": "Continue Shopping", "label": "", "xpath": "/html[1]/body[1]/div[9]/a[1]"}]}  # fmt: skip
+    acted: list[Any] = []
+
+    async def fake_act(_stagehand: Any, _page: Any, _instruction: str, **kwargs: Any) -> ActOutcome:
+        acted.append(kwargs["action"])
+        return ActOutcome(True, "clicked")
+
+    monkeypatch.setattr(navigator, "cdp_act", fake_act)
+    flagged = Observation(actions=[hidden_x], dom=dom, blocked={0: "off-screen"})
+    decision = NextAction(instruction="Click the 'Close' button", target=hidden_x)
+    assert asyncio.run(navigator.do_step(None, None, decision, NavigatorConfig().context(), flagged))
+    assert acted[-1].selector == "xpath=/html[1]/body[1]/div[9]/div[1]/button[1]"
+
+    # A target that is not flagged is kept.
+    clear = Observation(actions=[hidden_x], dom=dom)
+    assert asyncio.run(navigator.do_step(None, None, decision, NavigatorConfig().context(), clear))
+    assert acted[-1] is hidden_x

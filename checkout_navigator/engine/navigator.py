@@ -242,6 +242,14 @@ def popup_target(instruction: str, observed: Observation | None) -> Action | Non
                   method="click", arguments=[])  # fmt: skip
 
 
+def _flagged(action: Any, observed: Observation | None) -> bool:
+    """The observed action is flagged NOT CLICKABLE (covered, off-screen or hidden) in `observed`."""
+    if observed is None or not observed.blocked:
+        return False
+    index = next((i for i, a in enumerate(observed.actions) if a is action), None)
+    return index is not None and index in observed.blocked
+
+
 def on_visible_twin(action: Any, observed: Observation | None) -> Any:
     """The observed action, moved to its visible twin when it points at a hidden copy of a button (a cart's mobile-only
     'Checkout' with display: none beside the one on screen). Description and method are kept; cdp_act still runs the
@@ -288,8 +296,10 @@ async def do_step(
         action = typing_action(instruction, decision.target)
     elif variables:
         action = None
-    elif action is None:
-        action = popup_target(instruction, observed)  # a panel button the observe() list did not include
+    elif action is None or _flagged(action, observed):
+        # A panel button the observe() list did not include, or one it pointed at wrongly: on Myer 'Click the
+        # 'Close' button' named a hidden 'Similar products' panel's x, off-screen, while the bag drawer's x was open.
+        action = popup_target(instruction, observed) or action
     action = on_visible_twin(action, observed)
     outcome = await cdp_act(
         stagehand, page, instruction,

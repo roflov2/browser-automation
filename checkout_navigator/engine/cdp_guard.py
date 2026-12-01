@@ -689,16 +689,26 @@ JS_UNAVAILABLE = r"""
 # its text, its buttons and the panel element). The viewport is sampled on a grid with elementFromPoint; the
 # outermost fixed (or high z-index sticky) ancestor of each hit is a candidate when it is visible, at least 15% of
 # the viewport or 300x200 px, and holds a close control (a multiplication-sign x, Close, Dismiss, No thanks, Not now,
-# Maybe later, or an aria-label with "close"). The site's own chrome is left out: a short box (under half the
+# Maybe later, an aria-label with "close", or a text-less button whose id, class, name or data-* attribute has the word
+# close or dismiss, listed as 'Close'). The site's own chrome is left out: a short box (under half the
 # viewport's height) touching the top edge across 90% of the width (sticky header, promo bar) or holding the cart
 # link, and any box holding the search box. A full-screen wrapper (a dimmed backdrop holding a cart drawer) is a
 # popup when it leaves some backdrop showing: its text and buttons are read from its largest visible child panel.
 JS_POPUP = r"""
     const CLOSE_TEXT = /^(×|✕|✖|x|close|dismiss|no thanks|not now|maybe later)$/i;
+    // 'close' or 'dismiss' as a word of an id, class, name or data-* value: slide-panel-close-button, btnClose,
+    // closeIcon. Not 'closed', 'disclose' or 'enclosure'.
+    const CLOSE_ATTR = /(?:^|[\s_-])(?:[cC]lose|[dD]ismiss)(?=$|[\s_A-Z-])|[a-z](?:Close|Dismiss)(?=$|[\s_A-Z-])/;
+    const CLOSE_ATTR_CONTROL = 'button, [role="button"]';
     const isCloseControl = el => {
         const own = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
         const label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
-        return CLOSE_TEXT.test(own) || CLOSE_TEXT.test(label) || /close/i.test(el.getAttribute('aria-label') || '');
+        if (CLOSE_TEXT.test(own) || CLOSE_TEXT.test(label) || /close/i.test(el.getAttribute('aria-label') || '')) return true;
+        // An icon-only button (Myer's bag drawer: an svg x in <button data-automation="slide-panel-close-button">)
+        // has no text or label: its attributes name it.
+        if (own || label || !el.matches(CLOSE_ATTR_CONTROL)) return false;
+        return Array.from(el.attributes).some(a =>
+            (a.name === 'id' || a.name === 'class' || a.name === 'name' || a.name.startsWith('data-')) && CLOSE_ATTR.test(a.value));
     };
     const SEARCH_BOX = 'input[type="search"], [role="search"], [role="searchbox"], input[name*="search" i], input[placeholder*="search" i]';
     const CART_LINK = /\b(cart|bag|basket|trolley)\b/i;
@@ -773,7 +783,9 @@ JS_POPUP = r"""
             const r = el.getBoundingClientRect(), s = view.getComputedStyle(el);
             if (r.width < 2 || r.height < 2 || s.visibility === 'hidden' || s.display === 'none') continue;
             const text = clean(el.innerText || el.value || '').slice(0, 60);
-            const label = clean(el.getAttribute('aria-label') || el.getAttribute('title') || '').slice(0, 60);
+            // An icon-only close button named only by its attributes is listed as 'Close'.
+            const label = clean(el.getAttribute('aria-label') || el.getAttribute('title') || '').slice(0, 60)
+                || (!text && isCloseControl(el) ? 'Close' : '');
             if (text || label) found.push({ text, label, xpath: popupXpath(el) });
         }
         return found;
