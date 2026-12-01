@@ -166,7 +166,7 @@ How the adapter behaves:
 - **Schema repair.** Off-schema answers have forbidden keys dropped and missing nullable keys filled with null, and the model is asked once more if the answer still doesn't fit.
 - **Rate limits.** Calls are paced over a rolling minute to stay under the deployment's limits (150,000 tokens and 900 requests a minute by default; set `AZURE_OPENAI_TPM_LIMIT` and `AZURE_OPENAI_RPM_LIMIT` to match your deployment). A call's tokens are estimated from the prompt size until the reply reports the real count. A screenshot counts at its fixed cost, not its base64 length. Each pause is logged, and the total pause is reported at the end.
 - **Direct calls for decisions and Step 0.** The per-step decision and the Step-0 classification don't go through Stagehand's `extract()`, which would attach the page's whole accessibility snapshot (about 30k tokens on a heavy homepage). The decision prompt already lists the observed elements, form state, headings and history. Step 0 sends only the viewport screenshot (at `detail: "low"`, a fixed ~85 tokens). Other providers keep `extract()`.
-- **Retries.** Throttling, server errors and dropped connections are retried up to three times, honouring `retry-after` (at most 60 s), and each retry is logged.
+- **Retries.** A throttle (429) waits at least what the endpoint asks (the longer of `retry-after` and `retry-after-ms`, at most 60 s, plus up to 1 s of jitter) and is retried for up to 90 s after the first one; the wait applies to every call, not only the throttled one. Server errors and dropped connections are retried up to three times. Each retry is logged, and a 429 that arrives below the configured `TOKENS_PER_MINUTE` is flagged once (the quota may be shared or lower).
 
 Requirements:
 

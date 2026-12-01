@@ -15,10 +15,13 @@ import asyncio
 import contextlib
 import json
 import logging
+import random
 import re
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from checkout_navigator.config import AzureConfig, ConfigError
@@ -33,8 +36,12 @@ log = logging.getLogger(__name__)
 SCOPE = "https://cognitiveservices.azure.com/.default"
 REFRESH_MARGIN_SECONDS = 300  # fetch a new token this long before the current one expires
 FENCED_JSON = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
-MAX_ATTEMPTS = 4  # one call plus three retries on a throttle (429), a server error or a dropped connection
+MAX_ATTEMPTS = 4  # one call plus three retries on a server error or a dropped connection
 MAX_WAIT_SECONDS = 60.0
+# A throttle (429) is retried until this long after the first one, not a fixed number of times: an observe that gives
+# up leaves the next decision blind, which costs a whole step anyway.
+RATE_LIMIT_BUDGET_SECONDS = 90.0
+MAX_JITTER_SECONDS = 1.0
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 RETRY_ERRORS = {"APIConnectionError", "APITimeoutError"}  # by name: openai is an optional import
 WINDOW_SECONDS = 60.0  # Azure's rate limits are per minute
@@ -342,18 +349,33 @@ def _int_header(headers: Any, name: str) -> int | None:
         return None
 
 
-def retry_after(headers: Any) -> float | None:
-    """How long the endpoint asked us to wait, in seconds (Azure sends retry-after-ms and/or retry-after)."""
-    milliseconds = _header(headers, "retry-after-ms")
-    seconds = _header(headers, "retry-after")
+def _seconds(value: str | None, scale: float = 1.0) -> float | None:
+    """A Retry-After value in seconds: a number (times `scale`) or an HTTP date. None if it is neither."""
+    if value is None:
+        return None
     try:
-        if milliseconds is not None:
-            return float(milliseconds) / 1000
-        if seconds is not None:
-            return float(seconds)
+        return max(0.0, float(value) * scale)
     except ValueError:
         pass
-    return None
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+
+
+def retry_after(headers: Any) -> float | None:
+    """How long the endpoint asked us to wait, in seconds: the longer of retry-after-ms and retry-after (seconds or
+    an HTTP date). A gateway in front of Azure can send a small retry-after-ms next to a much longer retry-after;
+    the longer one is the one that holds."""
+    waits = [
+        w
+        for w in (_seconds(_header(headers, "retry-after-ms"), 0.001), _seconds(_header(headers, "retry-after")))
+        if w is not None
+    ]
+    return max(waits) if waits else None
 
 
 def endpoint_message(error: BaseException) -> str:
@@ -415,7 +437,18 @@ class RateLimiter:
         self._clock = clock
         self._booked: deque[list[float]] = deque()  # [time, tokens] per call in the window
         self._lock = asyncio.Lock()
+        self._cool_until = 0.0  # no call starts before this (the endpoint said to back off)
         self.waited_seconds = 0.0
+
+    def cool_down(self, seconds: float) -> None:
+        """The endpoint throttled a call and asked for `seconds` of quiet: every call waits until then, not only the
+        one that failed (Stagehand's observe and the direct decision calls share this limiter)."""
+        self._cool_until = max(self._cool_until, self._clock() + seconds)
+
+    def used_tokens(self) -> int:
+        """Tokens booked in the last minute."""
+        self._expire(self._clock())
+        return int(sum(entry[1] for entry in self._booked))
 
     def _expire(self, now: float) -> None:
         while self._booked and self._booked[0][0] <= now - WINDOW_SECONDS:
@@ -441,11 +474,17 @@ class RateLimiter:
             while True:
                 now = self._clock()
                 self._expire(now)
-                wait = self._wait_for(tokens, now)
+                cooling = self._cool_until - now
+                wait = max(self._wait_for(tokens, now), cooling)
                 if wait <= 0:
                     entry = [now, float(tokens)]
                     self._booked.append(entry)
                     return entry
+                if cooling >= wait:
+                    log.info(f"  Azure OpenAI call {call}: waiting {wait:.1f}s, as the endpoint asked (Retry-After)")
+                    self.waited_seconds += wait
+                    await self._sleep(wait)
+                    continue
                 used = int(sum(entry[1] for entry in self._booked))
                 counts = []
                 if self.tokens_per_minute:
@@ -469,8 +508,10 @@ class AzureLLM:
     """The Stagehand LLM callback: one chat completion on the Azure deployment per Stagehand model request.
 
     Throttles (429), server errors and dropped connections are retried here rather than inside the OpenAI client
-    (which retries silently), so each one is printed with the endpoint's message. Before each attempt the call waits,
-    if it must, to stay under the deployment's per-minute token and request limits (`RateLimiter`).
+    (which retries silently), so each one is printed with the endpoint's message. A 429's Retry-After becomes a
+    cool-down every call waits out (`RateLimiter.cool_down`), and 429s are retried within a time budget
+    (RATE_LIMIT_BUDGET_SECONDS). Before each attempt the call waits, if it must, to stay under the deployment's
+    per-minute token and request limits (`RateLimiter`).
     Tokens are counted across every call of the session (`total_tokens`) and the total is logged with each call.
 
     A structured answer is checked against the request's schema before Stagehand sees it (Stagehand's own check
@@ -479,12 +520,19 @@ class AzureLLM:
     """
 
     def __init__(
-        self, client: Any, deployment: str, sleep: Any = asyncio.sleep, limiter: RateLimiter | None = None
+        self,
+        client: Any,
+        deployment: str,
+        sleep: Any = asyncio.sleep,
+        limiter: RateLimiter | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.client = client
         self.deployment = deployment
         self._sleep = sleep
+        self._clock = clock
         self.limiter = limiter
+        self._warned_throttle = False
         self.calls = 0
         self.total_tokens = 0
         self.input_tokens = 0
@@ -494,7 +542,9 @@ class AzureLLM:
         self.calls += 1
         call = self.calls
         estimate = estimate_tokens(messages, options)
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        attempt, first_throttle = 0, None
+        while True:
+            attempt += 1
             booking = await self.limiter.acquire(estimate, call) if self.limiter else None
             started = time.monotonic()
             try:
@@ -504,25 +554,31 @@ class AzureLLM:
             except asyncio.CancelledError:
                 log.warning(
                     f"  Azure OpenAI call {call} abandoned after {time.monotonic() - started:.1f}s "
-                    f"(attempt {attempt}/{MAX_ATTEMPTS}): the caller timed out or was cancelled"
+                    f"(attempt {attempt}): the caller timed out or was cancelled"
                 )
                 raise
             except Exception as error:
                 status = getattr(error, "status_code", None)
                 headers = getattr(getattr(error, "response", None), "headers", None)
-                retryable = status in RETRY_STATUSES or type(error).__name__ in RETRY_ERRORS
+                if status == 429:
+                    first_throttle = self._clock() if first_throttle is None else first_throttle
+                    self._note_throttle()
+                wait = self._retry_wait(error, status, headers, attempt, first_throttle)
                 request_id = _header(headers, "apim-request-id") or _header(headers, "x-request-id")
+                limit = "" if status == 429 else f"/{MAX_ATTEMPTS}"
                 detail = (
                     f"Azure OpenAI call {call} failed after {time.monotonic() - started:.1f}s "
-                    f"(attempt {attempt}/{MAX_ATTEMPTS}): {status or type(error).__name__} {endpoint_message(error)}"
+                    f"(attempt {attempt}{limit}): {status or type(error).__name__} {endpoint_message(error)}"
                     + (f" | request id {request_id}" if request_id else "")
                 )
-                if not retryable or attempt == MAX_ATTEMPTS:
+                if wait is None:
                     log.warning(f"  {detail} | giving up")
                     raise
-                wait = min(retry_after(headers) or 2.0**attempt, MAX_WAIT_SECONDS)
                 log.warning(f"  {detail} | retrying in {wait:.1f}s")
-                await self._sleep(wait)
+                if status == 429 and self.limiter is not None:
+                    self.limiter.cool_down(wait)  # every call waits, in acquire(), not only this one
+                else:
+                    await self._sleep(wait)
                 continue
             response = raw.parse()
             usage = getattr(response, "usage", None)
@@ -539,7 +595,36 @@ class AzureLLM:
                 f" | {self.total_tokens:,} tokens over {call} calls so far"
             )
             return response
-        raise AssertionError("unreachable")
+
+    def _retry_wait(
+        self, error: BaseException, status: int | None, headers: Any, attempt: int, first_throttle: float | None
+    ) -> float | None:
+        """Seconds to wait before trying again, or None to give up. A throttle (429) waits at least what the endpoint
+        asked (Retry-After), plus jitter, and is retried until RATE_LIMIT_BUDGET_SECONDS after the first one; other
+        retryable errors get MAX_ATTEMPTS."""
+        if status == 429:
+            if first_throttle is not None and self._clock() - first_throttle >= RATE_LIMIT_BUDGET_SECONDS:
+                return None
+            asked = max(retry_after(headers) or 0.0, 2.0**attempt)
+            return min(asked, MAX_WAIT_SECONDS) + random.uniform(0, MAX_JITTER_SECONDS)
+        retryable = status in RETRY_STATUSES or type(error).__name__ in RETRY_ERRORS
+        if not retryable or attempt >= MAX_ATTEMPTS:
+            return None
+        return min(retry_after(headers) or 2.0**attempt, MAX_WAIT_SECONDS)
+
+    def _note_throttle(self) -> None:
+        """Once per session: a 429 while the limiter still sees headroom means the deployment's real limit is lower
+        than configured, or shared with other users."""
+        limiter = self.limiter
+        if self._warned_throttle or limiter is None or not limiter.tokens_per_minute:
+            return
+        used = limiter.used_tokens()  # the throttled call's own booking included
+        if used < limiter.tokens_per_minute:
+            self._warned_throttle = True
+            log.warning(
+                f"  The endpoint is throttling at {used:,} tokens in the last minute, below the configured "
+                f"TOKENS_PER_MINUTE={limiter.tokens_per_minute}; the quota may be shared or lower than configured"
+            )
 
     async def _checked(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> tuple[Any, Any | None]:
         """One structured completion checked against its schema, re-asked once with the errors if it does not fit.
