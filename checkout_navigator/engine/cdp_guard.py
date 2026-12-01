@@ -61,6 +61,14 @@ HICCUP_PAUSE_S = 1.0
 MAX_HICCUP_RETRIES = 2
 
 
+# The browser window or its CDP connection is gone (the user closed it, Chrome crashed): no later step can work.
+BROWSER_GONE = re.compile(
+    r"rpc client is closed|target (?:page, context or browser has been )?closed|browser has been closed"
+    r"|cdp connection closed",
+    re.IGNORECASE,
+)
+
+
 def is_transient(error: BaseException) -> bool:
     return any(phrase in str(error) for phrase in TRANSIENT_ERRORS)
 
@@ -76,6 +84,10 @@ class CheckoutReachedInterrupt(Exception):
 
 class LoginWallBlocked(Exception):
     """A mandatory sign-in, CAPTCHA or bot check stands in the way and there is no guest path."""
+
+
+class BrowserGone(Exception):
+    """The browser or its connection closed: the run ends as ERROR ('browser closed'), never as a sign-in wall."""
 
 
 class ActionRefused(Exception):
@@ -552,15 +564,30 @@ async def wait_out_microsoft_login(page: Any, timeout_ms: int = 5000) -> bool:
 
     True if the browser is not (or no longer) on a Microsoft sign-in page; False if it is still there, i.e. the
     network wants an actual sign-in.
+
+    Raises BrowserGone when the browser's URL cannot be read because the browser or its connection closed: that is
+    not a sign-in. Any other failure to read the URL counts as not being on a sign-in page (the next step looks again).
     """
-    with contextlib.suppress(*BROWSER_ERRORS):
-        if not is_microsoft_login(str(await page.url())):
-            return True
+    url = await _current_url(page)
+    if url is None or not is_microsoft_login(url):
+        return True
     log.info("  On a Microsoft (Azure) sign-in page; waiting up to %d ms for it to return to the site", timeout_ms)
     if await wait_until(page, JS_OFF_MICROSOFT_LOGIN, timeout_ms):
         await settle(page)
         return True
+    await _current_url(page)  # a browser closed while we waited is an error, not a sign-in left undone
     return False
+
+
+async def _current_url(page: Any) -> str | None:
+    """The page's URL; None if it cannot be read. Raises BrowserGone when the browser or its connection closed."""
+    try:
+        return str(await page.url())
+    except BROWSER_ERRORS as error:
+        if BROWSER_GONE.search(str(error)):
+            raise BrowserGone(str(error)) from error
+        log.debug("Could not read the URL: %s", error)
+        return None
 
 
 async def safe_evaluate(page: Any, expression: str, default: Any = None) -> Any:

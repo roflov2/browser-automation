@@ -34,8 +34,10 @@ from checkout_navigator.engine.archetype import (
 )
 from checkout_navigator.engine.cdp_guard import (
     BROWSER_ERRORS,
+    BROWSER_GONE,
     DESCRIBE_LIMIT,
     ActionRefused,
+    BrowserGone,
     CheckoutReachedInterrupt,
     LoginWallBlocked,
     Observation,
@@ -77,14 +79,6 @@ log = logging.getLogger(__name__)
 
 SCREENSHOT_TIMEOUT_S = 10.0
 SCREENSHOT_QUALITY = 70  # JPEG: a viewport shot is ~100-200 KB
-# The browser window or its CDP connection is gone (the user closed it, Chrome crashed): no later step can work.
-BROWSER_GONE = re.compile(
-    r"rpc client is closed|target (?:page, context or browser has been )?closed|browser has been closed"
-    r"|cdp connection closed",
-    re.IGNORECASE,
-)
-
-
 async def snapshot(page: Any, context: dict[str, Any], name: str) -> None:
     """Save the viewport as <screenshot_dir>/<name>.jpg. Best effort: a failed screenshot never stops the run."""
     directory: Path | None = context.get("screenshot_dir")
@@ -435,6 +429,8 @@ async def _act(
                      history=history, entry=entry)  # fmt: skip
     except LoginWallBlocked as blocked:
         return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
+    except BrowserGone as gone:
+        return browser_closed(step, gone, url_before, history, entry)
     except SelfExplainedRefusal as refused:  # an unknown placeholder, a covered or off-screen target
         log.info("  Refused: %s", refused)
         history.append(f"step {step}: {decision.instruction} refused: {refused}")
@@ -445,9 +441,7 @@ async def _act(
         return None
     except BROWSER_ERRORS as error:
         if BROWSER_GONE.search(str(error)):
-            log.error("  Browser closed: %s", str(error)[:200])
-            return _done("ERROR", step, "", reason="browser closed", error=str(error)[:200], history=history,
-                         entry=entry)  # fmt: skip
+            return browser_closed(step, error, url_before, history, entry)
         log.warning("  Step failed: %s", str(error)[:200])
         history.append(f"step {step}: {decision.instruction} failed: {str(error)[:120]}")
         return None
@@ -457,6 +451,15 @@ async def _act(
     note = _outcome_note(done, elements, after, url_after, decision)
     history.append(f"step {step}: {decision.instruction} -> {note}")
     return None
+
+
+def browser_closed(
+    step: int, error: BaseException, last_url: str, history: list[str], entry: EntryClassification | None = None
+) -> dict[str, Any]:
+    """The run's end when the browser or its connection closed (the window was closed, Chrome crashed): ERROR."""
+    log.error("  Browser closed: %s (last known URL: %s)", str(error)[:200], last_url or "(none)")
+    return _done("ERROR", step, "", entry=entry, reason="browser closed", error=str(error)[:200],
+                 last_url=last_url, history=history)  # fmt: skip
 
 
 async def _open_start_page(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> None:
@@ -664,13 +667,28 @@ async def _before_decision(
 ) -> tuple[bool, dict[str, Any] | None]:
     """What a step does before observing: get past a late Microsoft sign-in bounce, then click a pending address
     suggestion or a 'Yes, use this address' confirmation as this step. Returns (acted, terminal result or None)."""
-    if is_microsoft_login(await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
+    if is_microsoft_login(url := await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
         try:
             await clear_microsoft_login(page, context.get("hints") or {}, bool(context.get("headless")))
         except LoginWallBlocked as blocked:
             await snapshot(page, context, f"step-{step + 1:02d}_blocked")
             return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
+        except BrowserGone as gone:
+            return False, browser_closed(step, gone, url, history, entry)
     return await _address_step(stagehand, page, step, context, entry, follow, history)
+
+
+async def _start(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any] | None:
+    """Open the start page and get past any sign-in bounce or queue. A terminal result if that fails, else None."""
+    await _open_start_page(stagehand, page, start_url, context)
+    try:
+        await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
+    except LoginWallBlocked as blocked:
+        await snapshot(page, context, "step-00_blocked")
+        return _done("BLOCKED", 0, await _url(page), reason=str(blocked))
+    except BrowserGone as gone:
+        return browser_closed(0, gone, start_url, [])
+    return None
 
 
 async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
@@ -679,12 +697,8 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     timeout = int(context.get("llm_timeout_ms") or 90_000)
     history: list[str] = []
 
-    await _open_start_page(stagehand, page, start_url, context)
-    try:
-        await _arrive(page, hints, bool(context.get("headless")))
-    except LoginWallBlocked as blocked:
-        await snapshot(page, context, "step-00_blocked")
-        return _done("BLOCKED", 0, await _url(page), reason=str(blocked))
+    if (result := await _start(stagehand, page, start_url, context)) is not None:
+        return result
 
     entry = await _step_zero(stagehand, page, start_url, context)
     prev_state: tuple[str, str] | None = None
