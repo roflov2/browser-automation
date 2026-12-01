@@ -928,8 +928,18 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
     )  # fmt: skip
     unavailable, blocked = await actions_checked(page, actions)
     if blocked:
-        log.debug("  not clickable: %s", "; ".join(f"[{i}] {r}" for i, r in sorted(blocked.items())))
-    return Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked)
+        log.debug("  not clickable: %s", "; ".join(
+            f"[{i}] {_short_description(actions[i])!r} {r}" for i, r in sorted(blocked.items()) if i < len(actions)
+        ))  # fmt: skip
+    observed = Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked)
+    log.debug("  observed elements:\n%s", observed.describe())  # the only record of what the model was offered
+    return observed
+
+
+def _short_description(action: Any, limit: int = 50) -> str:
+    """An observed action's description for the log, cut to `limit` characters."""
+    text = " ".join(str(getattr(action, "description", "") or "").split()) or "(no description)"
+    return text if len(text) <= limit else f"{text[: limit - 1]}…"
 
 
 async def actions_checked(
@@ -963,11 +973,12 @@ async def _refuse_if_blocked(page: Any, action: Any) -> None:
     """TargetNotClickable for a target covered by a popup or off-screen in a carousel: the click would land on the
     popup or on nothing. Hidden targets are left to Stagehand (it may still reach them)."""
     reason = await action_blocked(page, action)
+    name = _short_description(action)
     if reason.startswith("covered by"):
-        log.info("  Not acting: the target is %s", reason)
+        log.info("  Not acting: %r is %s", name, reason)
         raise TargetNotClickable(f"the target is {reason}; close that popup first")
     if reason == "off-screen":
-        log.info("  Not acting: the target is off-screen")
+        log.info("  Not acting: %r is off-screen", name)
         raise TargetNotClickable(
             "the target is off-screen in a carousel; choose a visible item or use the carousel's arrows"
         )
