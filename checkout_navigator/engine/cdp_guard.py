@@ -102,6 +102,15 @@ class UnknownPlaceholder(SelfExplainedRefusal):
     """The instruction types a %name% placeholder the persona does not define: Stagehand would type it literally."""
 
 
+class TargetDisabled(SelfExplainedRefusal):
+    """The click names a disabled button: it cannot work until the form is finished. The navigator re-raises it with
+    what blocks the form."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"'{name}' is disabled")
+        self.name = name
+
+
 class TargetNotClickable(SelfExplainedRefusal):
     """The element is covered by a popup or off-screen (a closed panel, or a carousel slide): clicking it would hit
     something else or nothing at all."""
@@ -916,6 +925,43 @@ JS_SCAN = (
         }
         return false;
     };
+    // A field's validation error, as a shopper sees it: the text an aria-errormessage / aria-describedby points at
+    // (aria-describedby only for an invalid field, or text that looks like an error), else a visible alert, live
+    // region or error-styled text in the field's own group (the wrapper holding no other field). 'invalid' when the
+    // field is marked invalid (aria-invalid, or :user-invalid after a submit) with no text to show. '' if none.
+    const ERROR_BOX = '[role="alert"], [aria-live]:not([aria-live="off"]), [class*="error" i], [class*="invalid" i], '
+        + '[id*="error" i], [data-error]';
+    const FIELDS = 'input:not([type="hidden"]), select, textarea';
+    const errorText = n => { const t = clean(n && vis(n) ? n.innerText : ''); return t.length <= 200 ? t : ''; };
+    const fieldError = (el, doc) => {
+        const tag = el.tagName;
+        if (!/^(INPUT|SELECT|TEXTAREA)$/.test(tag) && el.getAttribute('role') !== 'combobox') return '';
+        if (/^(submit|button|hidden|image|reset)$/i.test(el.getAttribute('type') || '')) return '';
+        let invalid = el.getAttribute('aria-invalid') === 'true';
+        try { invalid = invalid || el.matches(':user-invalid'); } catch (e) {}
+        const own = clean(labelOf(el, doc)).toLowerCase();
+        const ok = t => t && t.toLowerCase() !== own && !own.startsWith(t.toLowerCase());
+        const byIds = attr => (el.getAttribute(attr) || '').split(/\s+/).filter(Boolean).map(id => doc.getElementById(id));
+        for (const n of byIds('aria-errormessage')) { const t = errorText(n); if (ok(t)) return t.slice(0, 80); }
+        for (const n of byIds('aria-describedby')) {
+            if (!n) continue;
+            const t = errorText(n);
+            if (ok(t) && (invalid || n.matches(ERROR_BOX) || n.closest('[class*="error" i]'))) return t.slice(0, 80);
+        }
+        let group = null;
+        for (let n = el.parentElement, i = 0; n && n !== doc.body && i < 4; n = n.parentElement, i++) {
+            if (n.querySelectorAll(FIELDS).length > 1) break;
+            group = n;
+        }
+        if (group) {
+            for (const n of group.querySelectorAll(ERROR_BOX)) {
+                if (n === el || n.contains(el) || n.matches(FIELDS)) continue;
+                const t = errorText(n);
+                if (ok(t)) return t.slice(0, 80);
+            }
+        }
+        return invalid ? 'invalid' : '';
+    };
     const sel = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
         + '[role="checkbox"], [role="combobox"], input:not([type="hidden"]), select, textarea';
     // Auto-rotating carousels change the page on their own; their controls, headings and text are kept out of the
@@ -961,6 +1007,8 @@ JS_SCAN = (
             }
             if (isChoice(el)) { control.choice = true; control.group = groupOf(el, doc); control.option = optionOf(el, doc); }
             if (isLookup(el)) control.lookup = true;
+            const error = fieldError(el, doc);
+            if (error) control.error = error;
             if (!control.text && !control.label && !control.option) continue;
             if (control.a11y_hidden) out.a11y_hidden_count++;
             out.controls.push(control);
@@ -1190,7 +1238,7 @@ async def actions_unavailable(page: Any, actions: list[Any]) -> dict[int, str]:
 
 # What makes two scans of the same screen differ; a11y_hidden is diagnostic only, not hashed.
 HASHED_CONTROL_KEYS = (
-    "tag", "role", "text", "label", "value", "checked", "disabled", "unavailable", "unavailable_options",
+    "tag", "role", "text", "label", "value", "checked", "disabled", "unavailable", "unavailable_options", "error",
 )  # fmt: skip
 
 
@@ -1484,6 +1532,15 @@ JS_DROPDOWN_OPTION_UNAVAILABLE = (
     return hit ? hit.reason : '';
 })"""
 )
+# Whether the button (or link) an xpath names is disabled: natively, or by aria-disabled on it or its button.
+JS_DISABLED = r"""(xpath => {
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return false; }
+    if (!el || el.nodeType !== 1) return false;
+    const control = el.closest('button, [role="button"], input[type="submit"], input[type="button"], a') || el;
+    return !!(control.disabled || control.getAttribute('aria-disabled') === 'true');
+})"""
 JS_PAGE_STATE = r"""(() => {
     const text = document.body ? document.body.innerText : '';
     let hash = 0;
@@ -1507,6 +1564,26 @@ async def element_text(page: Any, selector: str) -> str:
         return ""
     value = await safe_evaluate(page, f"{JS_ELEMENT_TEXT}({json.dumps(xpath)})", default="")
     return value if isinstance(value, str) else ""
+
+
+async def element_disabled(page: Any, selector: str) -> bool:
+    """True when the element a selector names is a disabled button (main frame only)."""
+    xpath = _xpath(selector)
+    if not xpath:
+        return False
+    return bool(await safe_evaluate(page, f"{JS_DISABLED}({json.dumps(xpath)})", default=False))
+
+
+CLICK_METHODS = frozenset({"click", "doubleClick"})
+
+
+async def _refuse_if_disabled(page: Any, action: Any) -> None:
+    """TargetDisabled for a click on a disabled button: the press cannot do anything."""
+    if str(getattr(action, "method", "") or "") not in CLICK_METHODS:
+        return
+    if await element_disabled(page, str(getattr(action, "selector", "") or "")):
+        log.info("  Not acting: %r is disabled", _short_description(action))
+        raise TargetDisabled(_short_description(action, 60))
 
 
 async def brake_check(page: Any, action: Any, instruction: str | None, never_click: re.Pattern[str] | None) -> None:
@@ -1614,6 +1691,7 @@ async def cdp_act(
     # 3. Check the element, then act, retrying once after a detached frame without ever clicking twice.
     await brake_check(page, action, None, never_click)
     await _refuse_if_blocked(page, action)
+    await _refuse_if_disabled(page, action)
     before = await _page_state(page)
     try:
         result = await stagehand.act(action, **options)
