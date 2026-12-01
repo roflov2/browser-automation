@@ -103,8 +103,9 @@ ARCHETYPE_INSTRUCTIONS: dict[SiteArchetype, str] = {
         "of stock: go back and open a different product (the one exception to keeping the opened product). Never change an option shown under 'Already selected'. Then click "
         "'Buy now' or 'Add to cart'. If 'Add to cart' changed nothing (same URL, same cart count, an inline error), "
         "look for an unselected required option instead of clicking it again. After 'Add to cart' succeeds, go "
-        "straight to the cart or checkout (a 'Checkout' / 'View bag' button in an open panel counts) and proceed to "
-        "guest checkout. Click 'Add to cart' or 'Buy now' only on a product page, or on a product card's own button "
+        "straight to the cart or checkout and proceed to guest checkout. If a cart or bag panel / drawer opened after "
+        "'Add to cart', click its 'Checkout' (or 'View cart' / 'Review cart' / 'View bag') button. Never close the "
+        "panel or decline its offers first: its add-on offers are optional and don't need answering. Click 'Add to cart' or 'Buy now' only on a product page, or on a product card's own button "
         "listed in the observed elements; never the header cart or bag icon."
     ),
     SiteArchetype.LOCATION_DELIVERY: (
