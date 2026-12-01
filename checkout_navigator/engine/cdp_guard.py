@@ -760,6 +760,21 @@ JS_SCAN = (
         if (!text && !['on', 'true', ''].includes(String(el.value || '').toLowerCase())) text = clean(String(el.value));
         return text.slice(0, 40);
     };
+    // A text field that searches as you type (an address finder): a combobox, aria-autocomplete / aria-expanded, a
+    // datalist, or a search icon beside it.
+    const SEARCH_ICON = '[class*="search" i]:not(input), [aria-label*="search" i]:not(input), [data-icon*="search" i], '
+        + 'img[alt*="search" i], [class*="magnif" i]';
+    const isLookup = el => {
+        if (el.tagName !== 'INPUT' || /^(checkbox|radio|submit|button|hidden|image|reset)$/i.test(el.type || '')) return false;
+        if (el.getAttribute('role') === 'combobox' || el.hasAttribute('aria-autocomplete') || el.hasAttribute('aria-expanded')
+            || el.hasAttribute('list')) return true;
+        // Only the field's own wrapper (it holds no other field): a form's search icon is not this field's.
+        for (let n = el.parentElement, i = 0; n && i < 2; n = n.parentElement, i++) {
+            if (n.querySelectorAll('input:not([type="hidden"]), select, textarea').length > 1) break;
+            try { if (Array.from(n.querySelectorAll(SEARCH_ICON)).some(x => x !== el && !x.contains(el))) return true; } catch (e) {}
+        }
+        return false;
+    };
     const sel = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
         + '[role="checkbox"], [role="combobox"], input:not([type="hidden"]), select, textarea';
     // Auto-rotating carousels change the page on their own; their controls, headings and text are kept out of the
@@ -803,6 +818,7 @@ JS_SCAN = (
                 }
             }
             if (isChoice(el)) { control.choice = true; control.group = groupOf(el, doc); control.option = optionOf(el, doc); }
+            if (isLookup(el)) control.lookup = true;
             if (!control.text && !control.label && !control.option) continue;
             if (control.a11y_hidden) out.a11y_hidden_count++;
             out.controls.push(control);

@@ -686,13 +686,15 @@ def target_matches_instruction(instruction: str, description: str) -> bool:
 CLICK_VERB = re.compile(r"^\W*(?:click|press|tap|open)\b", re.IGNORECASE)
 TYPE_VERB = re.compile(r"^\W*(?:type|enter|fill)\b", re.IGNORECASE)
 TYPED_WITH = re.compile(r"\bwith\b(?=\s*['\"‘“])", re.IGNORECASE)
+INTO = re.compile(r"\b(?:into|in|to|on)\b", re.IGNORECASE)
 
 
 def typed_text(instruction: str | None) -> str | None:
     """What a typing instruction types: its first placeholder (%address%) if it has one, else the first quoted string
     after the verb ("Type 'Sydney' into ..." -> Sydney; apostrophes inside stay: 'O'Brien'), or after "with" in "Fill
     the 'City' field with 'Sydney'". None for any other
-    instruction, or a typing one that quotes nothing."""
+    instruction, a typing one that quotes nothing, or one whose only quotes name the field ("Type the relevant
+    suburb into the 'Suburb' field"): typing that would type the field's own label."""
     verb = TYPE_VERB.search(instruction or "")
     if verb is None or instruction is None:
         return None
@@ -702,7 +704,78 @@ def typed_text(instruction: str | None) -> str | None:
     if (with_ := TYPED_WITH.search(rest)) is not None:
         rest = rest[with_.end() :]  # "Fill the 'Email' field with 'a'": the text comes after "with", not the label
     quoted = QUOTED_LABEL.search(rest)
-    return quoted.group(1) if quoted is not None else None
+    if quoted is None or INTO.search(rest[: quoted.start()]):
+        return None  # "Type the relevant suburb into the 'Suburb' field": the quotes name the field, not the text
+    return quoted.group(1)
+
+
+NO_TYPED_TEXT = (
+    "say exactly what to type: a placeholder from the test data (e.g. %email%) or text in quotes, e.g. "
+    "\"Type 'Sydney' into the 'City' field\""
+)
+# Fields an address lookup fills by itself once its suggestion is chosen.
+ADDRESS_FIELD_PART = re.compile(
+    r"\b(?:suburb|city|town|post\s*code|postal\s*code|zip|state|territory|province)\b", re.IGNORECASE
+)
+ADDRESS_WORD = re.compile(r"\baddress\b", re.IGNORECASE)
+NOT_LOOKUP_ADDRESS = re.compile(r"\be-?mail\s*address\b|\baddress\s*line\s*[2-9]\b|\bline\s*[2-9]\b", re.IGNORECASE)
+LOOKUP_WORDING = re.compile(
+    r"start typing|address\s*(?:finder|lookup|search)|(?:find|search\s*(?:for)?)\s*(?:your\s*|an?\s*)?address",
+    re.IGNORECASE,
+)
+
+
+def address_lookup(dom: dict[str, Any]) -> dict[str, Any] | None:
+    """The page's address lookup field: a text input named 'address' (not an email address or address line 2) that
+    searches as you type (a combobox, aria-autocomplete, a datalist, a search icon: the scan's `lookup`) or says so
+    ('Start typing your address'). None if the page has none."""
+    for control in dom.get("controls") or []:
+        if not isinstance(control, dict):
+            continue
+        name = f"{control.get('label') or ''} {control.get('text') or ''}"
+        if not ADDRESS_WORD.search(name) or NOT_LOOKUP_ADDRESS.search(name):
+            continue
+        if control.get("tag") != "input" and control.get("role") != "combobox":
+            continue
+        if control.get("lookup") or control.get("role") == "combobox" or LOOKUP_WORDING.search(name):
+            return control
+    return None
+
+
+def field_label(control: dict[str, Any]) -> str:
+    """A scanned field's name as a shopper would read it: the first part of its label ('Address')."""
+    first = next((part.strip() for part in str(control.get("label") or "").split("|") if part.strip()), "")
+    return first[:40] or "Address"
+
+
+def typed_field(instruction: str, target: Any = None) -> str:
+    """What the typing instruction types into: the chosen element's description, else the labels it quotes other
+    than the typed text ("Type '2615' into the 'Postcode' field" -> Postcode)."""
+    description = str(getattr(target, "description", "") or "") if target is not None else ""
+    if description:
+        return description
+    typed = typed_text(instruction)
+    return " ".join(label for label in QUOTED_LABEL.findall(instruction or "") if label != typed)
+
+
+def address_part_message(lookup: dict[str, Any]) -> str:
+    return (
+        f"don't type the suburb, state or postcode: type %address% into the '{field_label(lookup)}' field, choose its "
+        "suggestion, and these fill themselves. If the site asks 'Is this address correct?', click 'Yes, use this "
+        "address'"
+    )
+
+
+def address_part_refusal(instruction: str, target: Any, dom: dict[str, Any]) -> str | None:
+    """The refusal for typing a suburb, city, state or postcode by hand on a page with an address lookup; None when
+    the step is fine (it types %address%, the field is the address itself, or there is no lookup)."""
+    if (typed_text(instruction) or "").lower() == "%address%":
+        return None
+    field = typed_field(instruction, target)
+    if not ADDRESS_FIELD_PART.search(field) or ADDRESS_WORD.search(field):
+        return None
+    lookup = address_lookup(dom)
+    return address_part_message(lookup) if lookup is not None else None
 
 
 KEY_NAME = re.compile(r"^\s*(?:enter|return|escape|esc|tab|space)\s*(?:key)?\s*$", re.IGNORECASE)

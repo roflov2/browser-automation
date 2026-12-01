@@ -31,6 +31,9 @@ FIELD = Action(selector="xpath=/html/body/input[1]", description="Destination te
         ("Fill the 'City' field with 'Sydney'", "Sydney"),
         ("Fill in the 'Notes' box with 'Leave with neighbour'", "Leave with neighbour"),
         ("Type Sydney into the destination field", None),
+        ("Type the relevant suburb name into the 'Suburb' field.", None),  # the quotes name the field
+        ("Enter the postcode in the 'Postcode' field", None),
+        ("Fill in the 'Notes' box", None),
         ("Click the 'Continue' button", None),
         (None, None),
     ],
