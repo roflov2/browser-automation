@@ -912,7 +912,7 @@ class Observation:
 def not_clickable_hint(reason: str) -> str:
     """The NOT CLICKABLE flag's text for a JS_CLICKABLE reason."""
     if reason.startswith("covered by"):
-        return f"{reason}; close that first"
+        return f"{reason}; do not choose"  # not 'close that first': a cart drawer is used, not closed
     if reason == "off-screen":
         return "off-screen in a carousel; do not choose"
     return f"{reason}; do not choose"
@@ -1002,7 +1002,7 @@ async def _refuse_if_blocked(page: Any, action: Any) -> None:
     name = _short_description(action)
     if reason.startswith("covered by"):
         log.info("  Not acting: %r is %s", name, reason)
-        raise TargetNotClickable(f"the target is {reason}; close that popup first")
+        raise TargetNotClickable(f"the target is {reason}; choose an element that is not flagged NOT CLICKABLE")
     if reason == "off-screen":
         log.info("  Not acting: %r is off-screen", name)
         raise TargetNotClickable(

@@ -453,20 +453,60 @@ class Stagnation:
         if "-> ok" in history_line and "did not open" not in history_line:
             self.count = 0
 
-    def message(self) -> str:
-        return (
-            f"{self.count} actions in a row changed nothing on this page. Close any popup first; else choose a "
-            "visible product card or the site search"
-        )
+    def message(self, observed: Observation | None = None) -> str:
+        """What to do instead, from the current observation: the first element that is not flagged, else a neutral
+        line. A popup is named only when the DOM scan sees one."""
+        line = f"{self.count} actions in a row changed nothing on this page."
+        if (usable := first_unflagged(observed)) is not None:
+            line += f" Try '{usable}' instead."
+        else:
+            line += " Choose a different element, a visible product card or the site search."
+        if observed is not None and observed.dom.get("overlay"):
+            text = " ".join(str(observed.dom.get("overlay_text") or "").split())[:40]
+            line += f" A popup is open ('{text}')." if text else " A popup is open."
+        return line
+
+
+STAGNATION_HINT = re.compile(r"^step \d+: \d+ actions in a row changed nothing on this page\.")
+HINT_LOOKBACK = 4  # the hint and the step it led to alternate: the previous hint is at most this far back
+
+
+def first_unflagged(observed: Observation | None, limit: int = 80) -> str | None:
+    """The first observed element that is neither NOT CLICKABLE nor UNAVAILABLE, as its (shortened) description."""
+    if observed is None:
+        return None
+    for index, action in enumerate(observed.actions[:DESCRIBE_LIMIT]):
+        if index in observed.blocked or index in observed.unavailable:
+            continue
+        description = " ".join(str(getattr(action, "description", "") or "").split())
+        if description:
+            return description if len(description) <= limit else f"{description[: limit - 1]}…"
+    return None
+
+
+def note_stagnation(history: list[str], line: str) -> None:
+    """Add the stagnation hint, replacing the previous one of the same streak: one line that updates its count."""
+    recent = range(len(history) - 1, max(len(history) - 1 - HINT_LOOKBACK, -1), -1)
+    for index in recent:
+        if STAGNATION_HINT.match(history[index]):
+            del history[index]
+            break
+    history.append(line)
 
 
 async def _recover(
-    page: Any, step: int, url: str, stagnation: Stagnation, context: dict[str, Any], history: list[str]
+    page: Any,
+    step: int,
+    url: str,
+    stagnation: Stagnation,
+    context: dict[str, Any],
+    history: list[str],
+    observed: Observation | None = None,
 ) -> bool:
     """The page did not change since the last step. True: scrolled to recover, observe again. False: capped, so the
     model is told and decides from the observation it already has (scrolling again would only buy another observe)."""
     if not stagnation.should_scroll(url):
-        history.append(f"step {step}: {stagnation.message()}")
+        note_stagnation(history, f"step {step}: {stagnation.message(observed)}")
         return False
     history.append(f"step {step}: no visible change after the last action; scrolled to recover")
     await snapshot(page, context, f"step-{step + 1:02d}_no-change")
@@ -635,7 +675,9 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
 
         # Stagnation guard: only when BOTH the URL and the interactive-DOM hash are unchanged since the last step.
         current_state = (elements.url, compute_dom_hash(elements))
-        if current_state == prev_state and await _recover(page, step, elements.url, stagnation, context, history):
+        if current_state == prev_state and await _recover(
+            page, step, elements.url, stagnation, context, history, elements
+        ):
             prev_state = None
             continue
         prev_state = current_state
