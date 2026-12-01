@@ -103,8 +103,8 @@ class UnknownPlaceholder(SelfExplainedRefusal):
 
 
 class TargetNotClickable(SelfExplainedRefusal):
-    """The element is covered by a popup or off-screen in a carousel: clicking it would hit something else or
-    nothing at all."""
+    """The element is covered by a popup or off-screen (a closed panel, or a carousel slide): clicking it would hit
+    something else or nothing at all."""
 
 
 # ---------------------------------------------------------------------------
@@ -694,6 +694,14 @@ JS_UNAVAILABLE = r"""
 # viewport's height) touching the top edge across 90% of the width (sticky header, promo bar) or holding the cart
 # link, and any box holding the search box. A full-screen wrapper (a dimmed backdrop holding a cart drawer) is a
 # popup when it leaves some backdrop showing: its text and buttons are read from its largest visible child panel.
+# Carousels (shared by JS_SCAN and JS_CLICKABLE): CAROUSEL selects a carousel's root, inCarousel tells whether an
+# element is inside one.
+JS_CAROUSEL = r"""
+    const CAROUSEL = '[aria-roledescription="carousel" i], [role="region"][aria-live]:has([aria-roledescription="slide" i]), '
+        + '.swiper, .slick-slider, .splide, .flickity-enabled, .glide, .owl-carousel';
+    const carouselOf = el => { try { return el.closest(CAROUSEL); } catch (e) { return null; } };
+    const inCarousel = el => !!carouselOf(el);
+"""
 JS_POPUP = r"""
     const CLOSE_TEXT = /^(×|✕|✖|x|close|dismiss|no thanks|not now|maybe later)$/i;
     // 'close' or 'dismiss' as a word of an id, class, name or data-* value: slide-panel-close-button, btnClose,
@@ -814,6 +822,7 @@ JS_POPUP = r"""
 JS_SCAN = (
     "(() => {"
     + JS_UNAVAILABLE
+    + JS_CAROUSEL
     + r"""
     const clean = s => (s || '').replace(/\s+/g, ' ').trim();
 """
@@ -880,10 +889,7 @@ JS_SCAN = (
     const sel = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
         + '[role="checkbox"], [role="combobox"], input:not([type="hidden"]), select, textarea';
     // Auto-rotating carousels change the page on their own; their controls, headings and text are kept out of the
-    // stagnation hash (in_carousel, headings_stable, text_len_stable).
-    const CAROUSEL = '[aria-roledescription="carousel" i], [role="region"][aria-live]:has([aria-roledescription="slide" i]), '
-        + '.swiper, .slick-slider, .splide, .flickity-enabled, .glide, .owl-carousel';
-    const inCarousel = el => { try { return !!el.closest(CAROUSEL); } catch (e) { return false; } };
+    // stagnation hash (in_carousel, headings_stable, text_len_stable). CAROUSEL and inCarousel: JS_CAROUSEL.
     const out = { url: location.href, title: document.title, iframes: [], controls: [], dialogs: 0, overlay: false,
                   headings: [], text_len: 0, a11y_hidden_count: 0 };
     const docs = [document];
@@ -1016,12 +1022,23 @@ class Observation:
         return "\n".join(lines) or "(no elements observed)"
 
 
+OFF_SCREEN = "off-screen"  # JS_CLICKABLE's reasons for an element past the viewport's or a clipping box's edge
+OFF_SCREEN_IN_CAROUSEL = "off-screen in a carousel"
+
+
+def is_off_screen(reason: str) -> bool:
+    """The JS_CLICKABLE reason is either off-screen reason (in a carousel or not)."""
+    return reason.startswith(OFF_SCREEN)
+
+
 def not_clickable_hint(reason: str) -> str:
     """The NOT CLICKABLE flag's text for a JS_CLICKABLE reason."""
     if reason.startswith("covered by"):
         return f"{reason}; do not choose"  # not 'close that first': a cart drawer is used, not closed
-    if reason == "off-screen":
+    if reason == OFF_SCREEN_IN_CAROUSEL:
         return "off-screen in a carousel; do not choose"
+    if is_off_screen(reason):
+        return "off-screen (a closed panel or hidden section); do not choose"
     return f"{reason}; do not choose"
 
 
@@ -1113,18 +1130,21 @@ async def action_blocked(page: Any, action: Any) -> str:
 
 
 async def _refuse_if_blocked(page: Any, action: Any) -> None:
-    """TargetNotClickable for a target covered by a popup or off-screen in a carousel: the click would land on the
-    popup or on nothing. Hidden targets are left to Stagehand (it may still reach them)."""
+    """TargetNotClickable for a target covered by a popup or off-screen (a closed panel, or a carousel slide): the
+    click would land on the popup or on nothing. Hidden targets are left to Stagehand (it may still reach them)."""
     reason = await action_blocked(page, action)
     name = _short_description(action)
     if reason.startswith("covered by"):
         log.info("  Not acting: %r is %s", name, reason)
         raise TargetNotClickable(f"the target is {reason}; choose an element that is not flagged NOT CLICKABLE")
-    if reason == "off-screen":
-        log.info("  Not acting: %r is off-screen", name)
+    if reason == OFF_SCREEN_IN_CAROUSEL:
+        log.info("  Not acting: %r is off-screen in a carousel", name)
         raise TargetNotClickable(
             "the target is off-screen in a carousel; choose a visible item or use the carousel's arrows"
         )
+    if is_off_screen(reason):
+        log.info("  Not acting: %r is off-screen", name)
+        raise TargetNotClickable("the target is off-screen (likely a closed panel); choose a visible element")
 
 
 async def actions_unavailable(page: Any, actions: list[Any]) -> dict[int, str]:
@@ -1253,12 +1273,35 @@ JS_ELEMENTS_UNAVAILABLE = (
 #   hidden      inert, display:none or invisible (an ancestor's opacity), visibility:hidden or no size
 #   moving      it or an ancestor is in a running, finite animation or transition (a cart drawer sliding in): where
 #               it is now is not where it will be. `actions_checked` waits and checks again, then never flags it.
-#   off-screen  its centre is outside the viewport horizontally or outside an overflow:hidden/clip ancestor (a
-#               carousel track). Vertical position is ignored: Stagehand scrolls an element into view before clicking.
+#   off-screen  its centre is outside the viewport horizontally or outside an overflow:hidden/clip ancestor: a
+#               closed off-canvas panel or drawer parked off the edge, a hidden section. Vertical position is ignored:
+#               Stagehand scrolls an element into view before clicking.
+#   off-screen in a carousel  the same, for a slide of a carousel that is itself on screen (its arrows can bring the
+#               slide in): inside a CAROUSEL root, or clipped by a narrow, overflowing horizontal track of 3+ items.
+#               A carousel inside a closed panel is plain off-screen. Kept strict: a false "carousel" sends the model
+#               looking for arrows that do not exist.
 #   covered by '<text>'  after scrolling it to the vertical centre, the point at its centre belongs to a fixed or
 #               sticky element that does not contain it (a popup). The scroll positions are restored.
 # aria-hidden alone does not count: a closed modal can leave it on a page whose controls still work.
-JS_CLICKABLE = r"""
+JS_CLICKABLE = (
+    JS_CAROUSEL
+    + r"""
+    // A slide off-screen in a carousel that is on screen, `clipper` being the ancestor whose edge it is past (null:
+    // the viewport's).
+    const offScreenInCarousel = (el, clipper, view) => {
+        const shown = n => { const r = n.getBoundingClientRect();
+            return r.width >= 1 && r.height >= 1 && r.right > 0 && r.left < view.innerWidth; };
+        const carousel = carouselOf(el);
+        if (carousel) return shown(carousel);
+        if (!clipper || clipper === el.ownerDocument.body || !shown(clipper)) return false;
+        if (clipper.scrollWidth <= clipper.clientWidth + 1) return false;  // not a track holding more than it shows
+        if (clipper.getBoundingClientRect().width >= 0.9 * view.innerWidth) return false;  // a page-wide wrapper
+        for (let n = el.parentElement; n; n = n.parentElement) {
+            if (n.childElementCount >= 3) return true;  // a row of slides
+            if (n === clipper) break;
+        }
+        return false;
+    };
     const clickableReason = el => {
         if (!el || el.nodeType !== 1 || !el.isConnected) return '';
         const doc = el.ownerDocument, view = doc.defaultView;
@@ -1282,17 +1325,22 @@ JS_CLICKABLE = r"""
             return timing.iterations !== Infinity && (target === el || target.contains(el));
         });
         if (moving) return 'moving';
-        let left = 0, right = view.innerWidth;
+        let left = 0, right = view.innerWidth, clipLeft = null, clipRight = null;
         for (let n = el.parentElement; n && n !== doc.documentElement; n = n.parentElement) {
             const s = view.getComputedStyle(n);
             if (/^(hidden|clip)$/.test(s.overflowX)) {
                 const r = n.getBoundingClientRect();
-                left = Math.max(left, r.left); right = Math.min(right, r.right);
+                if (r.left > left) { left = r.left; clipLeft = n; }
+                if (r.right < right) { right = r.right; clipRight = n; }
             }
             if (s.position === 'fixed') break;  // nothing above a fixed box clips it
         }
         const cx = (box.left + box.right) / 2;
-        if (cx < left || cx > right) return 'off-screen';
+        if (cx < left || cx > right) {
+            let carousel = false;
+            try { carousel = offScreenInCarousel(el, cx < left ? clipLeft : clipRight, view); } catch (e) { carousel = false; }
+            return carousel ? 'off-screen in a carousel' : 'off-screen';
+        }
         if (el.getRootNode() !== doc) return '';  // inside a shadow root: the hit test below cannot tell
         const scrolled = [];
         for (let n = el.parentElement; n; n = n.parentElement) scrolled.push([n, n.scrollLeft, n.scrollTop]);
@@ -1322,6 +1370,7 @@ JS_CLICKABLE = r"""
         return reason;
     };
 """
+)
 # A hidden element's visible twin: many carts render a second, mobile-only 'Checkout' (display: none) beside the one
 # on screen, and observe() may point at the hidden copy. The twin has the same tag (or role) and the same text (or
 # aria-label). Only when exactly one such element is visible, and it is clickable, is it returned; else null.

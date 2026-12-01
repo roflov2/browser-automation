@@ -1,4 +1,5 @@
-"""Fix 1: observed elements that are covered by a popup or off-screen in a carousel are flagged, and never clicked."""
+"""Fix 1: observed elements that are covered by a popup or off-screen (a closed panel, or a carousel slide) are
+flagged, and never clicked. Only a slide of an on-screen carousel is called 'off-screen in a carousel'."""
 
 from __future__ import annotations
 
@@ -14,7 +15,15 @@ from stagehand._generated.models import Action
 from checkout_navigator.config import NavigatorConfig
 from checkout_navigator.engine import cdp_guard, navigator
 from checkout_navigator.engine.archetype import EntryClassification
-from checkout_navigator.engine.cdp_guard import ActOutcome, Observation, TargetNotClickable, actions_checked, cdp_act
+from checkout_navigator.engine.cdp_guard import (
+    ActOutcome,
+    Observation,
+    TargetNotClickable,
+    actions_checked,
+    cdp_act,
+    is_off_screen,
+    not_clickable_hint,
+)
 from checkout_navigator.engine.classifier import NextAction
 
 
@@ -25,15 +34,26 @@ def action(selector: str, description: str = "element") -> Action:
 def test_describe_flags_not_clickable_elements() -> None:
     observed = Observation(
         actions=[action("xpath=//a[1]", "Pixel Watch card"), action("xpath=//a[2]", "Computers & Tablets"),
-                 action("xpath=//a[3]", "Size XL"), action("xpath=//a[4]", "Shop now")],
+                 action("xpath=//a[3]", "Size XL"), action("xpath=//a[4]", "Shop now"),
+                 action("xpath=//button[1]", "Close Similar products")],
         unavailable={2: "sold out"},
-        blocked={0: "off-screen", 1: "covered by 'JB Hi-Fi PERKS Want a $10'", 2: "off-screen"},
+        blocked={0: "off-screen in a carousel", 1: "covered by 'JB Hi-Fi PERKS Want a $10'", 2: "off-screen",
+                 4: "off-screen"},
     )  # fmt: skip
     lines = observed.describe().splitlines()
     assert lines[0].endswith("[NOT CLICKABLE: off-screen in a carousel; do not choose]")
     assert lines[1].endswith("[NOT CLICKABLE: covered by 'JB Hi-Fi PERKS Want a $10'; do not choose]")
     assert lines[2].endswith("[UNAVAILABLE: sold out; do not choose]")  # the unavailable flag wins
     assert lines[3] == "[3] Shop now (click)"
+    assert lines[4].endswith("[NOT CLICKABLE: off-screen (a closed panel or hidden section); do not choose]")
+
+
+def test_only_a_carousel_slide_is_called_a_carousel() -> None:
+    assert is_off_screen("off-screen") and is_off_screen("off-screen in a carousel")
+    assert not is_off_screen("hidden") and not is_off_screen("covered by 'x'")
+    assert not_clickable_hint("off-screen in a carousel") == "off-screen in a carousel; do not choose"
+    plain = not_clickable_hint("off-screen")
+    assert "carousel" not in plain and "arrow" not in plain
 
 
 class FakeStagehand:
@@ -75,9 +95,19 @@ def test_cdp_act_refuses_a_covered_target(monkeypatch: pytest.MonkeyPatch) -> No
         _act_with("covered by 'JB Hi-Fi PERKS'", monkeypatch)
 
 
-def test_cdp_act_refuses_an_off_screen_target(monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(TargetNotClickable, match="off-screen in a carousel; choose a visible item"):
+def test_cdp_act_refuses_a_target_off_screen_in_a_carousel(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(
+        TargetNotClickable,
+        match=r"^the target is off-screen in a carousel; choose a visible item or use the carousel's arrows$",
+    ):
+        _act_with("off-screen in a carousel", monkeypatch)
+
+
+def test_cdp_act_refuses_an_off_screen_target_without_mentioning_a_carousel(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(TargetNotClickable) as refused:
         _act_with("off-screen", monkeypatch)
+    assert str(refused.value) == "the target is off-screen (likely a closed panel); choose a visible element"
+    assert "carousel" not in str(refused.value) and "arrow" not in str(refused.value)
 
 
 def test_cdp_act_acts_on_a_clickable_target(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -129,9 +159,9 @@ def test_clickability_in_a_real_page(tmp_path: Path) -> None:
     (_, blocked, _), before, after = on_page(PAGE, tmp_path, check)
     by_id = {IDS[index]: reason for index, reason in blocked.items()}
     assert by_id == {
-        "s4": "off-screen",
-        "s5": "off-screen",
-        "s6": "off-screen",
+        "s4": "off-screen in a carousel",  # a narrow, overflowing track of slides
+        "s5": "off-screen in a carousel",
+        "s6": "off-screen in a carousel",
         "under": "covered by 'JB Hi-Fi PERKS Want a $10 welcome coupon'",
         "gone": "hidden",
     }
@@ -153,3 +183,64 @@ def test_a_not_clickable_refusal_is_written_to_history_alone(monkeypatch: pytest
         "step 7: Click the 'Computers & Tablets' category link refused: the target is covered by 'JB Hi-Fi PERKS'; "
         "close that popup first"
     ]
+
+
+def blocked_reasons(html: str, ids: list[str], tmp: Path) -> dict[str, str]:
+    async def check(page: Any) -> Any:
+        return await actions_checked(page, [action(f"xpath=//*[@id='{i}']", i) for i in ids])
+
+    _, blocked, _ = on_page(html, tmp, check)
+    return {ids[index]: reason for index, reason in blocked.items()}
+
+
+SLIDES = "".join(f'<a class="slide" id="slide{i}" href="#{i}">Product {i}</a>' for i in range(1, 7))
+CAROUSEL_PAGE = """<!doctype html><html><head><style>
+  body {{ margin: 0; font: 16px sans-serif; }}
+  .window {{ width: 900px; overflow: hidden; }}
+  .track {{ display: flex; transform: translateX(0); }}
+  .slide {{ width: 300px; flex: none; }}
+</style></head><body><div {attrs}><div class="track">{slides}</div></div></body></html>"""
+
+
+@needs_chrome
+@pytest.mark.parametrize("attrs", ['class="window swiper"', 'class="window" aria-roledescription="carousel"'])
+def test_a_slide_translated_off_a_carousel_is_off_screen_in_a_carousel(attrs: str, tmp_path: Path) -> None:
+    # A wide window (900 of 1000px), so only the carousel's own markup makes it one.
+    html = CAROUSEL_PAGE.format(attrs=attrs, slides=SLIDES)
+    by_id = blocked_reasons(html, ["slide1", "slide3", "slide4", "slide6"], tmp_path)
+    assert by_id == {"slide4": "off-screen in a carousel", "slide6": "off-screen in a carousel"}
+
+
+SIDE_PANEL = """<!doctype html><html><head><style>
+  body {{ margin: 0; font: 16px sans-serif; }}
+  #page {{ overflow-x: hidden; }}
+  #panel {{ position: fixed; top: 0; right: 0; width: 500px; height: 100vh; background: #fff;
+            transform: translateX(100%); }}
+</style></head><body><div id="page"><a id="home" href="#">Home</a>
+  <aside id="panel"><h2>Similar products</h2><button id="close" class="slide-panel-close-button">x</button>
+    {inner}</aside></div></body></html>"""
+
+
+@needs_chrome
+def test_a_closed_side_panel_is_off_screen_not_a_carousel(tmp_path: Path) -> None:
+    by_id = blocked_reasons(SIDE_PANEL.format(inner=""), ["home", "close"], tmp_path)
+    assert by_id == {"close": "off-screen"}
+    assert "carousel" not in not_clickable_hint(by_id["close"])
+
+
+@needs_chrome
+def test_a_carousel_inside_a_closed_panel_is_plain_off_screen(tmp_path: Path) -> None:
+    """The Myer 'Similar products' slide-out holds a product carousel: its slides cannot be scrolled in by arrows."""
+    inner = f'<div class="swiper" style="overflow: hidden"><div style="display: flex">{SLIDES}</div></div>'
+    by_id = blocked_reasons(SIDE_PANEL.format(inner=inner), ["close", "slide1"], tmp_path)
+    assert by_id == {"close": "off-screen", "slide1": "off-screen"}
+
+
+@needs_chrome
+def test_a_drawer_parked_in_a_page_wide_clipping_wrapper_is_not_a_carousel(tmp_path: Path) -> None:
+    """An overflow-x: hidden page wrapper overflows because of the drawer parked past its edge; it is no track."""
+    html = """<!doctype html><html><head><style>body { margin: 0; }
+      #wrap { overflow-x: hidden; position: relative; } #drawer { position: absolute; top: 0; left: 100%; width: 400px; }
+      </style></head><body><div id="wrap"><p>One</p><p>Two</p><p>Three</p>
+      <nav id="drawer"><a id="menu-link" href="#">Women</a><a href="#">Men</a><a href="#">Kids</a></nav></div></body></html>"""
+    assert blocked_reasons(html, ["menu-link"], tmp_path) == {"menu-link": "off-screen"}
