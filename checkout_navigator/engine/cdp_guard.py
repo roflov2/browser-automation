@@ -942,24 +942,34 @@ def _short_description(action: Any, limit: int = 50) -> str:
     return text if len(text) <= limit else f"{text[: limit - 1]}…"
 
 
+MOVING = "moving"
+MOVING_RECHECK_S = 0.4  # how long a sliding drawer or fading panel gets to come to rest before it is checked again
+
+
 async def actions_checked(
     page: Any, actions: list[Any], clickable_limit: int = DESCRIBE_LIMIT
 ) -> tuple[dict[int, str], dict[int, str]]:
     """In one evaluate: which observed actions are unavailable options (all of them) and which of the first
-    `clickable_limit` cannot be clicked (JS_CLICKABLE), each by index. Main-frame xpaths only."""
+    `clickable_limit` cannot be clicked (JS_CLICKABLE), each by index. Main-frame xpaths only.
+
+    An element still moving (a cart drawer sliding in) is not judged where it is: the whole list is checked once
+    more after MOVING_RECHECK_S, and whatever is still moving then counts as clickable."""
     xpaths = [_xpath(str(getattr(a, "selector", "") or "")) or "" for a in actions]
     if not any(xpaths):
         return {}, {}
-    found = await safe_evaluate(
-        page, f"{JS_ELEMENTS_CHECKED}({json.dumps(xpaths)}, {int(clickable_limit)})", default=[]
-    )
+    script = f"{JS_ELEMENTS_CHECKED}({json.dumps(xpaths)}, {int(clickable_limit)})"
+    found = await safe_evaluate(page, script, default=[])
+    if isinstance(found, list) and any(isinstance(p, list) and len(p) == 2 and p[1] == MOVING for p in found):
+        log.debug("  clickable check: an element is still moving; checking again in %.1fs", MOVING_RECHECK_S)
+        await asyncio.sleep(MOVING_RECHECK_S)
+        found = await safe_evaluate(page, script, default=[])
     unavailable: dict[int, str] = {}
     blocked: dict[int, str] = {}
     for index, pair in enumerate(found if isinstance(found, list) else []):
         if isinstance(pair, list) and len(pair) == 2:
             if pair[0]:
                 unavailable[index] = str(pair[0])
-            if pair[1]:
+            if pair[1] and pair[1] != MOVING:
                 blocked[index] = str(pair[1])
     return unavailable, blocked
 
@@ -1061,6 +1071,8 @@ JS_ELEMENTS_UNAVAILABLE = (
 # Whether the option a dropdown choice names (by text or value) is unavailable: its reason, '' if not or not found.
 # Whether an element can actually be clicked where it is: '' if so, else a short reason.
 #   hidden      inert, display:none or invisible (an ancestor's opacity), visibility:hidden or no size
+#   moving      it or an ancestor is in a running, finite animation or transition (a cart drawer sliding in): where
+#               it is now is not where it will be. `actions_checked` waits and checks again, then never flags it.
 #   off-screen  its centre is outside the viewport horizontally or outside an overflow:hidden/clip ancestor (a
 #               carousel track). Vertical position is ignored: Stagehand scrolls an element into view before clicking.
 #   covered by '<text>'  after scrolling it to the vertical centre, the point at its centre belongs to a fixed or
@@ -1081,6 +1093,15 @@ JS_CLICKABLE = r"""
         if (opacity < 0.02 || view.getComputedStyle(el).visibility === 'hidden') return 'hidden';
         const box = el.getBoundingClientRect();
         if (box.width < 1 || box.height < 1) return 'hidden';
+        // Infinite animations (a spinner, a marquee) never settle, and a pseudo-element's own animation does not
+        // move the element: neither counts.
+        const moving = typeof doc.getAnimations === 'function' && doc.getAnimations().some(a => {
+            const effect = a.effect, target = effect && effect.target;
+            if (a.playState !== 'running' || !target || target.nodeType !== 1 || effect.pseudoElement) return false;
+            const timing = typeof effect.getComputedTiming === 'function' ? effect.getComputedTiming() : {};
+            return timing.iterations !== Infinity && (target === el || target.contains(el));
+        });
+        if (moving) return 'moving';
         let left = 0, right = view.innerWidth;
         for (let n = el.parentElement; n && n !== doc.documentElement; n = n.parentElement) {
             const s = view.getComputedStyle(n);
