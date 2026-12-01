@@ -88,3 +88,28 @@ def test_no_recheck_when_nothing_moves(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cdp_guard, "safe_evaluate", fake_evaluate)
     assert asyncio.run(actions_checked(None, [action("a"), action("b")])) == ({}, {1: "hidden"}, {})
     assert len(calls) == 1
+
+
+SELF_COVER = """<!doctype html><html><head><style>
+  body { margin: 0; font: 16px sans-serif; }
+  #drawer { position: fixed; top: 0; right: 0; width: 500px; height: 100vh; background: #fff; z-index: 20; }
+  #bar { position: fixed; top: 0; right: 0; width: 500px; height: 60px; background: #eee; z-index: 30; }
+  #close { position: absolute; top: 15px; right: 15px; z-index: 1; }
+  #popup { position: fixed; top: 0; left: 0; width: 300px; height: 300px; background: #ffd; z-index: 40; }
+</style></head><body>
+  <p style="margin: 20px"><a id="behind" href="#more">More laptops</a></p>
+  <div id="drawer"><button id="close" aria-label="Close">×</button>
+    <div id="bar">Item added to your cart!</div>
+    <button id="checkout" style="margin-top: 100px">Checkout</button></div>
+  <div id="popup">Join our newsletter</div>
+</body></html>"""
+
+
+@needs_chrome
+def test_a_drawers_own_header_bar_does_not_cover_its_close_button(tmp_path: Path) -> None:
+    async def check(page: Any) -> Any:
+        return await actions_checked(page, [action(i) for i in ("close", "checkout", "behind")])
+
+    _, blocked, _ = on_page(SELF_COVER, tmp_path, check, viewport=(1000, 700))
+    assert 0 not in blocked and 1 not in blocked  # the bar is inside the drawer's own fixed box
+    assert blocked == {2: "covered by 'Join our newsletter'"}  # a popup over the page still covers
