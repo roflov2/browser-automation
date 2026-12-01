@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -40,7 +41,7 @@ DEFAULT_PERSONA: dict[str, str] = {
     "country": "Australia",
 }
 # Chosen from a list rather than typed, so the model has to be told the value. None of these identifies anyone.
-CHOSEN_PERSONA_FIELDS = frozenset({"title", "gender", "country"})
+CHOSEN_PERSONA_FIELDS = frozenset({"title", "gender", "country", "state"})
 
 DEFAULT_SEARCH: dict[str, Any] = {"origin": "CBR", "destination": "SYD", "city": "Sydney", "guests": 1}
 
@@ -120,6 +121,31 @@ class LLMConfig:
         return options
 
 
+# An Australian address's last part: 'Latham ACT 2615' (a comma before the state is allowed).
+ADDRESS_TAIL = re.compile(
+    r"^(?P<suburb>.+?),?\s+(?P<state>ACT|NSW|NT|QLD|SA|TAS|VIC|WA)\s+(?P<postcode>\d{4})$", re.IGNORECASE
+)
+
+STATE_POSTCODE = re.compile(r"^(?:ACT|NSW|NT|QLD|SA|TAS|VIC|WA)\s+\d{4}$", re.IGNORECASE)
+
+
+def address_parts(address: str) -> dict[str, str]:
+    """The parts a form without an address lookup (or its 'Enter address manually' mode) asks for, typed as
+    %street_address%, %suburb%, %state% and %postcode%: '1 Jeffcott Place, Latham ACT 2615' -> street_address '1
+    Jeffcott Place', suburb 'Latham', state 'ACT', postcode '2615'. {} when the address does not read that way."""
+    parts = [" ".join(p.split()) for p in address.split(",") if p.strip()]
+    if len(parts) >= 3 and STATE_POSTCODE.match(parts[-1]):  # '..., Sydney, NSW 2000'
+        parts = [*parts[:-2], f"{parts[-2]} {parts[-1]}"]
+    if len(parts) < 2 or (match := ADDRESS_TAIL.match(parts[-1])) is None:
+        return {}
+    return {
+        "street_address": ", ".join(parts[:-1]),
+        "suburb": match.group("suburb").strip(),
+        "state": match.group("state").upper(),
+        "postcode": match.group("postcode"),
+    }
+
+
 @dataclass(frozen=True)
 class BrowserConfig:
     user_data_dir: Path = Path(".chrome-profile")
@@ -160,7 +186,7 @@ class NavigatorConfig:
             "default_address": self.default_address,
             "search_defaults": dict(self.search_defaults),
             # The address is typed like the other shopper details, as %address%; default_address stays its source.
-            "persona": {**self.persona, "address": self.default_address},
+            "persona": {**self.persona, "address": self.default_address, **address_parts(self.default_address)},
             "dates": self.dates(),
             "hints": hints or {},
             "llm_timeout_ms": self.llm.timeout_ms,

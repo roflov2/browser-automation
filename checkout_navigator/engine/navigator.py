@@ -16,6 +16,7 @@ The loop ends, and never goes further, as soon as:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -51,6 +52,7 @@ from checkout_navigator.engine.cdp_guard import (
     clear_site_data,
     compute_dom_hash,
     is_microsoft_login,
+    mark_visible,
     safe_evaluate,
     scan_dom,
     settle,
@@ -62,6 +64,7 @@ from checkout_navigator.engine.classifier import (
     CART_PANEL_BUTTON,
     CLICK_VERB,
     NO_TYPED_TEXT,
+    PLACEHOLDER,
     QUOTED_LABEL,
     TYPE_VERB,
     NextAction,
@@ -268,16 +271,97 @@ def on_visible_twin(action: Any, observed: Observation | None) -> Any:
     return action.model_copy(update={"selector": f"xpath={observed.twins[index]}"})
 
 
-def refuse_bad_typing(instruction: str, target: Any, observed: Observation | None) -> None:
+def refuse_bad_typing(instruction: str, target: Any, observed: Observation | None, manual: bool = False) -> None:
     """A typing step must say what it types: without a placeholder or quoted text, cdp_act's observe() would make
     the text up (it typed a field's own label, 'Suburb', into it). And on a page with an address lookup, the
-    suburb, state and postcode are never typed by hand: the lookup's suggestion fills them."""
+    suburb, state and postcode are never typed by hand (the lookup's suggestion fills them), unless the run chose
+    the page's 'Enter address manually' (`manual`)."""
     if not TYPE_VERB.search(instruction):
         return
     if typed_text(instruction) is None:
         raise SelfExplainedRefusal(NO_TYPED_TEXT)
-    if observed is not None and (message := address_part_refusal(instruction, target, observed.dom)) is not None:
+    if observed is None or manual:
+        return  # after 'Enter address manually' the suburb, state and postcode are typed by hand
+    if (message := address_part_refusal(instruction, target, observed.dom)) is not None:
         raise SelfExplainedRefusal(message)
+
+
+# Whether a typed field kept what was typed: its value, its type, and a way to retype it key by key.
+JS_FIELD_VALUE = r"""(xpath => {
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return null; }
+    if (!el || el.nodeType !== 1) return null;
+    const field = el.matches('input, textarea') ? el : el.querySelector('input, textarea');
+    return field ? { value: String(field.value || ''), type: (field.getAttribute('type') || 'text').toLowerCase() } : null;
+})"""
+JS_FOCUS_AND_SELECT = r"""(xpath => {
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return false; }
+    const field = el && el.nodeType === 1 ? (el.matches('input, textarea') ? el : el.querySelector('input, textarea')) : null;
+    if (!field) return false;
+    field.focus();
+    try { field.select(); } catch (e) {}
+    return document.activeElement === field;
+})"""
+UNCHECKED_TYPES = frozenset({"date", "datetime-local", "month", "week", "time", "number", "range", "color", "file"})
+RETYPE_DELAY_MS = 40.0
+
+
+def _letters(text: str) -> str:
+    return re.sub(r"[^0-9a-z]", "", text.lower())
+
+
+def lost_typed_text(value: str, typed: str) -> bool:
+    """True when the field holds only part of what was typed (nothing, or a prefix such as '1' of '1 Jeffcott
+    Place...'): a controlled input or an autocomplete reset it. A reformatted value ('0491 570 156' typed as
+    '0491570156', an upper-cased suburb) counts as kept."""
+    held, wanted = _letters(value), _letters(typed)
+    return bool(wanted) and len(held) < len(wanted) and wanted.startswith(held)
+
+
+def typed_value(instruction: str, persona: dict[str, str]) -> str:
+    """The text a typing instruction puts in the field: its placeholder's value, or the quoted literal."""
+    text = typed_text(instruction) or ""
+    if (match := PLACEHOLDER.fullmatch(text)) is not None:
+        return str(persona.get(match.group(1)) or "")
+    return text
+
+
+async def field_value(page: Any, selector: str) -> dict[str, Any] | None:
+    xpath = selector.removeprefix("xpath=") if selector.startswith(("xpath=", "/")) else ""
+    if not xpath:
+        return None
+    found = await safe_evaluate(page, f"{JS_FIELD_VALUE}({json.dumps(xpath)})", default=None)
+    return found if isinstance(found, dict) else None
+
+
+async def keep_typed_text(page: Any, selector: str, typed: str) -> str | None:
+    """After a typing step: if the field kept only part of the text (Myer's Address Finder held '1'), select it and
+    type the text again key by key, then check once more. Returns a note for the step's history, None when the field
+    kept the text the first time (or cannot be read). The note never shows the typed value."""
+    found = await field_value(page, selector)
+    if found is None or found.get("type") in UNCHECKED_TYPES or not lost_typed_text(str(found["value"]), typed):
+        return None
+    log.info("  The field kept %d of %d characters; typing it again key by key", len(found["value"]), len(typed))
+    xpath = selector.removeprefix("xpath=")
+    if not await safe_evaluate(page, f"{JS_FOCUS_AND_SELECT}({json.dumps(xpath)})", default=False):
+        return "the field did not keep the typed text and could not be focused to type it again"
+    try:
+        await page.type(typed, delay=RETYPE_DELAY_MS)
+    except BROWSER_ERRORS as error:
+        log.debug("  Retyping failed: %s", error)
+    again = await field_value(page, selector)
+    if again is not None and lost_typed_text(str(again["value"]), typed):
+        return (
+            f"the field did not keep the typed text (it holds {len(_letters(str(again['value'])))} of "
+            f"{len(_letters(typed))} characters, even typed key by key)"
+        )
+    return "the field dropped the pasted text, so it was typed again key by key"
+
+
+TYPED_ADDRESS = "%address%"
 
 
 async def do_step(
@@ -291,7 +375,7 @@ async def do_step(
     if unknown := unknown_placeholders(instruction, persona):
         # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
         raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
-    refuse_bad_typing(instruction, decision.target, observed)
+    refuse_bad_typing(instruction, decision.target, observed, bool(context.get("address_manual")))
     instruction = canonical_placeholders(instruction, persona)  # %EMAIL% -> %email%: Stagehand matches exact case
     variables = persona_variables(instruction, persona)
     action = decision.target
@@ -306,6 +390,9 @@ async def do_step(
         # 'Close' button' named a hidden 'Similar products' panel's x, off-screen, while the bag drawer's x was open.
         action = popup_target(instruction, observed) or action
     action = on_visible_twin(action, observed)
+    typing_address = (typed_text(instruction) or "").lower() == TYPED_ADDRESS and bool(TYPE_VERB.search(instruction))
+    if typing_address and page is not None:
+        await mark_visible(page)  # the address lookup's suggestions are what appears after this
     try:
         outcome = await cdp_act(
             stagehand, page, instruction,
@@ -314,6 +401,11 @@ async def do_step(
         )  # fmt: skip
     except TargetDisabled as disabled:
         raise SelfExplainedRefusal(disabled_message(disabled.name, observed, context)) from disabled
+    if outcome.success and TYPE_VERB.search(instruction) and page is not None and outcome.selector:
+        if typing_address:
+            context["typed_field"] = outcome.selector
+        if note := await keep_typed_text(page, outcome.selector, typed_value(instruction, persona)):
+            context.setdefault("step_notes", []).append(note)
     return outcome.success
 
 
@@ -536,6 +628,8 @@ async def _act(
     url_after = await _url(page)
     after = await scan_dom(page) if done and url_after == url_before else {}
     note = _outcome_note(done, elements, after, url_after, decision)
+    if extra := context.pop("step_notes", None):
+        note = f"{note}; {'; '.join(extra)}"
     history.append(f"step {step}: {decision.instruction} -> {note}")
     repeats.record(url_before, decision, history[-1])
     return None
@@ -649,9 +743,19 @@ async def _recover(
 # Words before the street name in an address's first part: '1 Jeffcott Place', 'Unit 3/12 Smith St'.
 UNIT_WORDS = frozenset({"unit", "u", "apt", "apartment", "flat", "suite", "level", "lvl", "shop", "lot", "villa"})
 ADDRESS_TOKEN = re.compile(r"[A-Za-z0-9/'-]+")
-SUGGESTION_WAIT_S = 2.0
+SUGGESTION_WAIT_S = 4.0  # lookups debounce their requests; the street word in a row is what ends the wait
 SUGGESTION_POLL_S = 0.25
+KEYBOARD_SETTLE_MS = 800
 NO_SUGGESTION = "No address suggestion appeared; check the address field and the 'Is this address correct?' prompt"
+KEYBOARD_PICK = "no clickable address suggestion was found, so the first one was picked with ArrowDown + Enter"
+MANUAL_NEXT = (
+    "No address suggestion appeared; the page offers '{text}': it is clicked next, then fill the address fields "
+    "by hand with %street_address%, %suburb%, %postcode% and the state from the shopper details"
+)
+MANUAL_DONE = (
+    "The address is entered by hand now: type %street_address%, %suburb% and %postcode% into their fields and choose "
+    "the state, one per step; never %address%"
+)
 
 
 def street_word(address: str) -> str:
@@ -670,18 +774,21 @@ def typed_address(decision: NextAction | None) -> bool:
     return (
         decision is not None
         and bool(TYPE_VERB.search(decision.instruction or ""))
-        and (typed_text(decision.instruction) or "").lower() == "%address%"
+        and (typed_text(decision.instruction) or "").lower() == TYPED_ADDRESS
     )
 
 
 @dataclass
 class AddressFollowUp:
     """What the ADDRESS rule asks for, done without a decision call: pick the lookup's suggestion right after
-    %address% is typed, and click 'Yes, use this address' when the site asks. Each at most `limit` times per page,
-    so a suggestion list that keeps reopening cannot take over the run."""
+    %address% is typed (or open its manual entry when no suggestion comes), and click 'Yes, use this address' when the
+    site asks. Each at most `limit` times per page, so a suggestion list that keeps reopening cannot take over the
+    run."""
 
     limit: int = 2
     street: str = ""  # set after %address% was typed and a matching suggestion showed: pick it next step
+    field_selector: str = ""  # the typed address field's selector
+    manual: dict[str, Any] | None = None  # an 'Enter address manually' link to click next step
     counts: dict[tuple[str, str], int] = field(default_factory=dict)
 
     def allow(self, kind: str, url: str) -> bool:
@@ -692,30 +799,82 @@ class AddressFollowUp:
         return True
 
 
-async def wait_for_suggestion(page: Any, street: str) -> bool:
-    """Up to SUGGESTION_WAIT_S for an address suggestion containing `street` to show."""
+def _field_xpath(selector: str) -> str:
+    return selector.removeprefix("xpath=") if selector.startswith(("xpath=", "/")) else ""
+
+
+async def wait_for_suggestion(page: Any, street: str, field_xpath: str = "") -> dict[str, Any]:
+    """Up to SUGGESTION_WAIT_S for an address suggestion containing `street` to show under the typed field. Returns
+    the last `address_controls` reading (its 'suggestions' empty if none came)."""
     deadline = time.monotonic() + SUGGESTION_WAIT_S
     while True:
-        if (await address_controls(page, street))["suggestions"]:
-            return True
-        if time.monotonic() >= deadline:
-            return False
+        found = await address_controls(page, street, field_xpath=field_xpath)
+        if found["suggestions"] or time.monotonic() >= deadline:
+            return found
         await asyncio.sleep(SUGGESTION_POLL_S)
+
+
+async def pick_with_keyboard(page: Any, found: dict[str, Any], typed: str) -> bool:
+    """For an ARIA combobox that still has the focus and shows no clickable suggestion: ArrowDown, then Enter, which
+    picks the first suggestion on most comboboxes. True when the field's value changed to something other than what
+    was typed. A plain text field is left alone: Enter there would submit its form."""
+    info = found.get("field") or {}
+    if not (info.get("combobox") and info.get("focused")):
+        return False
+    try:
+        await page.key_press("ArrowDown")
+        await page.key_press("Enter")
+    except BROWSER_ERRORS as error:
+        log.debug("  Keyboard pick failed: %s", error)
+        return False
+    await settle(page, KEYBOARD_SETTLE_MS)
+    after = await field_value(page, f"xpath={info.get('xpath')}") if info.get("xpath") else None
+    value = str((after or {}).get("value") or "")
+    return bool(value) and _letters(value) != _letters(typed) and not lost_typed_text(value, typed)
 
 
 async def _after_typing_address(
     page: Any, step: int, decision: NextAction, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
 ) -> None:
-    """After a step typed %address% successfully: line up its suggestion for the next step, or say none came."""
+    """After a step typed %address% successfully: line up its suggestion for the next step; else pick the first one
+    with the keyboard (ARIA comboboxes), else line up the page's 'Enter address manually' link; else say none came.
+    While the lookup is unfinished, `context['address_pending']` keeps it in the form state."""
     if not typed_address(decision) or not history or not history[-1].startswith(f"step {step}:"):
         return
     if "-> ok" not in history[-1]:
         return
-    street = street_word(str((context.get("persona") or {}).get("address") or ""))
-    if street and await wait_for_suggestion(page, street):
-        follow.street = street
-    else:
-        history.append(f"step {step}: {NO_SUGGESTION}")
+    context["address_pending"] = True
+    context["address_pending_url"] = await _url(page)
+    address = str((context.get("persona") or {}).get("address") or "")
+    street = street_word(address)
+    selector = str(context.pop("typed_field", "") or "")
+    found = await wait_for_suggestion(page, street, _field_xpath(selector)) if street else {}
+    if found.get("suggestions"):
+        follow.street, follow.field_selector = street, selector
+        log.info("  Address suggestion found (%s): %r", found.get("route"), found["suggestions"][0].get("text"))
+        return
+    if found and await pick_with_keyboard(page, found, address):
+        context["address_pending"] = False
+        history.append(f"step {step}: {KEYBOARD_PICK}")
+        return
+    if found.get("manual"):
+        follow.manual = found["manual"]
+        history.append(f"step {step}: {MANUAL_NEXT.format(text=found['manual'].get('text') or 'Enter address manually')}")
+        return
+    history.append(f"step {step}: {NO_SUGGESTION}")
+
+
+def _address_item(found: dict[str, Any], follow: AddressFollowUp, street: str, url: str) -> tuple[Any, str]:
+    """The address control to click this step and what it is: the pending suggestion, a pending manual-entry link,
+    or a 'Use this address' confirmation. (None, '') if there is none."""
+    manual, follow.manual = follow.manual, None
+    if street and found["suggestions"] and follow.allow("suggestion", url):
+        return found["suggestions"][0], "address suggestion"
+    if manual is not None and follow.allow("manual", url):
+        return (found.get("manual") or manual), "manual address link"
+    if found["confirm"] and follow.allow("confirm", url):
+        return found["confirm"], "address confirmation"
+    return None, ""
 
 
 async def _address_step(
@@ -727,16 +886,12 @@ async def _address_step(
     follow: AddressFollowUp,
     history: list[str],
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Click the pending address suggestion, or a 'Use this address' confirmation, as this step (no decision call).
-    Returns (acted, terminal result or None)."""
+    """Click the pending address suggestion, a pending 'Enter address manually' link, or a 'Use this address'
+    confirmation as this step (no decision call). Returns (acted, terminal result or None)."""
     street, follow.street = follow.street, ""
     url = await _url(page)
-    found = await address_controls(page, street)
-    item, label = None, ""
-    if street and found["suggestions"] and follow.allow("suggestion", url):
-        item, label = found["suggestions"][0], "address suggestion"
-    elif found["confirm"] and follow.allow("confirm", url):
-        item, label = found["confirm"], "address confirmation"
+    found = await address_controls(page, street, field_xpath=_field_xpath(follow.field_selector))
+    item, label = _address_item(found, follow, street, url)
     if item is None:
         return False, None
     text = str(item.get("text") or "")
@@ -746,7 +901,13 @@ async def _address_step(
     decision = NextAction(instruction=f"Click the {label} '{text}'", target=target, reason="address lookup")
     log.info("Step %d: %s | %s", step + 1, decision.instruction, decision.reason)
     before = Observation(dom=await scan_dom(page), url=url)
-    return True, await _act(stagehand, page, step, decision, before, context, entry, history)
+    result = await _act(stagehand, page, step, decision, before, context, entry, history)
+    if history and history[-1].startswith(f"step {step}:") and "-> ok" in history[-1]:
+        context["address_pending"] = False
+        if label == "manual address link":
+            context["address_manual"] = True
+            history.append(f"step {step}: {MANUAL_DONE}")
+    return True, result
 
 
 async def _before_decision(
@@ -825,9 +986,23 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     return result
 
 
+async def _observe(
+    stagehand: Any, page: Any, entry: EntryClassification, context: dict[str, Any], timeout: int
+) -> Observation:
+    """Observe the page with the archetype's instruction, and note where the run is in the funnel."""
+    # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
+    page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
+    instruction = observe_instruction(entry.archetype, page_scan)
+    elements = await cdp_observe(stagehand, page, instruction=instruction, timeout=timeout)
+    tracker: StageTracker = context["stages"]
+    tracker.see(page_stage(elements.dom, elements.url), elements.url)
+    if context.get("address_pending") and elements.url != context.get("address_pending_url"):
+        context["address_pending"] = False  # a new page: the lookup was finished, or is not this page's
+    return elements
+
+
 async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
     """The control loop behind `reach_checkout`."""
-    tracker: StageTracker = context["stages"]
     hints: dict[str, Any] = context.get("hints") or {}
     timeout = int(context.get("llm_timeout_ms") or 90_000)
     history: list[str] = []
@@ -848,11 +1023,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
             stagnation.record(history[-1] if history else "")
             prev_state = None
             continue
-        # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
-        page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
-        instruction = observe_instruction(entry.archetype, page_scan)
-        elements = await cdp_observe(stagehand, page, instruction=instruction, timeout=timeout)
-        tracker.see(page_stage(elements.dom, elements.url), elements.url)
+        elements = await _observe(stagehand, page, entry, context, timeout)
 
         # 1. Are we at checkout? If yes: done.
         if await is_at_checkout(page, elements):

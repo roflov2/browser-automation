@@ -215,7 +215,7 @@ DECISION_PROMPT = (
     "ADDRESS: an address lookup (an Address / Address finder / 'Start typing your address' field, often with a "
     "search icon) comes FIRST, before suburb, state or postcode: type %address% into it, then on the next step click "
     "the first matching suggestion; the field is not set until a suggestion is chosen. Never type suburb, "
-    "state/territory or postcode yourself: the suggestion fills them. If the address field is not among the observed "
+    "state/territory or postcode yourself while there is an address lookup: the suggestion fills them. If the address field is not among the observed "
     "elements, scroll to find it or fill name, email and phone first, never suburb or postcode instead. If the site "
     "then asks 'Is this address correct?' or offers 'Use this address' / 'Yes, use this address', click it next: "
     "that confirmation is required. Any other lookup field (a postcode or city search) also needs its suggestion "
@@ -226,7 +226,8 @@ DECISION_PROMPT = (
     "Test data to use:\n{data}\n"
     "Shopper details (the delivery address too) are typed as placeholders and substituted later: write them "
     "exactly as shown, e.g. \"Type %email% into the 'Email' field\". Use only the placeholders listed above; never "
-    "invent one (there is no %postcode% or %suburb%). Choose list values (title, gender, country) by their value.\n\n"
+    "invent one. %street_address%, %suburb% and %postcode% are only for a form with no address lookup, or after "
+    "'Enter address manually'. Choose list values (title, gender, country, state) by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Form state (from the page itself):\n{form_state}\n"
     "Observed elements (use their [index] as target_index):\n{panel}{elements}\n\n"
@@ -300,6 +301,11 @@ def unknown_placeholder_message(unknown: Sequence[str], persona: dict[str, str])
             " Don't type suburb, state or postcode: type %address% into the address lookup field, choose the matching "
             "suggestion, and those fields fill themselves."
         )
+        if "suburb" in persona:
+            message += (
+                " Only on a form with no address lookup (or after 'Enter address manually') are the parts typed: "
+                "%street_address%, %suburb% and %postcode%."
+            )
     return message
 
 
@@ -494,8 +500,10 @@ def _field_name(control: dict[str, Any]) -> str:
 def _masked(value: str, persona: dict[str, str]) -> str:
     """Shopper details stay placeholders in the prompt, as they are when typed."""
     for key, secret in persona.items():
-        if key not in CHOSEN_PERSONA_FIELDS and secret and str(secret).strip() and str(secret).strip() in value:
-            value = value.replace(str(secret).strip(), f"%{key}%")
+        shown = str(secret or "").strip()
+        if key not in CHOSEN_PERSONA_FIELDS and shown and shown in value:
+            # Whole words only: a postcode inside a longer number is not the postcode.
+            value = re.sub(rf"(?<![\w]){re.escape(shown)}(?![\w])", f"%{key}%", value)
     return value
 
 
@@ -930,11 +938,18 @@ def address_part_message(lookup: dict[str, Any]) -> str:
     )
 
 
+ADDRESS_PART_KEYS = frozenset({"street_address", "suburb", "state", "postcode"})
+
+
 def address_part_refusal(instruction: str, target: Any, dom: dict[str, Any]) -> str | None:
-    """The refusal for typing a suburb, city, state or postcode by hand on a page with an address lookup; None when
-    the step is fine (it types %address%, the field is the address itself, or there is no lookup)."""
-    if (typed_text(instruction) or "").lower() == "%address%":
+    """The refusal for typing a suburb, city, state or postcode by hand on a page with an address lookup (into a
+    field named so, or as one of the address-part placeholders); None when the step is fine (it types %address%, the
+    field is the address itself, or there is no lookup)."""
+    typed = (typed_text(instruction) or "").lower()
+    if typed == "%address%":
         return None
+    if typed.strip("%") in ADDRESS_PART_KEYS and (lookup := address_lookup(dom)) is not None:
+        return address_part_message(lookup)
     field = typed_field(instruction, target)
     if not ADDRESS_FIELD_PART.search(field) or ADDRESS_WORD.search(field):
         return None
