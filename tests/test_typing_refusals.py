@@ -104,3 +104,10 @@ def test_the_scan_marks_an_address_finder(tmp_path: Path) -> None:
     assert lookups == ["Email address", "Address"]
     found = address_lookup(dom)
     assert found is not None and found["label"] == "Address"
+
+
+def test_a_postcode_is_typed_once_the_lookup_holds_an_address_and_gave_no_suggestion() -> None:
+    lookup = {"tag": "input", "label": "Address", "role": "combobox"}
+    filled = {**lookup, "value": "1 Jeffcott Place, Latham ACT 2615"}
+    assert address_part_refusal("Type %postcode% into the 'Postcode' field", None, {"controls": [lookup]})
+    assert address_part_refusal("Type %postcode% into the 'Postcode' field", None, {"controls": [filled]}) is None
