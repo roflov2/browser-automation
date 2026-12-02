@@ -1219,11 +1219,38 @@ def _checked_option(dom: dict[str, Any], names: Sequence[str]) -> bool:
     )
 
 
+UNAVAILABLE_WORDING = re.compile(r"\bunavailable\b|not\s+available|out\s+of\s+stock", re.IGNORECASE)
+
+
+def _delivery_unavailable(dom: dict[str, Any]) -> str:
+    """The name of a home-delivery choice the page shows as unavailable (disabled, or 'Unavailable' under it) when no
+    other home-delivery choice is open, '' otherwise (Mecca: 'Delivery Unavailable' beside 'Click and Collect' for a
+    store-only product; 'Express shipping' unavailable beside 'Standard delivery' is just a choice)."""
+    shut = []
+    for control in dom.get("controls") or []:
+        if not isinstance(control, dict) or not (_is_choice(control) or control.get("choice")):
+            continue
+        name = _option_label(control)
+        text = f"{name} {control.get('text') or ''} {control.get('unavailable') or ''}"
+        if HOME_DELIVERY.search(name) and not COLLECTION.search(name) and (
+            control.get("disabled") or control.get("unavailable") or UNAVAILABLE_WORDING.search(text)
+        ):
+            shut.append(name)
+    delivery, _ = delivery_options(dom)
+    return shut[0] if shut and not [d for d in delivery if d not in shut] else ""
+
+
 def delivery_method_line(dom: dict[str, Any], archetype: Any) -> str:
     """The form state's delivery-method line on a retail page that offers both home delivery and collection; ''
-    otherwise. "If it is not selected yet": Myer's tabs show which one is chosen only by their style."""
+    otherwise. "If it is not selected yet": Myer's tabs show which one is chosen only by their style. When home
+    delivery is shown but unavailable for this bag, the way on is a different product, as for one out of stock."""
     if archetype not in RETAIL_ARCHETYPES:
         return ""
+    if unavailable := _delivery_unavailable(dom):
+        return (
+            f"- Delivery method: '{unavailable}' is unavailable for this bag (the item is collect-only). Remove the "
+            "item, go back and choose a different product that can be delivered; never collect"
+        )
     delivery, collect = delivery_options(dom)
     if not delivery or not collect:
         return ""

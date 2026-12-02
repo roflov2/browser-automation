@@ -48,3 +48,18 @@ def test_a_location_prompt_with_no_field_names_the_control_that_opens_one() -> N
     with_field = {**dom, "controls": [*dom["controls"], {"tag": "input", "label": "Postcode"}]}
     assert location_way_line(with_field) == ""
     assert location_way_line({**dom, "page_errors": ["Something went wrong"]}) == ""
+
+
+def test_unavailable_home_delivery_means_a_different_product() -> None:
+    """Mecca: 'Delivery Unavailable' beside a chosen 'Click and Collect' for a store-only product; the run reported a
+    block instead of choosing another product."""
+    from checkout_navigator.engine.classifier import delivery_method_line  # noqa: PLC0415
+
+    radio = {"tag": "input", "type": "radio", "choice": True, "group": "How would you like to receive your order?"}
+    dom = {"controls": [{**radio, "option": "Delivery Unavailable", "disabled": True},
+                        {**radio, "option": "Click and Collect", "checked": True},
+                        {**radio, "option": "Collection Point Unavailable", "disabled": True}]}  # fmt: skip
+    line = delivery_method_line(dom, SiteArchetype.CATALOG_RETAIL)
+    assert "'Delivery Unavailable' is unavailable" in line and "different product" in line
+    available = {"controls": [{**radio, "option": "Delivery"}, {**radio, "option": "Click and Collect"}]}
+    assert "different product" not in delivery_method_line(available, SiteArchetype.CATALOG_RETAIL)
