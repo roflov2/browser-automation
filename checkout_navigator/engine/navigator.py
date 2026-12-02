@@ -38,6 +38,7 @@ from checkout_navigator.engine.cdp_guard import (
     BROWSER_GONE,
     DESCRIBE_LIMIT,
     MANUAL_ADDRESS,
+    OWN_NAME,
     ActionRefused,
     BrowserGone,
     CheckoutReachedInterrupt,
@@ -264,7 +265,13 @@ def refuse_account_creation(instruction: str, target: Any) -> None:
     """A click that would create an account, sign up or register is refused: checkout goes on as a guest, and a page
     that only lets a shopper on by signing in is a block to report."""
     target_text = str(getattr(target, "description", "") or "") if target is not None else ""
-    if CLICK_VERB.search(instruction) and (CREATE_ACCOUNT.search(instruction) or CREATE_ACCOUNT.search(target_text)):
+    if own := OWN_NAME.match(target_text):
+        target_text = own.group("name")
+    # What is clicked, not why: the quoted labels when the instruction names any (Best & Less: "Click size '13-3',
+    # since '5-8' did not register as selected" was refused for 'register').
+    labels = QUOTED_LABEL.findall(instruction)
+    named = " | ".join(labels) if labels else instruction
+    if CLICK_VERB.search(instruction) and (CREATE_ACCOUNT.search(named) or CREATE_ACCOUNT.search(target_text)):
         raise SelfExplainedRefusal(
             "never create an account or sign up: continue as a guest; if the only way on is signing in or creating an "
             "account, report it as blocked (blocked_reason)"
