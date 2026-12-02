@@ -92,6 +92,7 @@ from checkout_navigator.engine.classifier import (
 )
 from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import StageTracker, is_aside, page_stage
+from checkout_navigator.engine.verification import code_requested, remembered, wait_for_code
 
 log = logging.getLogger(__name__)
 
@@ -852,7 +853,10 @@ def browser_closed(
 
 async def _open_start_page(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> None:
     """Navigate to the start URL, first clearing the site's data (unless turned off) so an earlier run's cart is gone."""
-    if context.get("clear_site_data"):
+    if context.get("clear_site_data") and remembered(context.get("profile_dir"), start_url):
+        log.info("  Keeping this site's cookies: a one-time code was entered for it before (%s)",
+                 Path(str(context.get("profile_dir"))) / "verified_sites.json")  # fmt: skip
+    elif context.get("clear_site_data"):
         await clear_site_data(stagehand, start_url)
     await page.goto(start_url)
 
@@ -1215,6 +1219,8 @@ async def _before_decision(
     terminal result or None). First of all, the run guard may end the run (broken model plumbing, token budget)."""
     if (stop := await _guard_stop(stagehand, page, step, context, entry, history)) is not None:
         return False, stop
+    if (code := await _code_step(page, step, context, entry, history)) is not None:
+        return code
     if is_microsoft_login(url := await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
         try:
             await clear_microsoft_login(page, context.get("hints") or {}, bool(context.get("headless")))
@@ -1233,6 +1239,22 @@ async def _before_decision(
     except BrowserGone as gone:
         return False, browser_closed(step, gone, url, history, entry)
     return await _address_step(stagehand, page, step, context, entry, follow, history)
+
+
+async def _code_step(
+    page: Any, step: int, context: dict[str, Any], entry: EntryClassification, history: list[str]
+) -> tuple[bool, dict[str, Any] | None] | None:
+    """A page asking for a one-time code (verification.py): the operator enters it (headed) and the step is spent
+    waiting, or the run ends BLOCKED. None when the page asks for no code."""
+    if not (prompt := await code_requested(page)):
+        return None
+    try:
+        await wait_for_code(page, prompt, context, str(context.get("start_url") or await _url(page)))
+    except LoginWallBlocked as blocked:
+        await snapshot(page, context, f"step-{step + 1:02d}_blocked")
+        return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
+    history.append(f"step {step}: the site asked for a one-time code; the operator entered it")
+    return True, None
 
 
 async def _start(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any] | None:
@@ -1273,6 +1295,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     also leaves final.html (and final.jpg) beside the screenshots; one that ends with a closed browser says how it
     closed (`close_cause`)."""
     tracker = context.setdefault("stages", StageTracker())
+    context["start_url"] = start_url
     result = await _walk(stagehand, page, start_url, context)
     if result.get("status") == "DONE":
         tracker.see("payment_gate")

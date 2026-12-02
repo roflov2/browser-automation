@@ -37,7 +37,7 @@ DEFAULT_PERSONA: dict[str, str] = {
     "full_name": "Alex Testbooking",
     "gender": "Male",
     "date_of_birth": "15/06/1988",
-    "email": "roflov3@gmail.com",
+    "email": "tester900010@yahoo.com",  # a real inbox: a site's one-time code can be read (engine/verification.py)
     "phone": "0491 570 156",
     "country": "Australia",
 }
@@ -225,6 +225,7 @@ class NavigatorConfig:
             "headless": self.browser.headless,
             "system_prompt": self.system_prompt,
             "clear_site_data": self.browser.clear_site_data,
+            "profile_dir": str(self.browser.user_data_dir),
         }
 
 
