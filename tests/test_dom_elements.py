@@ -174,3 +174,63 @@ def test_cart_side_fields_and_continue_shopping_rank_low() -> None:
         _control(text="Checkout", xpath="/checkout"),
     ]
     assert dom_actions({"controls": controls})[0].selector == "xpath=/checkout"
+
+
+def test_one_link_per_product_card() -> None:
+    card = "Grants Mild Mint Toothpaste 110g $2.70"
+    controls = [
+        _control(tag="a", text="$2.70 $2 . 70", card=card, xpath="/price"),
+        _control(tag="a", text="4.6 out of 5 stars 136", card=card, xpath="/stars"),
+        _control(tag="a", text="Grants of Australia Mild Mint Natural Toothpaste, 110g", card=card, xpath="/title"),
+        _control(text="Add to Cart", card=card, xpath="/add"),
+    ]
+    assert sorted(a.selector for a in dom_actions({"controls": controls})) == ["xpath=/add", "xpath=/title"]
+
+
+MANY = (
+    """<!doctype html><html><body><main>
+<section>"""
+    + "".join(f'<a href="#r{i}">Recommended item {i} $9</a> ' for i in range(400))
+    + """</section>
+<div id="buy"><span>$12.00</span><button>Add to Cart</button><button>Buy Now</button></div>
+</main></body></html>"""
+)
+
+
+@needs_chrome
+def test_a_page_with_hundreds_of_links_keeps_its_buttons(tmp_path: Path) -> None:
+    async def check(page: Any) -> list[str]:
+        dom = await scan_dom(page)
+        return [str(c.get("text")) for c in dom.get("controls") or []]
+
+    texts = on_page(MANY, tmp_path, check)
+    assert len(texts) <= 200 and "Add to Cart" in texts and "Buy Now" in texts
+
+
+OVERLAY = """<!doctype html><html><body><main><h1>Mild Mint Toothpaste</h1><span>$2.70</span>
+<span class="a-button" style="position:relative;display:inline-block;width:200px;height:32px;background:#fd0">
+  <input id="add" type="submit" value="Add to cart" aria-labelledby="add-label"
+         style="position:absolute;inset:0;width:100%;height:100%;opacity:0.01;cursor:pointer">
+  <span id="add-label" style="line-height:32px">Add to cart</span></span>
+</main></body></html>"""
+
+
+@needs_chrome
+def test_a_transparent_submit_over_its_label_is_listed_and_clickable(tmp_path: Path) -> None:
+    from checkout_navigator.engine.cdp_guard import actions_checked  # noqa: PLC0415
+
+    async def check(page: Any) -> tuple[list[str], Any]:
+        actions = dom_actions(await scan_dom(page))
+        return [a.description for a in actions], await actions_checked(page, actions, len(actions))
+
+    descriptions, (unavailable, blocked, _) = on_page(OVERLAY, tmp_path, check)
+    assert descriptions[0].startswith("'Add to cart' button")
+    assert not unavailable and not blocked
+
+
+def test_a_chat_box_is_not_a_form_field_to_fill() -> None:
+    controls = [
+        _control(tag="input", type="text", label="Ask me a question", required=True, xpath="/chat"),
+        _control(text="Add to cart", xpath="/add"),
+    ]
+    assert dom_actions({"controls": controls})[0].selector == "xpath=/add"

@@ -677,7 +677,19 @@ async def with_frame_retry(call: Callable[[], Awaitable[T]], what: str) -> T:
 # diagonal line many swatches draw across themselves with a thin rotated ::before/::after. A native <select>'s own
 # options are checked one by one (`dropdownOptions`): disabled (or in a disabled <optgroup>), sold-out wording in the
 # text, label or title, or an unavailable class; the 'Select a size' placeholder is not an option.
-JS_UNAVAILABLE = r"""
+# A transparent click target laid over its own styled label (an <input type="submit"> at opacity 0.01 on top of a
+# "Add to cart" span): it is what gets clicked, so its own near-zero opacity does not make it hidden or greyed out.
+JS_OVERLAY_TARGET = r"""
+    const OVERLAY_TARGET = 'input[type="submit"], input[type="button"], input[type="image"], button';
+    const ownOpacity = (n, s) => {
+        const o = parseFloat(s.opacity || '1');
+        return o < 0.05 && n.matches && n.matches(OVERLAY_TARGET) ? 1 : o;
+    };
+"""
+
+JS_UNAVAILABLE = (
+    JS_OVERLAY_TARGET
+    + r"""
     const SOLD_OUT = /\b(sold\s*out|out\s*of\s*stock|unavailable|not\s*available|no\s*stock|notify\s*me|email\s*me\s*when)\b/i;
     const UNAVAILABLE_CLASS = /(^|[\s_-])(disabled|unavailable|not-?available|sold-?out|soldout|out-?of-?stock|oos|crossed(-?out)?|strike(-?through)?|struck)($|[\s_-])/i;
     const optionReason = o => {
@@ -709,7 +721,7 @@ JS_UNAVAILABLE = r"""
         const cls = n => typeof n.className === 'string' ? n.className : (n.getAttribute('class') || '');
         if (nodes.some(n => UNAVAILABLE_CLASS.test(cls(n)))) return 'greyed out';
         let opacity = 1;
-        for (let n = el, i = 0; n && n.nodeType === 1 && i < 4; n = n.parentElement, i++) opacity *= parseFloat(view.getComputedStyle(n).opacity || '1');
+        for (let n = el, i = 0; n && n.nodeType === 1 && i < 4; n = n.parentElement, i++) opacity *= ownOpacity(n, view.getComputedStyle(n));
         if (opacity < 0.55) return 'greyed out';
         if (view.getComputedStyle(el).cursor === 'not-allowed') return 'greyed out';
         const struck = n => /line-through/.test(view.getComputedStyle(n).textDecorationLine || '');
@@ -731,6 +743,7 @@ JS_UNAVAILABLE = r"""
         return '';
     };
 """
+)
 
 # Popups that no class, id or role names, found by geometry (used by JS_SCAN; `findPopups(doc)` returns, for each,
 # its text, its buttons and the panel element). The viewport is sampled on a grid with elementFromPoint; the
@@ -913,7 +926,7 @@ JS_SCAN = (
     + JS_POPUP
     + r"""
     const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
-        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05; };
+        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && ownOpacity(el, s) > 0.05; };
     const labelOf = (el, doc) => {
         const parts = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'),
                        el.getAttribute('autocomplete'), el.getAttribute('title')];
@@ -1033,25 +1046,49 @@ JS_SCAN = (
         for (let i = 0; i < 8 && node && node !== document.body; i++, node = node.parentElement) {
             const same = Array.from(node.querySelectorAll(el.tagName))
                 .some(n => n !== el && vis(n) && clean(n.innerText || '') === own);
-            // One product shows one price, or two (was / now); three or more: several products.
-            const prices = new Set((node.innerText || '').match(/\$\s?[\d,]+(?:\.\d{2})?/g) || []);
+            // One product shows one price, or two (was / now); three or more: several products. Unit prices
+            // ('$5.26 / 100 g') and reference prices ('RRP: $9.99') are the same product's, and a price split for
+            // styling ('$5 . 00') is one price: compared by whole dollars.
+            const priced = (node.innerText || '').replace(/\$\s?[\d.,\s]+\/\s*\d*\s*[a-z]+/gi, ' ')
+                .replace(/\b(?:rrp|typical|was|save|from)\b[:\s]*(?:null\s*)?\$\s?[\d.,]+/gi, ' ');
+            const prices = new Set((priced.match(/\$\s?[\d,]+/g) || []).map(p => p.replace(/[$,\s]/g, '')));
             if ((own && same) || prices.size >= 3) break;
             card = node;
         }
         const text = card ? card.innerText || '' : '';
-        if (!PRICE_RE.test(text) || text.length > 1500) return '';
-        // Its name: the heading, title or link text with the most letters (not a 'Red Hot Deal' badge).
-        const names = Array.from(card.querySelectorAll('h1, h2, h3, h4, [class*="title" i], [class*="name" i], a[href]'))
-            .filter(n => n !== el).map(n => clean(n.innerText || '')).filter(t => t && t.length <= 120);
-        const name = names.sort((a, b) => letters(b) - letters(a))[0] || '';
+        if (!PRICE_RE.test(text) || text.length > 1500) return null;
+        // Its name: a heading or title first, else the name or link text with the most letters (not a badge such as
+        // 'Red Hot Deal', not 'FREE delivery Mon, 7 Dec').
+        const texts = q => Array.from(card.querySelectorAll(q)).filter(n => n !== el)
+            .map(n => clean(n.innerText || '')).filter(t => letters(t) >= 3 && t.length <= 120)
+            .sort((a, b) => letters(b) - letters(a));
+        const name = texts('h1, h2, h3, h4, [class*="title" i]')[0] || texts('[class*="name" i], a[href]')[0] || '';
         const price = (text.match(/\$\s?[\d,]+(?:\.\d{2})?/) || [''])[0];
-        return letters(name) ? `${name.slice(0, 60)}${price && !name.includes(price) ? ' ' + price : ''}` : price;
+        const label = letters(name) ? `${name.slice(0, 60)}${price && !name.includes(price) ? ' ' + price : ''}` : price;
+        return { label, xpath: popupXpath(card) };
     };
+    // Which visible controls to describe, at most 200. A page with more (a marketplace product page under hundreds of
+    // recommendation links) keeps its buttons and fields first, up to 120, and fills the rest with links, so the
+    // product's own buy box is not cut off by the carousels before it. Page order is kept.
+    const isLink = el => el.tagName === 'A' || el.getAttribute('role') === 'link';
+    const seen = [];
     for (const doc of docs) {
         for (const el of doc.querySelectorAll(sel)) {
-            if (out.controls.length >= 200) break;
+            if (seen.length >= 3000) break;
             if (!vis(el)) continue;
             if (el.closest(CHROME_SEL)) { if (chromeCount >= 60) continue; chromeCount++; }
+            seen.push([el, doc]);
+        }
+    }
+    let picked = seen;
+    if (seen.length > 200) {
+        const others = seen.filter(([el]) => !isLink(el)), links = seen.filter(([el]) => isLink(el));
+        const nOthers = Math.min(others.length, Math.max(120, 200 - links.length));
+        const keep = new Set([...others.slice(0, nOthers), ...links.slice(0, 200 - nOthers)]);
+        picked = seen.filter(pair => keep.has(pair));
+    }
+    for (const [el, doc] of picked) {
+        {
             const tag = el.tagName.toLowerCase();
             const text = clean(el.innerText || el.value || '').slice(0, 100);
             const control = { tag, role: el.getAttribute('role') || '', type: el.getAttribute('type') || '',
@@ -1078,7 +1115,7 @@ JS_SCAN = (
             control.in_view = box.bottom > 0 && box.top < (doc.defaultView || window).innerHeight;
             if (!chrome && doc === document && (text.length <= 25 || tag === 'a') && tag !== 'input' && tag !== 'select') {
                 const card = cardOf(el);
-                if (card && card !== text) control.card = card;
+                if (card && card.label && card.label !== text) { control.card = card.label; control.card_id = card.xpath; }
             }
             if (tag === 'select') {
                 const opts = dropdownOptions(el), bad = opts.filter(o => o.reason);
@@ -1644,7 +1681,8 @@ JS_CLICKABLE = (
         for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
             const s = view.getComputedStyle(n);
             if (s.display === 'none') return 'hidden';
-            opacity *= parseFloat(s.opacity || '1');
+            const own = parseFloat(s.opacity || '1');  // a transparent submit over its label: JS_OVERLAY_TARGET
+            opacity *= own < 0.05 && n.matches('input[type="submit"], input[type="button"], input[type="image"], button') ? 1 : own;
         }
         if (opacity < 0.02 || view.getComputedStyle(el).visibility === 'hidden') return 'hidden';
         const box = el.getBoundingClientRect();
