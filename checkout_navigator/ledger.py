@@ -7,6 +7,11 @@ file with each run's diagnosis.
     python -m checkout_navigator.ledger backfill                 # add unrecorded runs from logs/ (killed ones too)
     python -m checkout_navigator.ledger note <run folder> --category page_state --diagnosis "..." [--fix <sha>]
     python -m checkout_navigator.ledger render                   # -> docs/retail-ledger.md
+    python -m checkout_navigator.ledger guest                    # check recorded sign-in blocks for a guest path
+
+A run that ended BLOCKED at a sign-in also records `guest_offered`: the guest-checkout wording its last page showed
+('Checkout as guest', 'Continue as guest'...), [] when there was none. A non-empty list on a sign-in block means the
+guest path was there and the run did not take it (BCF: a false one-time-code wait stopped it first).
 
 Diagnosis categories, in the order a failed run is checked (docs/retail-hardening-plan.md): environment, contract,
 loop, page_state, step0, cost (the token cap ran out while the run was still progressing), genuine_block, expected;
@@ -16,8 +21,10 @@ loop, page_state, step0, cost (the token cap ran out while the run was still pro
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import logging
+import re
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +39,28 @@ LEDGER_NAME = "ledger.jsonl"
 DEFAULT_MARKDOWN = Path("docs/retail-ledger.md")
 CATEGORIES = ("ok", "environment", "contract", "loop", "page_state", "step0", "cost", "genuine_block", "expected")
 MAX_REASON = 160
+# A block at a sign-in, account or code wall (its reason), and the guest-checkout wording a page can offer instead.
+SIGN_IN_BLOCK = re.compile(
+    r"sign[\s-]?in|log[\s-]?in|account|password|member|one-time|passcode|\bcode\b", re.IGNORECASE
+)
+GUEST_PATH = re.compile(
+    r"(?:continue|checkout|check\s+out|proceed|shop|buy)\s+as\s+(?:a\s+)?guest|guest\s+check\s*out", re.IGNORECASE
+)
+PAGE_NOISE = re.compile(r"<(script|style)\b.*?</\1>", re.IGNORECASE | re.DOTALL)
+
+
+def guest_offered(run_dir: Path) -> list[str]:
+    """The guest-checkout wording on the run's last page (`screenshots/final.html`), each once; [] if none."""
+    try:
+        page = (run_dir / "screenshots" / "final.html").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    text = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", PAGE_NOISE.sub(" ", page))).split())
+    return sorted({" ".join(m.group(0).split()) for m in GUEST_PATH.finditer(text)}, key=str.lower)
+
+
+def sign_in_block(entry: dict[str, Any]) -> bool:
+    return entry.get("status") == "BLOCKED" and bool(SIGN_IN_BLOCK.search(str(entry.get("reason") or "")))
 
 
 def entry_for(result: dict[str, Any], run_dir: Path) -> dict[str, Any]:
@@ -43,7 +72,7 @@ def entry_for(result: dict[str, Any], run_dir: Path) -> dict[str, Any]:
     except ValueError:
         started = ""
     tokens = result.get("tokens") or {}
-    return {
+    entry: dict[str, Any] = {
         "run": str(run_dir),
         "started": started,
         "site": run_dir.parent.name or urlparse(url).hostname,  # the start site; `url` is where the run ended
@@ -60,6 +89,9 @@ def entry_for(result: dict[str, Any], run_dir: Path) -> dict[str, Any]:
         "diagnosis": "",
         "fix": "",
     }
+    if sign_in_block(entry):
+        entry["guest_offered"] = guest_offered(run_dir)
+    return entry
 
 
 def read(log_dir: Path = DEFAULT_LOG_DIR) -> list[dict[str, Any]]:
@@ -133,6 +165,17 @@ def note(run: str, category: str, diagnosis: str, fix: str = "", log_dir: Path =
     return matches[0]
 
 
+def check_guest(log_dir: Path = DEFAULT_LOG_DIR) -> int:
+    """Fill `guest_offered` on the recorded sign-in blocks that lack it. Returns how many were checked."""
+    entries = read(log_dir)
+    todo = [e for e in entries if sign_in_block(e) and "guest_offered" not in e]
+    for e in todo:
+        e["guest_offered"] = guest_offered(Path(e["run"]))
+    if todo:
+        write(entries, log_dir)
+    return len(todo)
+
+
 def _cell(value: Any) -> str:
     return str(value if value not in (None, "") else "-").replace("|", "\\|")
 
@@ -156,6 +199,16 @@ def render(entries: list[dict[str, Any]]) -> str:
                       e.get("category") or "undiagnosed") for e in entries)  # fmt: skip
     lines += ["| Failure stage | Category | Runs |", "| --- | --- | --- |"]
     lines += [f"| {_cell(stage)} | {_cell(category)} | {n} |" for (stage, category), n in sorted(census.items())]
+    blocks = [e for e in entries if sign_in_block(e)]
+    if blocks:
+        lines += ["", "## Sign-in blocks", "",
+                  "Whether the last page offered a guest path the run did not take (`guest_offered`).", "",
+                  "| Started | Site | Guest path on the page | Reason |", "| --- | --- | --- | --- |"]  # fmt: skip
+        for e in sorted(blocks, key=lambda e: e.get("started") or "", reverse=True):
+            offered = e.get("guest_offered")
+            shown = "not checked" if offered is None else ("MISSED: " + "; ".join(offered) if offered else "none")
+            lines.append("| " + " | ".join(_cell(c) for c in (e.get("started"), e.get("site"), shown,
+                                                                  e.get("reason"))) + " |")  # fmt: skip
     lines += [
         "",
         "## Runs",
@@ -184,12 +237,15 @@ def main(argv: list[str] | None = None) -> None:
     noting.add_argument("--category", required=True, choices=CATEGORIES)
     noting.add_argument("--diagnosis", required=True)
     noting.add_argument("--fix", default="", help="The commit that fixed it")
+    commands.add_parser("guest", help="Record guest_offered on every sign-in block that lacks it")
     rendering = commands.add_parser("render", help="Write the Markdown ledger")
     rendering.add_argument("--out", type=Path, default=DEFAULT_MARKDOWN)
     args = parser.parse_args(argv)
 
     if args.command == "backfill":
         print(f"{backfill(args.log_dir)} runs added")  # noqa: T201 - CLI output
+    elif args.command == "guest":
+        print(f"{check_guest(args.log_dir)} sign-in blocks checked")  # noqa: T201 - CLI output
     elif args.command == "note":
         print(json.dumps(note(args.run, args.category, args.diagnosis, args.fix, args.log_dir), indent=2))  # noqa: T201
     else:
