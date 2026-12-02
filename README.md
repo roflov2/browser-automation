@@ -151,7 +151,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Element list per step | `dom`: built from the page scan with no model call (`stagehand`: Stagehand's observe(), which sends the accessibility tree to the model) | `OBSERVE_MODE` |
 | Delivery address | `1 Jeffcott Place, Latham ACT 2615`, typed as `%address%`; its parts (`%street_address%`, `%suburb%`, `%postcode%`, state `ACT`) are read from it for forms with no lookup | `DEFAULT_ADDRESS` |
 | Search defaults | `CBR → SYD`, city `Sydney`, 1 guest | `SEARCH_ORIGIN`, `SEARCH_DESTINATION`, `SEARCH_CITY`, `SEARCH_GUESTS` |
-| Placeholder shopper | Alex Testbooking, `roflov3@gmail.com`, `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
+| Placeholder shopper | Alex Testbooking, `tester900010@yahoo.com` (a real inbox, for one-time codes), `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
 | Model | `google/gemini-3.8-flash` | `NAVIGATOR_MODEL`, `GOOGLE_GENERATIVE_AI_API_KEY` or `MODEL_API_KEY` |
 | Azure OpenAI (replaces the model) | off | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_MANAGED_IDENTITY` |
 | Together AI (replaces the model; Azure wins if both are set) | off | `TOGETHER_API_KEY`, `TOGETHER_MODEL` (default `deepseek-ai/DeepSeek-V4.1-Flash-1017-fast`) |
@@ -218,6 +218,7 @@ checkout_navigator/
     ├── archetype.py        # Step 0: landing-page archetype (one vision call) and its profile (strategy, stage budgets)
     ├── run_guard.py        # token cap, broken-plumbing tripwire, model-contract counters
     ├── dom_elements.py     # each step's element list from the page scan, ranked, with no model call
+    ├── verification.py     # a one-time code sent to the shopper: the operator enters it (headed), the site is remembered
     ├── stages.py           # where a run is in the funnel, the failure_stage of one that did not finish, pages beside it
     ├── classifier.py       # is_at_checkout (no model call) and determine_next_step (one model call)
     ├── cdp_guard.py        # frame retries, waits, profile-lock cleanup, DOM hashing, cdp_act and the payment brake
