@@ -269,3 +269,20 @@ def test_controls_in_shadow_dom_are_counted(tmp_path: Path) -> None:
         return int((await scan_dom(page)).get("shadow_controls") or 0)
 
     assert on_page(SHADOW, tmp_path, check) == 8
+
+
+STYLED_DROPDOWN = """<!doctype html><html><body><div role="dialog" aria-modal="true">
+<label>City/Suburb</label>
+<span><select style="position:absolute;opacity:0;width:1px;height:1px"><option>Choose city or suburb</option>
+<option>LATHAM</option></select>
+<span role="button" aria-hidden="true" style="display:inline-block;width:300px;height:30px;border:1px solid">
+Choose city or suburb</span></span>
+<button>Use this address</button></div></body></html>"""
+
+
+@needs_chrome
+def test_a_styled_dropdown_hidden_from_accessibility_but_on_screen_is_listed(tmp_path: Path) -> None:
+    async def check(page: Any) -> list[str]:
+        return [a.description for a in dom_actions(await scan_dom(page))]
+
+    assert any(d.startswith("'Choose city or suburb' button") for d in on_page(STYLED_DROPDOWN, tmp_path, check))
