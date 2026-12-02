@@ -182,6 +182,22 @@ class NextAction:
     missing_label: str | None = None  # a click on a quoted label that no observed element or page control carries
 
 
+# An instruction that is really the model reporting a block or giving up ("report_blocked", "Report blocked: ...",
+# "STOP - the page cannot be advanced", "No permitted action exists"): DeepSeek writes these into `instruction` instead
+# of `blocked_reason`, and acting on them only clicks nothing for the rest of the run.
+BLOCK_AS_INSTRUCTION = re.compile(
+    r"^\W*(?:report[\s_-]*(?:as\s+)?blocked|blocked\b|stop\b|no\s+(?:permitted|possible|valid)\s+(?:action|step)"
+    r"|cannot\s+(?:proceed|continue|advance)|the\s+flow\s+is\s+blocked)",
+    re.IGNORECASE,
+)
+# Creating an account, joining or signing up is never a way to checkout (config.SYSTEM_PROMPT says so; this enforces it).
+CREATE_ACCOUNT = re.compile(
+    r"create\s+(?:an?\s+|your\s+|my\s+)?account|\bsign\s*up\b|\bregister\b|\bjoin\s+(?:now|free|us|today)\b"
+    r"|open\s+an\s+account",
+    re.IGNORECASE,
+)
+
+
 # What a genuine block (CAPTCHA, bot check, access wall, mandatory sign-in, waiting room) says. A blocked_reason
 # that says none of this ("no actionable elements", "nothing changed") is the model being stuck, not a block.
 BLOCK_PATTERN = re.compile(
@@ -1211,6 +1227,18 @@ def missing_click_label(instruction: str, observed: Observation) -> str | None:
     return str(labels[0])
 
 
+def block_from_instruction(decision: NextActionModel, context: dict[str, Any]) -> None:
+    """An instruction that reports a block or gives up (BLOCK_AS_INSTRUCTION) becomes the decision's blocked_reason,
+    so a real block ends the run and anything else counts as stuck, instead of 'clicking' it until the budget runs out."""
+    if not decision.instruction or not BLOCK_AS_INSTRUCTION.search(decision.instruction):
+        return
+    log.info("  %r reports a block, not an action", decision.instruction[:120])
+    if (guard := context.get("guard")) is not None:
+        guard.note_violation("block_as_instruction")
+    decision.blocked_reason = f"{decision.instruction} {decision.reason}".strip()
+    decision.instruction = None
+
+
 async def determine_next_step(
     stagehand: Any,
     observed_elements: Observation,
@@ -1261,6 +1289,7 @@ async def determine_next_step(
                     type(error).__name__, str(error)[:160])  # fmt: skip
         return _fallback(observed_elements, f"decision failed: {error}")
 
+    block_from_instruction(decision, context)
     if decision.blocked_reason:
         if is_real_block(decision.blocked_reason):
             return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)

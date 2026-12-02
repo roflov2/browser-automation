@@ -66,6 +66,7 @@ from checkout_navigator.engine.cdp_guard import (
 from checkout_navigator.engine.classifier import (
     CART_PANEL_BUTTON,
     CLICK_VERB,
+    CREATE_ACCOUNT,
     NO_TYPED_TEXT,
     PLACEHOLDER,
     QUOTED_LABEL,
@@ -254,6 +255,17 @@ def refuse_closing_cart_panel(instruction: str, target: Any, observed: Observati
         return  # an empty bag's 'View bag' leads nowhere: closing it is fine
     if (label := cart_panel_checkout(observed)) is not None:
         raise SelfExplainedRefusal(f"the cart panel has a '{label}' button: click that instead of closing the panel")
+
+
+def refuse_account_creation(instruction: str, target: Any) -> None:
+    """A click that would create an account, sign up or register is refused: checkout goes on as a guest, and a page
+    that only lets a shopper on by signing in is a block to report."""
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    if CLICK_VERB.search(instruction) and (CREATE_ACCOUNT.search(instruction) or CREATE_ACCOUNT.search(target_text)):
+        raise SelfExplainedRefusal(
+            "never create an account or sign up: continue as a guest; if the only way on is signing in or creating an "
+            "account, report it as blocked (blocked_reason)"
+        )
 
 
 def popup_target(instruction: str, observed: Observation | None) -> Action | None:
@@ -468,6 +480,7 @@ async def do_step(
     decision was made from (its DOM scan and clickable checks feed the refusals below)."""
     instruction = decision.instruction or "Click the primary button that continues to the next step"
     refuse_closing_cart_panel(instruction, decision.target, observed)
+    refuse_account_creation(instruction, decision.target)
     dom = observed.dom if observed is not None else {}
     if collect := collection_refusal(instruction, decision.target, dom, context.get("archetype")):
         raise SelfExplainedRefusal(collect)
@@ -898,7 +911,7 @@ def first_unflagged(observed: Observation | None, limit: int = 80) -> str | None
         if index in observed.blocked or index in observed.unavailable:
             continue
         description = " ".join(str(getattr(action, "description", "") or "").split())
-        if description:
+        if description and not CREATE_ACCOUNT.search(description):  # never suggest creating an account
             return description if len(description) <= limit else f"{description[: limit - 1]}…"
     return None
 
