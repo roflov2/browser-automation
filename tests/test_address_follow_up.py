@@ -68,8 +68,13 @@ def _address_step(
     acted: list[Any] = []
 
     async def fake_controls(_page: Any, street: str = "", **_kwargs: Any) -> dict[str, Any]:
-        return {"suggestions": found["suggestions"] if street else [], "confirm": found.get("confirm"),
-                "manual": found.get("manual"), "route": "aria", "field": None}
+        return {
+            "suggestions": found["suggestions"] if street else [],
+            "confirm": found.get("confirm"),
+            "manual": found.get("manual"),
+            "route": "aria",
+            "field": None,
+        }
 
     async def fake_scan(_page: Any) -> dict[str, Any]:
         return {}
@@ -117,8 +122,13 @@ def test_nothing_to_do(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_typing_the_address_lines_up_its_suggestion(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_controls(_page: Any, street: str = "", **_kwargs: Any) -> dict[str, Any]:
-        return {"suggestions": [SUGGESTION] if street == "Jeffcott" else [], "confirm": None, "manual": None,
-                "route": "aria", "field": None}
+        return {
+            "suggestions": [SUGGESTION] if street == "Jeffcott" else [],
+            "confirm": None,
+            "manual": None,
+            "route": "aria",
+            "field": None,
+        }
 
     monkeypatch.setattr(navigator, "address_controls", fake_controls)
     follow, decision = AddressFollowUp(), NextAction(instruction="Type %address% into the 'Address' field")
@@ -136,9 +146,11 @@ def test_no_suggestion_is_noted(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(navigator, "SUGGESTION_WAIT_S", 0.0)
     follow, decision = AddressFollowUp(), NextAction(instruction="Type %address% into the 'Address' field")
     history = ["step 4: Type %address% into the 'Address' field -> ok"]
-    asyncio.run(navigator._after_typing_address(Page(), 4, decision, NavigatorConfig().context(), follow, history))
+    context = NavigatorConfig().context()
+    asyncio.run(navigator._after_typing_address(Page(), 4, decision, context, follow, history))
     assert follow.street == ""
     assert history[-1] == f"step 4: {navigator.NO_SUGGESTION}"
+    assert context["address_pending"] is False  # no suggestion will come: the form state must not ask for one
 
 
 def test_other_steps_are_left_alone() -> None:

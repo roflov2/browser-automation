@@ -55,7 +55,7 @@ def test_methods_and_descriptions() -> None:
         "'Email' text field (empty, required)",
     )
     assert actions["xpath=/s"].method == "selectOptionFromDropdown"
-    assert actions["xpath=/s"].description == "'State' dropdown (value 'Please select')"
+    assert actions["xpath=/s"].description == "'State' dropdown (empty)"
     assert actions["xpath=/m"].description == "'Size' option 'M' (not selected)"
     assert actions["xpath=/a"].description == "'Add to bag' button (in the open dialog)"
 
@@ -286,3 +286,19 @@ def test_a_styled_dropdown_hidden_from_accessibility_but_on_screen_is_listed(tmp
         return [a.description for a in dom_actions(await scan_dom(page))]
 
     assert any(d.startswith("'Choose city or suburb' button") for d in on_page(STYLED_DROPDOWN, tmp_path, check))
+
+
+TRANSPARENT_SELECT = """<!doctype html><html><body><label for="city">City/Suburb</label>
+<span style="position:relative;display:inline-block;width:300px;height:30px">
+<span aria-hidden="true" style="line-height:30px">Choose city or suburb</span>
+<select id="city" style="position:absolute;inset:0;width:100%;height:100%;opacity:0">
+<option>Choose city or suburb</option><option>LATHAM</option></select></span></body></html>"""
+
+
+@needs_chrome
+def test_a_transparent_select_over_its_button_is_a_listed_dropdown(tmp_path: Path) -> None:
+    async def check(page: Any) -> list[tuple[str, str]]:
+        return [(a.description, str(a.method)) for a in dom_actions(await scan_dom(page))]
+
+    listed = on_page(TRANSPARENT_SELECT, tmp_path, check)
+    assert ("'City/Suburb' dropdown (empty)", "selectOptionFromDropdown") in listed

@@ -680,7 +680,7 @@ async def with_frame_retry(call: Callable[[], Awaitable[T]], what: str) -> T:
 # A transparent click target laid over its own styled label (an <input type="submit"> at opacity 0.01 on top of a
 # "Add to cart" span): it is what gets clicked, so its own near-zero opacity does not make it hidden or greyed out.
 JS_OVERLAY_TARGET = r"""
-    const OVERLAY_TARGET = 'input[type="submit"], input[type="button"], input[type="image"], button';
+    const OVERLAY_TARGET = 'input[type="submit"], input[type="button"], input[type="image"], button, select';
     const ownOpacity = (n, s) => {
         const o = parseFloat(s.opacity || '1');
         return o < 0.05 && n.matches && n.matches(OVERLAY_TARGET) ? 1 : o;
@@ -1703,7 +1703,7 @@ JS_CLICKABLE = (
             const s = view.getComputedStyle(n);
             if (s.display === 'none') return 'hidden';
             const own = parseFloat(s.opacity || '1');  // a transparent submit over its label: JS_OVERLAY_TARGET
-            opacity *= own < 0.05 && n.matches('input[type="submit"], input[type="button"], input[type="image"], button') ? 1 : own;
+            opacity *= own < 0.05 && n.matches('input[type="submit"], input[type="button"], input[type="image"], button, select') ? 1 : own;
         }
         if (opacity < 0.02 || view.getComputedStyle(el).visibility === 'hidden') return 'hidden';
         const box = el.getBoundingClientRect();
