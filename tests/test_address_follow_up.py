@@ -240,3 +240,33 @@ def test_a_list_without_the_suburb_falls_back_to_the_postcode(monkeypatch: pytes
 def test_other_typing_and_plain_fields_line_up_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _locality("Type %email% into the 'Email' field", ["LATHAM ACT 2615"], monkeypatch).street == ""
     assert _locality("Type %postcode% into the 'Postcode' field", [], monkeypatch).street == ""
+
+
+SUBURB_LOOKUP = """<!doctype html><html><body><div style="width:500px">
+<input aria-label="Postcode or suburb" id="pc"><div id="drop" style="height:300px;overflow:auto"></div></div>
+<script>document.getElementById('pc').addEventListener('input', () => {
+  const names = ['CHARNWOOD', 'DUNLOP', 'FLOREY', 'FLYNN', 'FRASER', 'HIGGINS', 'HOLT', 'KIPPAX', 'LATHAM'];
+  document.getElementById('drop').innerHTML = names.map((n, i) =>
+    `<div class="location-dropdown-items" style="height:${i === 8 ? 40 : 80}px"><span>2615 ${n} ACT</span></div>`).join('');
+});</script></body></html>"""
+
+
+@needs_chrome
+def test_plain_div_suburb_rows_are_found_and_a_list_is_not_a_row(tmp_path: Path) -> None:
+    """Fantastic Furniture: the suburb rows are plain divs found only by where they appeared, which needs the page
+    marked before typing; LATHAM is scrolled out of reach, so only the list around it showed the word, and that list
+    was offered as a 'row'."""
+    from checkout_navigator.engine.cdp_guard import mark_visible  # noqa: PLC0415
+
+    async def check(page: Any) -> tuple[list[str], list[str]]:
+        await mark_visible(page)
+        await page.locator("xpath=//input[@id='pc']").click()
+        await page.locator("xpath=//input[@id='pc']").type("2615")
+        await asyncio.sleep(0.3)
+        latham = await address_controls(page, "Latham", field_xpath="/html[1]/body[1]/div[1]/input[1]")
+        postcode = await address_controls(page, "2615", field_xpath="/html[1]/body[1]/div[1]/input[1]")
+        return [s["text"] for s in latham["suggestions"]], [s["text"] for s in postcode["suggestions"]]
+
+    latham, postcode = on_page(SUBURB_LOOKUP, tmp_path, check)
+    assert all(text.count("2615") == 1 for text in latham)  # never the whole list
+    assert postcode[:2] == ["2615 CHARNWOOD ACT", "2615 DUNLOP ACT"]
