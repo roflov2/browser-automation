@@ -148,6 +148,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | --- | --- | --- |
 | Step budget | 30 | `MAX_STEPS` |
 | Token budget per run | 200,000 (0: no cap) | `MAX_RUN_TOKENS` |
+| Element list per step | `dom`: built from the page scan with no model call (`stagehand`: Stagehand's observe(), which sends the accessibility tree to the model) | `OBSERVE_MODE` |
 | Delivery address | `1 Jeffcott Place, Latham ACT 2615`, typed as `%address%`; its parts (`%street_address%`, `%suburb%`, `%postcode%`, state `ACT`) are read from it for forms with no lookup | `DEFAULT_ADDRESS` |
 | Search defaults | `CBR → SYD`, city `Sydney`, 1 guest | `SEARCH_ORIGIN`, `SEARCH_DESTINATION`, `SEARCH_CITY`, `SEARCH_GUESTS` |
 | Placeholder shopper | Alex Testbooking, `roflov3@gmail.com`, `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
@@ -216,6 +217,7 @@ checkout_navigator/
     ├── navigator.py        # the loop: Are we at checkout? -> what next? -> do
     ├── archetype.py        # Step 0: landing-page archetype (one vision call) and its profile (strategy, stage budgets)
     ├── run_guard.py        # token cap, broken-plumbing tripwire, model-contract counters
+    ├── dom_elements.py     # each step's element list from the page scan, ranked, with no model call
     ├── stages.py           # where a run is in the funnel, the failure_stage of one that did not finish, pages beside it
     ├── classifier.py       # is_at_checkout (no model call) and determine_next_step (one model call)
     ├── cdp_guard.py        # frame retries, waits, profile-lock cleanup, DOM hashing, cdp_act and the payment brake

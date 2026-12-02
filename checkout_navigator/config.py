@@ -189,6 +189,9 @@ class NavigatorConfig:
     # Model tokens one run may spend before it ends as TOKEN_BUDGET (0: no cap). A looping run is cut off early;
     # an honest retail run uses well under this (~75k).
     max_run_tokens: int = 200_000
+    # Where each step's element list comes from: "dom" builds it from the page scan with no model call
+    # (dom_elements.py); "stagehand" asks observe(), which sends the page's accessibility tree to the model.
+    observe_mode: str = "dom"
     default_address: str = "1 Jeffcott Place, Latham ACT 2615"
     search_defaults: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SEARCH))
     persona: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PERSONA))
@@ -211,6 +214,7 @@ class NavigatorConfig:
         return {
             "max_steps": self.max_steps,
             "max_run_tokens": self.max_run_tokens,
+            "observe_from_dom": self.observe_mode != "stagehand",
             "default_address": self.default_address,
             "search_defaults": dict(self.search_defaults),
             # The address is typed like the other shopper details, as %address%; default_address stays its source.
@@ -276,6 +280,7 @@ def load_config(**overrides: Any) -> NavigatorConfig:
     values: dict[str, Any] = {
         "max_steps": int(_env("MAX_STEPS", "30") or 30),
         "max_run_tokens": int(_env("MAX_RUN_TOKENS", str(NavigatorConfig.max_run_tokens)) or 0),
+        "observe_mode": (_env("OBSERVE_MODE", NavigatorConfig.observe_mode) or NavigatorConfig.observe_mode).lower(),
         "default_address": _env("DEFAULT_ADDRESS", NavigatorConfig.default_address),
         "search_defaults": search,
         "persona": persona,

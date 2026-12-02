@@ -1,0 +1,176 @@
+"""The element list built from the DOM scan, with no observe() call (dom_elements.py)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from browser_page import needs_chrome, on_page
+from stagehand._generated.models import Action
+
+from checkout_navigator.engine.cdp_guard import scan_dom
+from checkout_navigator.engine.classifier import described_cart_button
+from checkout_navigator.engine.dom_elements import describe, dom_actions
+from checkout_navigator.engine.navigator import select_action
+
+
+def _control(**fields: Any) -> dict[str, Any]:
+    return {"tag": "button", "text": "", "label": "", "xpath": f"/html[1]/body[1]/x[{len(fields)}]", **fields}
+
+
+def test_ranking_dialog_then_fields_then_forward_then_cards_then_chrome() -> None:
+    controls = [
+        _control(tag="a", text="Women", region="nav", xpath="/n", y=10),
+        _control(tag="a", text="Privacy policy", region="footer", xpath="/f", y=3000),
+        _control(tag="a", text="Ribbed Socks $9.95", xpath="/card", y=600),
+        _control(text="Add to bag", xpath="/add", y=500),
+        _control(tag="input", type="email", label="Email", required=True, xpath="/email", y=400),
+        _control(text="Accept cookies", in_dialog=True, xpath="/cookie", y=900),
+        _control(text="Learn more", xpath="/more", y=700),
+    ]
+    order = [a.selector for a in dom_actions({"controls": controls})]
+    assert order == ["xpath=/cookie", "xpath=/email", "xpath=/add", "xpath=/card", "xpath=/more", "xpath=/n",
+                     "xpath=/f"]  # fmt: skip
+
+
+def test_unusable_controls_are_left_out() -> None:
+    controls = [
+        _control(text="Checkout", disabled=True, xpath="/disabled"),  # a disabled button cannot be pressed
+        _control(text="In a frame"),  # no xpath key below
+        _control(text="Hidden copy", a11y_hidden=True, xpath="/hidden"),
+        _control(tag="input", type="text", label="Postcode", disabled=True, xpath="/field"),  # a field: kept
+    ]
+    controls[1].pop("xpath")
+    assert [a.selector for a in dom_actions({"controls": controls})] == ["xpath=/field"]
+
+
+def test_methods_and_descriptions() -> None:
+    email = _control(tag="input", type="email", label="Email | email", required=True, xpath="/e")
+    state = _control(tag="select", label="State", value="Please select", xpath="/s")
+    size = _control(tag="button", choice=True, group="Size", option="M", xpath="/m")
+    add = _control(text="Add to bag", in_dialog=True, xpath="/a")
+    actions = {a.selector: a for a in dom_actions({"controls": [email, state, size, add]})}
+    assert (actions["xpath=/e"].method, actions["xpath=/e"].description) == (
+        "fill",
+        "'Email' text field (empty, required)",
+    )
+    assert actions["xpath=/s"].method == "selectOptionFromDropdown"
+    assert actions["xpath=/s"].description == "'State' dropdown (value 'Please select')"
+    assert actions["xpath=/m"].description == "'Size' option 'M' (not selected)"
+    assert actions["xpath=/a"].description == "'Add to bag' button (in the open dialog)"
+
+
+def test_the_cart_panel_rules_read_the_new_descriptions() -> None:
+    assert described_cart_button(describe(_control(text="Review cart", in_dialog=True))) == "Review cart"
+
+
+def test_a_dropdown_gets_the_option_the_instruction_quotes() -> None:
+    state = Action(selector="xpath=/s", description="'State' dropdown (empty)", method="selectOptionFromDropdown",
+                   arguments=[])  # fmt: skip
+    chosen = select_action("Select 'ACT' from the 'State' dropdown", state)
+    assert chosen is not None and chosen.arguments == ["ACT"]
+    assert select_action("Click the 'State' dropdown", state) is None  # no option named: resolve afresh
+    button = Action(selector="xpath=/b", description="'Go' button", method="click", arguments=[])
+    assert select_action("Click 'Go'", button) is button
+
+
+PAGE = """<!doctype html><html><body>
+<header><nav><a href="#w">Women</a> <a href="#m">Men</a></nav><input type="search" aria-label="Search products"></header>
+<main>
+  <a href="#p1">Ribbed Socks $9.95</a>
+  <form><label for="e">Email</label><input id="e" type="email" required>
+    <label for="st">State</label><select id="st"><option value="">Please select</option><option>ACT</option></select>
+    <button type="button">Continue</button></form>
+</main>
+<footer><a href="#t">Terms</a></footer>
+<div role="dialog" aria-modal="true" style="position:fixed;bottom:0;left:0;right:0;background:#fff">
+  We use cookies <button>Accept cookies</button></div>
+</body></html>"""
+
+
+@needs_chrome
+def test_the_scan_yields_actions_that_point_at_their_elements(tmp_path: Path) -> None:
+    async def check(page: Any) -> tuple[list[str], list[str]]:
+        actions = dom_actions(await scan_dom(page))
+        texts = []
+        for action in actions:
+            xpath = action.selector.removeprefix("xpath=")
+            texts.append(await page.evaluate(
+                f"(() => {{ const n = document.evaluate({xpath!r}, document, null, 9, null).singleNodeValue;"
+                " return n ? (n.innerText || n.getAttribute('aria-label') || n.id || '').trim() : null; })()"
+            ))  # fmt: skip
+        return [a.description for a in actions], texts
+
+    descriptions, texts = on_page(PAGE, tmp_path, check)
+    assert descriptions[0] == "'Accept cookies' button (in the open dialog)"
+    assert descriptions[1].startswith("'Email' text field (empty, required")
+    assert descriptions[2].startswith("'State' dropdown")
+    names = [d.split("'")[1] for d in descriptions]
+    assert names.index("Continue") < names.index("Ribbed Socks $9.95") < names.index("Women")
+    assert descriptions[-1] == "'Terms' link (in the footer)"
+    assert "'Women' link (in the header / navigation)" in descriptions
+    assert None not in texts and texts[0] == "Accept cookies"
+
+
+def test_listing_filters_rank_below_products() -> None:
+    controls = [
+        _control(
+            tag="input",
+            type="checkbox",
+            choice=True,
+            group="Product Category",
+            option="TV Wall Brackets has 68 products",
+            xpath="/facet",
+            y=100,
+        ),
+        _control(
+            tag="input", type="checkbox", choice=True, group="add Hisense TV", option="Compare", xpath="/cmp", y=150
+        ),
+        _control(tag="a", text="Hisense 40in Smart TV $399", xpath="/card", y=300),
+        _control(tag="button", choice=True, group="Size", option="M", xpath="/size", y=400),
+    ]
+    order = [a.selector for a in dom_actions({"controls": controls})]
+    assert order.index("xpath=/size") < order.index("xpath=/card") < order.index("xpath=/facet")
+    assert order.index("xpath=/card") < order.index("xpath=/cmp")
+
+
+def test_a_card_button_is_named_by_its_card() -> None:
+    add = _control(text="Add to Cart", card="Ozito 18V Drill $99", xpath="/a")
+    assert dom_actions({"controls": [add]})[0].description == "'Add to Cart' button for 'Ozito 18V Drill $99'"
+
+
+def test_many_option_groups_are_a_listings_filters() -> None:
+    groups = ["Brand", "Price", "Colour", "Type", "Rating"]
+    controls = [_control(tag="button", choice=True, group=g, option="x", xpath=f"/{g}", y=100) for g in groups]
+    controls.append(_control(tag="a", text="Hisense TV $399", xpath="/card", y=300))
+    assert dom_actions({"controls": controls})[0].selector == "xpath=/card"
+
+
+CARDS = (
+    """<!doctype html><html><body>
+<header><nav>"""
+    + "".join(f'<a href="#m{i}">Menu item {i}</a> ' for i in range(150))
+    + """</nav></header>
+<main><div class="card"><h3>Ozito 18V Drill</h3><span>$99.00</span><button>Add to Cart</button></div>
+<div class="card"><h3>Ryobi Sander</h3><span>$59.00</span><button>Add to Cart</button></div></main>
+</body></html>"""
+)
+
+
+@needs_chrome
+def test_a_long_menu_does_not_crowd_out_the_page_and_card_buttons_carry_their_card(tmp_path: Path) -> None:
+    async def check(page: Any) -> list[str]:
+        return [a.description for a in dom_actions(await scan_dom(page))]
+
+    descriptions = on_page(CARDS, tmp_path, check)
+    assert descriptions[:2] == ["'Add to Cart' button for 'Ozito 18V Drill $99.00'",
+                                "'Add to Cart' button for 'Ryobi Sander $59.00'"]  # fmt: skip
+
+
+def test_cart_side_fields_and_continue_shopping_rank_low() -> None:
+    controls = [
+        _control(tag="input", type="text", label="Coupon code", required=True, error="Coupon code", xpath="/coupon"),
+        _control(text="Continue shopping", xpath="/back"),
+        _control(text="Checkout", xpath="/checkout"),
+    ]
+    assert dom_actions({"controls": controls})[0].selector == "xpath=/checkout"
