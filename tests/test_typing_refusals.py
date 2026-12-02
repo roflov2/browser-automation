@@ -111,3 +111,14 @@ def test_a_postcode_is_typed_once_the_lookup_holds_an_address_and_gave_no_sugges
     filled = {**lookup, "value": "1 Jeffcott Place, Latham ACT 2615"}
     assert address_part_refusal("Type %postcode% into the 'Postcode' field", None, {"controls": [lookup]})
     assert address_part_refusal("Type %postcode% into the 'Postcode' field", None, {"controls": [filled]}) is None
+
+
+def test_a_phone_field_that_shows_a_country_code_gets_the_national_number() -> None:
+    """Chemist Warehouse: the field held '+61'; '0491 570 156' typed after it was rejected."""
+    from checkout_navigator.engine.navigator import phone_for_field  # noqa: PLC0415
+
+    assert phone_for_field("0491 570 156", "+61") == "491 570 156"
+    assert phone_for_field("0491 570 156", "+61 ") == "491 570 156"
+    assert phone_for_field("0491 570 156", "") == "0491 570 156"
+    assert phone_for_field("0491 570 156", "0400 000 000") == "0491 570 156"
+    assert phone_for_field("+61 491 570 156", "+61") == "+61 491 570 156"

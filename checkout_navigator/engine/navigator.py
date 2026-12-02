@@ -418,6 +418,24 @@ def typed_value(instruction: str, persona: dict[str, str]) -> str:
     return text
 
 
+COUNTRY_PREFIX = re.compile(r"^\s*\+\d{1,3}\s*$")
+
+
+def phone_for_field(phone: str, current: str) -> str:
+    """The phone number to type into a field that already holds `current`. A field that shows only a country code
+    ('+61', Chemist Warehouse) keeps it and takes the national number without its trunk 0: '0491 570 156' typed after
+    it read '+61 0491 570 156', which the site rejected as 'Must be Australian mobile number'."""
+    if COUNTRY_PREFIX.match(current) and phone.lstrip().startswith("0"):
+        return phone.lstrip()[1:].lstrip()
+    return phone
+
+
+async def _fit_phone(page: Any, action: Any, variables: dict[str, str]) -> None:
+    """%phone% into a field that already shows a country code: the national number (`phone_for_field`)."""
+    if "phone" in variables and page is not None and action is not None:
+        current = await field_value(page, str(getattr(action, "selector", "") or ""))
+        variables["phone"] = phone_for_field(variables["phone"], str((current or {}).get("value") or ""))
+
 async def field_value(page: Any, selector: str) -> dict[str, Any] | None:
     xpath = selector.removeprefix("xpath=") if selector.startswith(("xpath=", "/")) else ""
     if not xpath:
@@ -495,6 +513,7 @@ async def do_step(
     instruction = canonical_placeholders(instruction, persona)  # %EMAIL% -> %email%: Stagehand matches exact case
     variables = persona_variables(instruction, persona)
     action = decision.target
+    await _fit_phone(page, action, variables)
     if TYPE_VERB.search(instruction):
         # An observed element's arguments are whatever the generic observe() guessed, not the text this instruction
         # types: set them from the instruction, or (when that cannot be done) let cdp_act resolve the element afresh.
