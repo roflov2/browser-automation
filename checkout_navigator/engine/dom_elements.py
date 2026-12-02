@@ -35,7 +35,10 @@ PRICE = re.compile(r"\$\s?\d")
 PRICE_TEXT = re.compile(r"\$\s?[\d,]+(?:\.\d{2})?")
 BACKWARD = re.compile(r"continue\s+shopping|keep\s+shopping|back\s+to\s+(?:shop|store|home)", re.IGNORECASE)
 # Fields that are not the purchase's own: codes, gift cards, newsletters. Left empty.
-SIDE_FIELD = re.compile(r"coupon|promo|voucher|discount|gift\s*card|newsletter|subscribe|referral", re.IGNORECASE)
+SIDE_FIELD = re.compile(
+    r"coupon|promo|voucher|discount|gift\s*card|newsletter|subscribe|referral|\bchat\b|ask\s+(?:me|us)|question|feedback",
+    re.IGNORECASE,
+)
 # A listing page's filters ("TV Wall Brackets has 68 products", "Samsung (55)") and per-card toggles are not the
 # product's own options (size, colour) or a form's choices.
 FACET = re.compile(r"\bhas\s+\d+\s+(?:products?|items?|results?)\b|\(\d+\)\s*$|^\d+\s+(?:products?|items?)$",
@@ -181,9 +184,26 @@ def _mark_facets(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{**c, "facet": True} if facet(c) else c for c in controls]
 
 
+def _letters(text: str) -> int:
+    return sum(ch.isalpha() for ch in text)
+
+
+def _one_link_per_card(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A product card's price, rating, unit-price and badge links all lead to the same product: keep its link with the
+    most letters (its title), which carries the price in its description. Buttons and fields are all kept."""
+    best: dict[str, dict[str, Any]] = {}
+    for c in controls:
+        card = str(c.get("card_id") or c.get("card") or "") if _kind(c) == "link" else ""
+        if card and (card not in best or _letters(_name(c)) > _letters(_name(best[card]))):
+            best[card] = c
+    keep = {id(c) for c in best.values()}
+    return [c for c in controls if not (_kind(c) == "link" and c.get("card")) or id(c) in keep]
+
+
 def dom_actions(dom: dict[str, Any], limit: int = MAX_ELEMENTS) -> list[Action]:
     """The scan's controls as ranked observe()-style actions, at most `limit`, one per xpath."""
-    controls = _mark_facets([c for c in dom.get("controls") or [] if isinstance(c, dict) and usable(c)])
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict) and usable(c)]
+    controls = _one_link_per_card(_mark_facets(controls))
     ranked = sorted(enumerate(controls), key=lambda ic: (-_score(ic[1]), int(ic[1].get("y") or 0), ic[0]))
     seen: set[str] = set()
     actions = []
