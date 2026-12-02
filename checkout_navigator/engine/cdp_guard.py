@@ -1216,13 +1216,16 @@ JS_SCAN = (
         if (!label && el.id) { try { label = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); } catch (e) {} }
         return label && vis(label) && clean(label.innerText || '') ? label : null;
     };
+    const inOpenPanel = el => !!el.closest('[role="dialog"], [aria-modal="true"]') || inPopup(el);
     const seen = [];
     for (const doc of docs) {
         for (const el of doc.querySelectorAll(sel)) {
             if (seen.length >= 3000) break;
             const proxy = vis(el) ? null : cardLabel(el, doc);
             if (!vis(el) && !proxy) continue;
-            if (el.closest(CHROME_SEL)) { if (chromeCount >= 60) continue; chromeCount++; }
+            // A dialog rendered inside the footer or header (Showpo's bag drawer sits in a <footer> of 400 links) is
+            // not page chrome: its controls are neither capped nor ranked as chrome.
+            if (el.closest(CHROME_SEL) && !inOpenPanel(el)) { if (chromeCount >= 60) continue; chromeCount++; }
             seen.push([el, doc, proxy]);
         }
     }
@@ -1231,13 +1234,17 @@ JS_SCAN = (
     if (seen.length > 200) {
         // What is on screen or in an open dialog / popup first (Officeworks' shopping-method slide-out comes last in
         // the page, after hundreds of carousel buttons: its 'Continue' was cut), then the rule above for the rest.
-        const shown = ([el, doc, proxy]) => {
+        const onScreen = ([el, doc, proxy]) => {
             if (doc !== document) return false;
             const r = (proxy || el).getBoundingClientRect();
-            return (r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth)
-                || inPopup(el) || !!el.closest('[role="dialog"], [aria-modal="true"]');
+            return r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
         };
-        const first = seen.filter(shown).slice(0, 120), firstSet = new Set(first);
+        // An open dialog's controls before the rest of the screen: Showpo's bag drawer comes last in the page, and
+        // the product page's own on-screen controls had taken all 120 places before its 'Checkout'.
+        const panel = seen.filter(([el, doc]) => doc === document && inOpenPanel(el));
+        const panelSet = new Set(panel);
+        const first = [...panel, ...seen.filter(pair => !panelSet.has(pair) && onScreen(pair))].slice(0, 120);
+        const firstSet = new Set(first);
         const rest = seen.filter(pair => !firstSet.has(pair)), room = 200 - first.length;
         const others = rest.filter(([el]) => !isLink(el)), links = rest.filter(([el]) => isLink(el));
         const nOthers = Math.min(others.length, Math.max(Math.min(120, room), room - links.length));
@@ -1266,7 +1273,8 @@ JS_SCAN = (
             if (doc === document) control.xpath = inShadow(el) ? hopXpath(el) : popupXpath(proxy || el);
             if (tag === 'a') control.href = (el.getAttribute('href') || '').slice(0, 200);
             if (proxy) control.text = text;  // the card's words: the input itself has none
-            const chrome = el.closest('footer, [role="contentinfo"]') ? 'footer'
+            const chrome = inOpenPanel(el) ? ''
+                : el.closest('footer, [role="contentinfo"]') ? 'footer'
                 : el.closest('header, nav, [role="navigation"], [role="banner"], [role="menubar"]') ? 'nav' : '';
             if (chrome) control.region = chrome;
             const box = (proxy || el).getBoundingClientRect();

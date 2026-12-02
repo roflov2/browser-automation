@@ -399,3 +399,26 @@ def test_in_page_tabs_in_a_priced_box_are_both_kept() -> None:
     assert any(d.startswith("'Delivery' link") for d in descriptions)
     assert any(d.startswith("'Click & Collect Free' link") for d in descriptions)
     assert sum("Ribbed Socks" in d or "$9.95" in d for d in descriptions) == 1
+
+
+BAG_DRAWER_IN_FOOTER = (
+    "<!doctype html><html><body><main>"
+    + "".join(f'<button style="display:inline-block;width:20px;height:20px">S{i}</button>' for i in range(150))
+    + "</main><footer>"
+    + "".join(f'<a href="/f{i}">Footer link {i}</a> ' for i in range(100))
+    + """<div role="dialog" aria-modal="true" style="position:fixed;top:0;right:0;width:400px;height:100%;background:#fff">
+<h2>MY BAG</h2><a href="/cart">VIEW BAG</a><a href="/checkout">CHECKOUT</a></div></footer></body></html>"""
+)
+
+
+@needs_chrome
+def test_an_open_dialog_inside_the_footer_after_a_full_screen_keeps_its_buttons(tmp_path: Path) -> None:
+    """Showpo: the bag drawer is a dialog inside a <footer> of 400 links, last in the page; the chrome cap and the
+    120 on-screen places taken by the product page left out its 'VIEW BAG' and 'CHECKOUT'."""
+
+    async def check(page: Any) -> list[str]:
+        return [a.description for a in dom_actions(await scan_dom(page))][:4]
+
+    top = on_page(BAG_DRAWER_IN_FOOTER, tmp_path, check)
+    assert any(d.startswith("'CHECKOUT' link") and "in the footer" not in d for d in top)
+    assert any(d.startswith("'VIEW BAG' link") for d in top)
