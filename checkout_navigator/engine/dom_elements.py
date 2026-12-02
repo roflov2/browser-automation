@@ -163,12 +163,14 @@ def _score(control: dict[str, Any]) -> int:
 
 
 def usable(control: dict[str, Any]) -> bool:
-    """Has an xpath (main document), a name, and is not a disabled button or a hidden copy outside any popup."""
+    """Has an xpath (main document), a name, and is not a disabled button or an off-screen hidden copy."""
     if not control.get("xpath") or not _name(control):
         return False
     if control.get("disabled") and _method(control) == "click":
         return False
-    return not (control.get("a11y_hidden") and not control.get("in_popup"))
+    # Hidden from the accessibility tree but on screen: a styled dropdown button laid over its native <select>
+    # ('Choose city or suburb') is what a shopper clicks. Off screen, it is a closed modal's leftover.
+    return not (control.get("a11y_hidden") and not control.get("in_popup") and not control.get("in_view"))
 
 
 def _mark_facets(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
