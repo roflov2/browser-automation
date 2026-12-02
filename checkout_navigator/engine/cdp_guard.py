@@ -588,6 +588,30 @@ async def wait_for_hydration(page: Any, seconds: float = 10) -> bool:
     return await wait_until(page, JS_RENDERED, int(seconds * 1000))
 
 
+# An open dialog or drawer still filling in ('My Cart Updating cart...', 'Loading...', 'Adding to bag'): what it ends with
+# (The Good Guys' 'CHECKOUT NOW') is not there yet. Only a dialog / popup's first words count, not the whole page.
+JS_PANEL_BUSY = r"""() => {
+    const BUSY = /\b(?:updating|loading|adding to (?:your )?(?:cart|bag|basket|trolley)|please wait)\b/i;
+    const panels = document.querySelectorAll('[role="dialog"], [aria-modal="true"], [aria-busy="true"], '
+        + '[class*="drawer" i], [class*="minicart" i], [class*="mini-cart" i], [class*="flyout" i]');
+    return Array.from(panels).some(el => {
+        const r = el.getBoundingClientRect();
+        if (r.width < 50 || r.height < 50 || r.bottom < 0 || r.top > innerHeight) return false;
+        if (el.getAttribute('aria-busy') === 'true') return true;
+        return BUSY.test((el.innerText || '').replace(/\s+/g, ' ').slice(0, 120));
+    });
+}"""
+PANEL_BUSY_WAIT_MS = 6000
+
+
+async def wait_for_panel(page: Any, timeout_ms: int = PANEL_BUSY_WAIT_MS) -> None:
+    """Up to `timeout_ms` for an open dialog or drawer that says it is updating / loading to finish."""
+    if page is not None and await safe_evaluate(page, f"({JS_PANEL_BUSY})()", default=False):
+        log.info("  A dialog / drawer is still updating; waiting for it")
+        await wait_until(page, f"() => !({JS_PANEL_BUSY})()", timeout_ms)
+        await settle(page, 800)
+
+
 async def wait_out_queue(page: Any, seconds: float = 300) -> bool:
     """Sit in a virtual waiting room until it lets us through. True if we are (now) out of any queue."""
     if not await safe_evaluate(page, f"({JS_IN_QUEUE})()", default=False):
