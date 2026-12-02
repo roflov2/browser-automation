@@ -195,6 +195,24 @@ def typing_action(instruction: str, target: Any) -> Any:
 CLOSES = re.compile(r"^\W*(?:close|dismiss)\b|\bclose\b|\bdismiss\b|[×✕✖]", re.IGNORECASE)
 
 
+SELECT_VERB = re.compile(r"^\s*(?:select|choose|pick)\b", re.IGNORECASE)
+
+
+def select_action(instruction: str, target: Any) -> Any:
+    """A native dropdown from the DOM-built element list (dom_elements.py) carries no option: set the one the
+    instruction quotes first ("Select 'ACT' from the 'State' dropdown"). The target unchanged when it is not such a
+    dropdown or already has its option; None when it is one but the instruction names no option to pick (cdp_act then
+    resolves the element from the instruction)."""
+    if target is None or str(getattr(target, "method", "") or "") != "selectOptionFromDropdown":
+        return target
+    if getattr(target, "arguments", None):
+        return target
+    labels = QUOTED_LABEL.findall(instruction)
+    if not SELECT_VERB.search(instruction) or not labels:
+        return None
+    return target.model_copy(update={"arguments": [labels[0]]}) if hasattr(target, "model_copy") else target
+
+
 def _closes_something(instruction: str, target: Any) -> bool:
     description = str(getattr(target, "description", "") or "") if target is not None else ""
     if not (CLICK_VERB.search(instruction) or re.match(r"^\W*(?:close|dismiss)\b", instruction, re.IGNORECASE)):
@@ -468,6 +486,8 @@ async def do_step(
         action = typing_action(instruction, decision.target)
     elif variables:
         action = None
+    elif str(getattr(action, "method", "") or "") == "selectOptionFromDropdown":
+        action = select_action(instruction, action)
     elif action is None or _flagged(action, observed):
         # A panel button the observe() list did not include, or one it pointed at wrongly: on Myer 'Click the
         # 'Close' button' named a hidden 'Similar products' panel's x, off-screen, while the bag drawer's x was open.
@@ -1263,7 +1283,9 @@ async def _observe(
     # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
     page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
     instruction = observe_instruction(entry.archetype, page_scan)
-    elements = await cdp_observe(stagehand, page, instruction=instruction, timeout=timeout)
+    elements = await cdp_observe(
+        stagehand, page, instruction=instruction, from_dom=bool(context.get("observe_from_dom")), timeout=timeout
+    )
     tracker: StageTracker = context["stages"]
     tracker.see(page_stage(elements.dom, elements.url), elements.url)
     profile = entry.profile

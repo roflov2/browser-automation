@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 from stagehand import LLMGenerateCallback, Stagehand, local_browser
 
 from checkout_navigator.config import SITE_HINTS_PATH, NavigatorConfig
+from checkout_navigator.engine.dom_elements import dom_actions
 
 log = logging.getLogger(__name__)
 
@@ -1016,10 +1017,41 @@ JS_SCAN = (
     // backdrop): found by where it sits. Its buttons are listed, and tagged in_popup among the controls.
     const popups = findPopups(document);
     const inPopup = el => popups.some(p => p.panel.contains(el));
+    // Header, nav and footer controls (a rendered mega-menu has hundreds) are capped, so the 200 controls always reach
+    // the page body: its products, form and buttons.
+    const CHROME_SEL = 'header, nav, footer, [role="navigation"], [role="banner"], [role="menubar"], [role="contentinfo"]';
+    let chromeCount = 0;
+    // A generic button or link inside a product card ('Add to Cart', 'Compare', 'Quick view') is named by its card:
+    // the nearest ancestor (a few levels up) that shows a price, by its first heading or link text.
+    const PRICE_RE = /\$\s?\d/;
+    const letters = t => (t.match(/[a-z]/gi) || []).length;
+    const cardOf = el => {
+        // The largest box around the control that holds no other visible control like it (past that: the grid).
+        const own = clean(el.innerText || '');
+        let card = null;
+        let node = el.parentElement;
+        for (let i = 0; i < 8 && node && node !== document.body; i++, node = node.parentElement) {
+            const same = Array.from(node.querySelectorAll(el.tagName))
+                .some(n => n !== el && vis(n) && clean(n.innerText || '') === own);
+            // One product shows one price, or two (was / now); three or more: several products.
+            const prices = new Set((node.innerText || '').match(/\$\s?[\d,]+(?:\.\d{2})?/g) || []);
+            if ((own && same) || prices.size >= 3) break;
+            card = node;
+        }
+        const text = card ? card.innerText || '' : '';
+        if (!PRICE_RE.test(text) || text.length > 1500) return '';
+        // Its name: the heading, title or link text with the most letters (not a 'Red Hot Deal' badge).
+        const names = Array.from(card.querySelectorAll('h1, h2, h3, h4, [class*="title" i], [class*="name" i], a[href]'))
+            .filter(n => n !== el).map(n => clean(n.innerText || '')).filter(t => t && t.length <= 120);
+        const name = names.sort((a, b) => letters(b) - letters(a))[0] || '';
+        const price = (text.match(/\$\s?[\d,]+(?:\.\d{2})?/) || [''])[0];
+        return letters(name) ? `${name.slice(0, 60)}${price && !name.includes(price) ? ' ' + price : ''}` : price;
+    };
     for (const doc of docs) {
         for (const el of doc.querySelectorAll(sel)) {
             if (out.controls.length >= 200) break;
             if (!vis(el)) continue;
+            if (el.closest(CHROME_SEL)) { if (chromeCount >= 60) continue; chromeCount++; }
             const tag = el.tagName.toLowerCase();
             const text = clean(el.innerText || el.value || '').slice(0, 100);
             const control = { tag, role: el.getAttribute('role') || '', type: el.getAttribute('type') || '',
@@ -1034,6 +1066,20 @@ JS_SCAN = (
                 // Visible but removed from the accessibility tree (a closed modal can leave this behind), so
                 // observe(), which reads that tree, cannot see it.
                 a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]'), in_carousel: inCarousel(el) };
+            // Where it is, so the element list built from this scan (dom_elements.py) can act on it and rank it:
+            // its xpath (main document only: a frame's xpath cannot be acted on from the page), the page chrome it
+            // sits in, and its position.
+            if (doc === document) control.xpath = popupXpath(el);
+            const chrome = el.closest('footer, [role="contentinfo"]') ? 'footer'
+                : el.closest('header, nav, [role="navigation"], [role="banner"], [role="menubar"]') ? 'nav' : '';
+            if (chrome) control.region = chrome;
+            const box = el.getBoundingClientRect();
+            control.y = Math.round(box.top + (doc.defaultView || window).scrollY);
+            control.in_view = box.bottom > 0 && box.top < (doc.defaultView || window).innerHeight;
+            if (!chrome && doc === document && (text.length <= 25 || tag === 'a') && tag !== 'input' && tag !== 'select') {
+                const card = cardOf(el);
+                if (card && card !== text) control.card = card;
+            }
             if (tag === 'select') {
                 const opts = dropdownOptions(el), bad = opts.filter(o => o.reason);
                 if (bad.length) {
@@ -1169,16 +1215,17 @@ class Observation:
     unavailable: dict[int, str] = field(default_factory=dict)  # action index -> why it cannot be chosen
     blocked: dict[int, str] = field(default_factory=dict)  # action index -> why it cannot be clicked (JS_CLICKABLE)
     twins: dict[int, str] = field(default_factory=dict)  # action index -> xpath of the visible twin of a hidden element
+    describe_limit: int = DESCRIBE_LIMIT  # how many actions the decision prompt lists (all of a DOM-built list)
 
     @property
     def controls(self) -> list[dict[str, Any]]:
         return list(self.dom.get("controls") or [])
 
-    def describe(self, limit: int = DESCRIBE_LIMIT) -> str:
+    def describe(self, limit: int | None = None) -> str:
         """Numbered list of the observed actions, for the decision prompt. An unavailable option is flagged as such;
         otherwise an element that cannot be clicked (covered, off-screen, hidden) is flagged NOT CLICKABLE."""
         lines = []
-        for index, action in enumerate(self.actions[:limit]):
+        for index, action in enumerate(self.actions[: limit or self.describe_limit]):
             method = getattr(action, "method", "") or ""
             flag = ""
             if index in self.unavailable:
@@ -1214,16 +1261,31 @@ async def scan_dom(page: Any) -> dict[str, Any]:
     return scanned if isinstance(scanned, dict) else {}
 
 
-async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INSTRUCTION, **options: Any) -> Observation:
-    """observe() with frame-retry, plus the DOM scan. An observe that fails outright leaves `actions` empty."""
+async def cdp_observe(
+    stagehand: Any, page: Any, instruction: str = OBSERVE_INSTRUCTION, *, from_dom: bool = False, **options: Any
+) -> Observation:
+    """The page's actionable elements plus the DOM scan.
+
+    `from_dom`: the elements come from the scan itself (dom_elements.py), with no model call; observe() is asked only
+    when the scan offers no usable element (a page drawn in frames or a canvas). Otherwise observe() with frame-retry;
+    an observe that fails outright leaves `actions` empty."""
     options.setdefault("timeout", 90_000)
-    try:
-        result = await with_frame_retry(lambda: stagehand.observe(instruction, **options), "observe")
-        actions = list(result.data or [])
-    except BROWSER_ERRORS as error:
-        log.warning("  observe failed (%s); deciding from the DOM scan alone", str(error)[:160])
-        actions = []
-    dom = await scan_dom(page)
+    dom = await scan_dom(page) if from_dom else None
+    actions: list[Any] = dom_actions(dom) if dom else []
+    if from_dom and actions:
+        log.debug("  elements from the DOM scan: %d (no observe call)", len(actions))
+    else:
+        if from_dom:
+            log.info("  the DOM scan offers no usable element; asking observe()")
+        try:
+            result = await with_frame_retry(lambda: stagehand.observe(instruction, **options), "observe")
+            actions = list(result.data or [])
+        except BROWSER_ERRORS as error:
+            log.warning("  observe failed (%s); deciding from the DOM scan alone", str(error)[:160])
+            actions = []
+        dom = await scan_dom(page)
+    dom = dom or {}
+    limit = max(len(actions), DESCRIBE_LIMIT) if from_dom else DESCRIBE_LIMIT
     try:
         url = await page.url()
     except BROWSER_ERRORS:
@@ -1233,7 +1295,7 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
         len(actions), len(dom.get("controls") or []), dom.get("a11y_hidden_count"), dom.get("dialogs"),
         dom.get("overlay"),
     )  # fmt: skip
-    unavailable, blocked, twins = await actions_checked(page, actions)
+    unavailable, blocked, twins = await actions_checked(page, actions, limit)
     if blocked:
         log.debug("  not clickable: %s", "; ".join(
             f"[{i}] {_short_description(actions[i])!r} {r}" for i, r in sorted(blocked.items()) if i < len(actions)
@@ -1242,7 +1304,8 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
         log.debug("  hidden copies with a visible twin: %s", "; ".join(
             f"[{i}] {_short_description(actions[i])!r} -> {x}" for i, x in sorted(twins.items()) if i < len(actions)
         ))  # fmt: skip
-    observed = Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked, twins=twins)
+    observed = Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked, twins=twins,
+                           describe_limit=limit)  # fmt: skip
     log.debug("  observed elements:\n%s", observed.describe())  # the only record of what the model was offered
     return observed
 
