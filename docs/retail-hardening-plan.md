@@ -126,6 +126,16 @@ override SUBSCRIPTION_OR_GATED → CATALOG_RETAIL and log the override. The arch
 model's overlay claim with the DOM; this extends it to the verdict. Fixture: a homepage with a membership modal
 over a product grid.
 
+*Done (2026-12-03).* Phase 1 classed only 20 of 46 runs CATALOG_RETAIL. The prompt was tuned offline first:
+landing screenshot + scan captured for the 48 sites and 13 non-retail controls (flights, hotels, tickets, food
+delivery, meal kits, streaming), no navigation. The old prompt got 13/32 stores and 3/11 controls right. The new
+one gets 183/183 over three runs. It does this with its own short system prompt instead of the navigator's, the
+archetype definitions in the prompt, a list of what does *not* change the archetype (popups, sign-in links, store
+selectors, interstitials, bot checks: judged by the URL), and the scan's counts as text (`landing_facts.page_facts`).
+Behind it, `store_evidence` (≥ 6 priced links and a cart, or ≥ 3 buy buttons) overrides any other answer to
+CATALOG_RETAIL. The same applies to a failed call and to an unusable answer (empty, "...", not in English). It fired
+on 24 of 48 stores and on none of the 13 controls. Grocery came out CATALOG_RETAIL.
+
 **D. Contract breaks and loops.** These are mostly handled by Phase 0. Add a test whenever a new provider or model
 quirk appears: a missing key, a wrong type, or prose around the JSON.
 

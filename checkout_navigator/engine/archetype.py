@@ -11,9 +11,13 @@ as deal tiles, and on a product page (`is_product_page`) its option pickers and 
 If a cookie wall, age gate or similar covers the page, it is dismissed and the page classified once more, so the
 archetype reflects the storefront rather than the overlay. Both checks are the DOM scan's, not the model's alone: the
 overlay is dismissed only if the scan sees one too, and the page is re-classified only if the dismiss changed it. With
-Azure the classification is one direct call on the screenshot alone (no accessibility snapshot). A domain can pin its archetype in `site_hints.yaml`
-(`archetype: DATE_BOOKING`), which skips the model call. A failed call leaves the run with no strategy, so it
-uses the neutral `GENERIC_STRATEGY` in classifier.py, which carries no archetype's plan.
+Azure or Together the classification is one direct call on the screenshot and the scan's counts (`landing_facts`), with
+Step 0's own short system prompt and no accessibility snapshot. The scan also has the last word on stores: when it
+shows priced product links and a cart, or buy buttons on several products, the run is CATALOG_RETAIL whatever the
+model said, and also when the call failed or its answer was unusable (a refusal in another language, an empty
+reason). A domain can pin its archetype in `site_hints.yaml` (`archetype: DATE_BOOKING`), which skips the model call.
+A failed call on a page that does not show a store leaves the run with no strategy, so it uses the neutral
+`GENERIC_STRATEGY` in classifier.py, which carries no archetype's plan.
 """
 
 from __future__ import annotations
@@ -30,7 +34,6 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
-from checkout_navigator.config import SYSTEM_PROMPT
 from checkout_navigator.engine.cdp_guard import (
     BROWSER_ERRORS,
     OBSERVE_CTA,
@@ -47,6 +50,7 @@ from checkout_navigator.engine.cdp_guard import (
     settle,
     with_frame_retry,
 )
+from checkout_navigator.engine.landing_facts import page_facts, store_evidence
 
 log = logging.getLogger(__name__)
 
@@ -71,23 +75,14 @@ class SiteArchetype(StrEnum):
 
 
 class LandingPageClassification(BaseModel):
-    """The schema the vision call fills in."""
+    """The schema the vision call fills in. The reasoning comes first, so the answer follows from it; the archetypes
+    are defined in `CLASSIFY_PROMPT`."""
 
-    archetype: SiteArchetype = Field(
-        description="Primary e-commerce entry pattern visible above the fold. CATALOG_RETAIL: product grid, 'Shop "
-        "now' hero, category navigation, prices on product cards. LOCATION_DELIVERY: a prominent address / postcode "
-        "input, a Delivery / Pickup toggle, 'Enter your address to see stores / the menu', or a store finder. "
-        "DATE_BOOKING: a multi-field search with origin / destination, check-in / check-out or pick-up dates, "
-        "guest or passenger counters, or 'Search flights / stays / cars'. EVENT_TICKETING: event posters or cards "
-        "with venues and dates, 'Find / Get tickets' buttons, seat-map previews. SUBSCRIPTION_OR_GATED: plan or "
-        "pricing tiers (monthly / annual), 'Start free trial' / 'Get started' plan builders, or a full-screen "
-        "login or members-only gate."
-    )
+    reasoning: str = Field(description="One short sentence, in English: what the page shows that decided it")
+    archetype: SiteArchetype = Field(description="The ONE archetype, as defined in the prompt")
     has_blocking_overlay: bool = Field(
-        description="True if a cookie banner, age gate, newsletter modal, region selector or location popup covers "
-        "or blocks the main page"
+        description="True if a popup, cookie banner, age gate, bot check or interstitial covers or replaces the page"
     )
-    reasoning: str = Field(description="One short sentence citing the visual elements that decided the archetype")
 
 
 STRATEGIES: dict[SiteArchetype, str] = {
@@ -325,10 +320,50 @@ def ignore_clause(archetype: SiteArchetype | None) -> str:
     return "" if archetype == SiteArchetype.CATALOG_RETAIL else IGNORE_DEAL_TILES
 
 
-CLASSIFY_PROMPT = (
-    "Classify this e-commerce landing page into ONE entry archetype, judging the screenshot's above-the-fold "
-    "entry mechanics (what a shopper must do first), not the product category.\nURL: {url}"
+# Step 0's own short system prompt: the navigator's (SYSTEM_PROMPT, about driving a checkout) is not sent with it.
+CLASSIFY_SYSTEM = (
+    "You classify the landing page of an online shop by how a shopper gets from it to buying something. "
+    "Look at the screenshot and decide; answer in English, in the JSON schema given."
 )
+# Tuned offline on 48 Australian retail sites and 13 non-retail controls, three runs each (183/183 right; the
+# previous prompt got 16 of 43). What made the difference: the definitions in the prompt, the list of things that do
+# NOT change the archetype (popups, sign-in links, store selectors, interstitials), and the scan's counts.
+CLASSIFY_PROMPT = """Archetypes (pick ONE):
+- CATALOG_RETAIL: a store that sells products: product cards or tiles with prices, category menus (Women, \
+Electronics, Garden...), 'Shop now' banners, a search box and a cart / bag icon. Department stores, fashion, \
+electronics, hardware, beauty, books, marketplaces, print shops and grocery stores that show products are all \
+CATALOG_RETAIL.
+- LOCATION_DELIVERY: the page's main task is entering an address or postcode before anything is shown: 'Enter your \
+address', 'Find food near you', a Delivery / Pickup choice for a restaurant or meal service, a store finder as the \
+main content.
+- DATE_BOOKING: a travel or booking search form is the main content: origin / destination, check-in / check-out or \
+travel dates, passenger or guest counts, 'Search flights / hotels / cars'.
+- EVENT_TICKETING: events are the product: concerts, sport, shows with venues and dates, 'Get tickets', 'Find tickets'.
+- SUBSCRIPTION_OR_GATED: the product is a plan or recurring box: plan / pricing tiers, 'Start free trial', 'Get \
+started' plan builders, meal-kit or streaming plans; or the whole page is a sign-in / members-only wall with nothing \
+for sale behind it.
+
+These do NOT change the archetype: a cookie banner, newsletter or promo popup, a postcode / store selector popup on a \
+store, a 'Sign in' link, a 'continue shopping' interstitial, a members' rewards banner, gift cards, a homepage hero \
+with no products yet. A store selling products stays CATALOG_RETAIL even if it also offers delivery to an address, \
+afterpay, gift cards or a loyalty club.
+If the page is a bot check, 'verification required', 'server busy', access-denied, error or 'continue shopping' \
+interstitial, or is blank or still loading, it shows nothing about the shop: judge by the site the URL names and by \
+the HTML counts, and set has_blocking_overlay to true.
+
+URL: {url}
+
+What the page's HTML contains (counted by a script, reliable even where the screenshot is covered or still loading):
+{facts}"""
+# An answer whose reasoning is not English words (a refusal in another language, '...') is not a classification.
+MIN_REASONING_LETTERS = 12
+MIN_ASCII_SHARE = 0.8
+
+
+def unusable(reasoning: str) -> bool:
+    """True when the model's reasoning is empty, a placeholder, or mostly not in the Latin alphabet."""
+    letters = [ch for ch in reasoning if ch.isalpha()]
+    return len(letters) < MIN_REASONING_LETTERS or sum(ch.isascii() for ch in letters) / len(letters) < MIN_ASCII_SHARE
 
 
 @dataclass(frozen=True)
@@ -337,7 +372,7 @@ class EntryClassification:
 
     archetype: SiteArchetype | None
     reasoning: str = ""
-    source: str = "model"  # model | site_hints | failed
+    source: str = "model"  # model | page_check (the scan overrode or stood in for the model) | site_hints | failed
 
     @property
     def profile(self) -> ArchetypeProfile | None:
@@ -361,11 +396,17 @@ def pinned_archetype(hints: dict[str, Any]) -> SiteArchetype | None:
         return None
 
 
-async def classify_entry(stagehand: Any, url: str, timeout_ms: int = 90_000) -> LandingPageClassification:
+def classify_prompt(url: str, dom: dict[str, Any]) -> str:
+    return CLASSIFY_PROMPT.format(url=url, facts=page_facts(dom))
+
+
+async def classify_entry(
+    stagehand: Any, url: str, dom: dict[str, Any], timeout_ms: int = 90_000
+) -> LandingPageClassification:
     """One structured extract() call with the viewport screenshot attached (and Stagehand's accessibility snapshot)."""
     result = await with_frame_retry(
         lambda: stagehand.extract(
-            CLASSIFY_PROMPT.format(url=url), LandingPageClassification, screenshot=True, timeout=timeout_ms
+            classify_prompt(url, dom), LandingPageClassification, screenshot=True, timeout=timeout_ms
         ),
         "classify landing page",
     )
@@ -373,31 +414,38 @@ async def classify_entry(stagehand: Any, url: str, timeout_ms: int = 90_000) -> 
     return classification
 
 
-async def classify_screenshot(page: Any, llm: Any, url: str, system: str, timeout_ms: int) -> LandingPageClassification:
-    """One direct Azure call on the viewport screenshot alone: the prompt judges the screenshot's above-the-fold
-    entry mechanics, so Stagehand's accessibility snapshot (~30k tokens on a heavy homepage) is not sent. The JPEG
-    goes at `detail: "low"`, a fixed ~85 tokens."""
+async def classify_screenshot(
+    page: Any, llm: Any, url: str, dom: dict[str, Any], timeout_ms: int
+) -> LandingPageClassification:
+    """One direct call on the viewport screenshot and the scan's counts, with Step 0's own short system prompt:
+    Stagehand's accessibility snapshot (~30k tokens on a heavy homepage) is not sent. The JPEG goes at
+    `detail: "low"`."""
     shot = await asyncio.wait_for(
         page.screenshot(type="jpeg", quality=CLASSIFY_JPEG_QUALITY), CLASSIFY_SCREENSHOT_TIMEOUT_S
     )
     image = f"data:image/jpeg;base64,{base64.b64encode(shot).decode('ascii')}"
     user = [
-        {"type": "text", "text": CLASSIFY_PROMPT.format(url=url)},
+        {"type": "text", "text": classify_prompt(url, dom)},
         {"type": "image_url", "image_url": {"url": image, "detail": "low"}},
     ]
     classification: LandingPageClassification = await asyncio.wait_for(
-        llm.structured(system, user, LandingPageClassification, "landing_page"), timeout_ms / 1000
+        llm.structured(CLASSIFY_SYSTEM, user, LandingPageClassification, "landing_page"), timeout_ms / 1000
     )
     return classification
 
 
 async def _classify(
-    stagehand: Any, page: Any, url: str, timeout_ms: int, llm: Any, system: str
+    stagehand: Any, page: Any, url: str, dom: dict[str, Any], timeout_ms: int, llm: Any
 ) -> LandingPageClassification:
-    """The screenshot-only Azure call when there is an AzureLLM, else Stagehand's extract()."""
+    """The direct call when there is an AzureLLM (Azure or Together), else Stagehand's extract(). An answer whose
+    reasoning is not usable English raises ValueError, so it is treated as a failed call."""
     if llm is not None:
-        return await classify_screenshot(page, llm, url, system, timeout_ms)
-    return await classify_entry(stagehand, url, timeout_ms)
+        answer = await classify_screenshot(page, llm, url, dom, timeout_ms)
+    else:
+        answer = await classify_entry(stagehand, url, dom, timeout_ms)
+    if unusable(answer.reasoning):
+        raise ValueError(f"unusable classification ({answer.archetype.value}, reasoning {answer.reasoning[:60]!r})")
+    return answer
 
 
 async def _dismiss(stagehand: Any, page: Any, hints: dict[str, Any], timeout_ms: int) -> ActOutcome | None:
@@ -414,10 +462,11 @@ def overlay_seen(dom: dict[str, Any]) -> bool:
     return bool(dom.get("overlay")) or int(dom.get("dialogs") or 0) > 0
 
 
-async def _clear_overlay(stagehand: Any, page: Any, hints: dict[str, Any], timeout_ms: int) -> bool:
-    """Dismiss the overlay the model reported, if the DOM scan sees one too. True only if the dismiss changed the
-    page (its DOM hash), i.e. a second classification could see something new."""
-    before = await scan_dom(page)
+async def _clear_overlay(
+    stagehand: Any, page: Any, before: dict[str, Any], hints: dict[str, Any], timeout_ms: int
+) -> bool:
+    """Dismiss the overlay the model reported, if the DOM scan (`before`, the page as classified) sees one too. True
+    only if the dismiss changed the page (its DOM hash), i.e. a second classification could see something new."""
     if not overlay_seen(before):
         log.info("  Step 0: the model reported an overlay, but the DOM scan shows none (dialogs=0, overlay=False); "
                  "not dismissing")  # fmt: skip
@@ -433,6 +482,29 @@ async def _clear_overlay(stagehand: Any, page: Any, hints: dict[str, Any], timeo
     return True
 
 
+def _checked(answer: LandingPageClassification, dom: dict[str, Any], url: str) -> EntryClassification:
+    """The model's archetype, unless the scan shows a store and the model said otherwise: then CATALOG_RETAIL."""
+    kind = answer.archetype
+    if kind != SiteArchetype.CATALOG_RETAIL and store_evidence(dom):
+        log.info("Step 0: %s | model said %s (%s); the page shows a store (priced product links and a cart, or buy "
+                 "buttons): CATALOG_RETAIL", url, kind.value, answer.reasoning)  # fmt: skip
+        return EntryClassification(SiteArchetype.CATALOG_RETAIL, f"page shows a store; model said {kind.value}: "
+                                   f"{answer.reasoning}", source="page_check")  # fmt: skip
+    log.info("Step 0: %s | archetype %s | %s", url, kind.value, answer.reasoning)
+    return EntryClassification(kind, answer.reasoning)
+
+
+def _failed(error: Exception, dom: dict[str, Any], url: str) -> EntryClassification:
+    """No usable answer: CATALOG_RETAIL if the scan shows a store, else no archetype (the neutral strategy)."""
+    if store_evidence(dom):
+        log.warning("Step 0: %s | classification failed (%s); the page shows a store: CATALOG_RETAIL", url,
+                    str(error)[:160])  # fmt: skip
+        return EntryClassification(SiteArchetype.CATALOG_RETAIL, "classification failed; page shows a store",
+                                   source="page_check")  # fmt: skip
+    log.warning("Step 0: %s | classification failed (%s); no strategy bound", url, str(error)[:160])
+    return EntryClassification(None, f"classification failed: {str(error)[:120]}", source="failed")
+
+
 async def classify_landing(
     stagehand: Any,
     page: Any,
@@ -440,26 +512,26 @@ async def classify_landing(
     hints: dict[str, Any] | None = None,
     timeout_ms: int = 90_000,
     llm: Any = None,
-    system: str = SYSTEM_PROMPT,
 ) -> EntryClassification:
     """Step 0: classify the landing page, clearing one blocking overlay and re-classifying if one hides it.
 
     The overlay is dismissed only when the model reports one AND the DOM scan sees one, and the page is classified
-    again only when the dismiss changed the page. With `llm` (Azure) the classification reads the screenshot alone.
+    again only when the dismiss changed the page. The scan's counts go into the prompt, and a scan that shows a store
+    overrides any other answer (or a failed call) with CATALOG_RETAIL.
     """
     hints = hints or {}
     if (pinned := pinned_archetype(hints)) is not None:
         log.info("Step 0: %s | archetype %s (pinned in site_hints.yaml)", url, pinned.value)
         return EntryClassification(pinned, "pinned in site_hints.yaml", source="site_hints")
+    dom = await scan_dom(page)
     try:
-        first = await _classify(stagehand, page, url, timeout_ms, llm, system)
+        first = await _classify(stagehand, page, url, dom, timeout_ms, llm)
         if first.has_blocking_overlay:
             log.info("Step 0: %s overlay reported (%s)", first.archetype.value, first.reasoning)
-            if await _clear_overlay(stagehand, page, hints, timeout_ms):
+            if await _clear_overlay(stagehand, page, dom, hints, timeout_ms):
                 log.info("Step 0: overlay dismissed; classifying again")
-                first = await _classify(stagehand, page, url, timeout_ms, llm, system)
+                dom = await scan_dom(page)
+                first = await _classify(stagehand, page, url, dom, timeout_ms, llm)
     except Exception as error:  # noqa: BLE001 - Step 0 is a prior; the loop runs without it
-        log.warning("Step 0: %s | classification failed (%s); no strategy bound", url, str(error)[:160])
-        return EntryClassification(None, f"classification failed: {str(error)[:120]}", source="failed")
-    log.info("Step 0: %s | archetype %s | %s", url, first.archetype.value, first.reasoning)
-    return EntryClassification(first.archetype, first.reasoning)
+        return _failed(error, dom, url)
+    return _checked(first, dom, url)
