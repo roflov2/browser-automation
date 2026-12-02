@@ -263,12 +263,47 @@ customElements.define('search-results', class extends HTMLElement {
 </script></body></html>"""
 
 
-@needs_chrome
-def test_controls_in_shadow_dom_are_counted(tmp_path: Path) -> None:
-    async def check(page: Any) -> int:
-        return int((await scan_dom(page)).get("shadow_controls") or 0)
+SHADOW_BUY_BOX = """<!doctype html><html><body><main><h1>Laptop</h1><buy-box></buy-box></main><p id="out"></p>
+<script>
+customElements.define('buy-box', class extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({ mode: 'open' });
+    root.innerHTML = '<div><span>$699.00</span><button id="add">Add to cart</button></div>';
+    root.getElementById('add').addEventListener('click', () => { document.getElementById('out').textContent = 'added'; });
+  }
+});
+</script></body></html>"""
 
-    assert on_page(SHADOW, tmp_path, check) == 8
+
+@needs_chrome
+def test_controls_in_shadow_dom_are_listed_with_hop_xpaths(tmp_path: Path) -> None:
+    """The Iconic, Best & Less, HP: size pickers and buy boxes drawn in shadow roots made every step an observe()
+    call (33k tokens each on HP). They are listed with '<host>//<path in the shadow root>' xpaths."""
+
+    async def check(page: Any) -> tuple[list[str], int]:
+        dom = await scan_dom(page)
+        return [str(c.get("xpath")) for c in dom["controls"] if "Socks" in str(c.get("text"))], dom["shadow_controls"]
+
+    xpaths, unlisted = on_page(SHADOW, tmp_path, check)
+    assert len(xpaths) == 8 and unlisted == 0
+    assert xpaths[0] == "/html[1]/body[1]/main[1]/search-results[1]//a[1]"
+
+
+@needs_chrome
+def test_a_shadow_control_is_read_and_clicked_through_its_hop_xpath(tmp_path: Path) -> None:
+    from checkout_navigator.engine.cdp_guard import actions_unavailable, element_text  # noqa: PLC0415
+
+    async def check(page: Any) -> tuple[str, Any, str]:
+        [add] = [c for c in (await scan_dom(page))["controls"] if c.get("text") == "Add to cart"]
+        selector = f"xpath={add['xpath']}"
+        text = await element_text(page, selector)
+        action = Action(selector=selector, description="'Add to cart' button", method="click", arguments=[])
+        unavailable = await actions_unavailable(page, [action])
+        await page.locator(selector).click()
+        return text, unavailable, await page.evaluate("document.getElementById('out').textContent")
+
+    text, unavailable, out = on_page(SHADOW_BUY_BOX, tmp_path, check)
+    assert text.startswith("Add to cart") and not unavailable.get(0) and out == "added"
 
 
 STYLED_DROPDOWN = """<!doctype html><html><body><div role="dialog" aria-modal="true">
