@@ -59,6 +59,7 @@ from checkout_navigator.engine.cdp_guard import (
     safe_evaluate,
     scan_dom,
     settle,
+    shadow_aware,
     wait_for_hydration,
     wait_for_panel,
     wait_out_bot_check,
@@ -1512,3 +1513,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
     if await is_at_checkout(page, final):
         return _done("DONE", int(context["max_steps"]), final.url, history=history, entry=entry)
     return _done("MAX_STEPS_EXCEEDED", int(context["max_steps"]), final.url, history=history, entry=entry)
+
+
+for _name in [n for n, v in list(globals().items()) if n.startswith("JS_") and isinstance(v, str)]:
+    globals()[_name] = shadow_aware(globals()[_name])  # xpath lookups that reach into shadow roots

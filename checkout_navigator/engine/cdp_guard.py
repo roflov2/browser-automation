@@ -1171,17 +1171,36 @@ JS_SCAN = (
     // Controls inside open shadow roots (a search app's results drawn by a web component): querySelectorAll does not
     // reach them and their xpath cannot be acted on, so they are only counted; dom_elements asks observe() instead
     // when a page has enough of them.
-    let shadowControls = 0;
+    // Controls inside open shadow roots (a size picker or buy box drawn by a web component): listed like the others,
+    // with a shadow-hop xpath ('/html[1]/body[1]/hp-product[1]//div[1]/button[1]': '//' enters the host's shadow
+    // root), the form Stagehand resolves and SHADOW_XPATH below resolves for the page scripts.
+    const shadowFound = [];
     const walkShadows = root => {
         for (const host of root.querySelectorAll('*')) {
             if (!host.shadowRoot) continue;
-            for (const el of host.shadowRoot.querySelectorAll(sel)) if (vis(el)) shadowControls++;
+            for (const el of host.shadowRoot.querySelectorAll(sel)) if (vis(el)) shadowFound.push(el);
             walkShadows(host.shadowRoot);
-            if (shadowControls >= 50) return;
+            if (shadowFound.length >= 300) return;
         }
     };
     try { walkShadows(document); } catch (e) {}
-    out.shadow_controls = shadowControls;
+    const hopXpath = el => {
+        const segs = [];
+        for (let n = el; n; ) {
+            const parts = [];
+            for (let cur = n; cur && cur.nodeType === 1; cur = cur.parentElement) {
+                let i = 1;
+                for (let sib = cur.previousElementSibling; sib; sib = sib.previousElementSibling) if (sib.tagName === cur.tagName) i++;
+                parts.unshift(`${cur.tagName.toLowerCase()}[${i}]`);
+            }
+            segs.unshift(parts.join('/'));
+            const root = n.getRootNode();
+            n = root && root.host ? root.host : null;
+        }
+        return '/' + segs.join('//');
+    };
+    const inShadow = el => el.getRootNode() !== el.ownerDocument;
+    out.shadow_controls = 0;  // all listed; kept for callers that fall back to observe() on unlisted ones
     // Anchors with no href count when they are buttons in all but markup ('<a class="btn" id="kleber-use-suggestion">Yes,
     // use this address</a>' in David Jones' Australia Post popup): a btn / button class, an onclick or a tabindex.
     // Which visible controls to describe, at most 200. A page with more (a marketplace product page under hundreds of
@@ -1207,6 +1226,7 @@ JS_SCAN = (
             seen.push([el, doc, proxy]);
         }
     }
+    for (const el of shadowFound) if (seen.length < 3000) seen.push([el, document, null]);
     let picked = seen;
     if (seen.length > 200) {
         // What is on screen or in an open dialog / popup first (Officeworks' shopping-method slide-out comes last in
@@ -1243,7 +1263,7 @@ JS_SCAN = (
             // Where it is, so the element list built from this scan (dom_elements.py) can act on it and rank it:
             // its xpath (main document only: a frame's xpath cannot be acted on from the page), the page chrome it
             // sits in, and its position.
-            if (doc === document) control.xpath = popupXpath(proxy || el);
+            if (doc === document) control.xpath = inShadow(el) ? hopXpath(el) : popupXpath(proxy || el);
             if (tag === 'a') control.href = (el.getAttribute('href') || '').slice(0, 200);
             if (proxy) control.text = text;  // the card's words: the input itself has none
             const chrome = el.closest('footer, [role="contentinfo"]') ? 'footer'
@@ -2417,3 +2437,42 @@ def _outcome(result: Any, action: Any) -> ActOutcome:
         str(getattr(data, "action_description", "") or getattr(action, "description", "")),
         str(getattr(action, "selector", "") or ""),
     )
+
+
+# Every page script resolves the xpaths it is given through SHADOW_XPATH, so a control inside a shadow root (listed by
+# the scan as '<host xpath>//<path in its shadow root>', the shadow-hop form Stagehand also resolves) is found like any
+# other. Applied once, at import, to each JS_ script's `document.evaluate(<x>, document, null, ...).singleNodeValue`.
+SHADOW_XPATH = r"""(x => {
+    x = String(x || '').replace(/^xpath=/, '');
+    const first = (p, root) => { try { return document.evaluate(p, root, null, 9, null).singleNodeValue; }
+                                 catch (e) { return null; } };
+    // Only the scan's own form is a hop path: absolute, every step tag[n]. Anything else ('//*[@id="x"]//a[1]',
+    // a descendant search from observe()) is an ordinary xpath.
+    if (!/^\/[\w-]+\[\d+\](?:\/\/?[\w-]+\[\d+\])*$/.test(x) || x.indexOf('//') < 0) return first(x, document);
+    const segs = x.split('//');
+    let node = first(segs[0], document);
+    for (const seg of segs.slice(1)) {
+        if (!node || !node.shadowRoot) return null;
+        let cur = node.shadowRoot;
+        for (const step of seg.split('/').filter(Boolean)) {
+            const m = step.match(/^([\w-]+)\[(\d+)\]$/);
+            if (!m) return null;
+            cur = Array.from(cur.children).filter(c => c.tagName.toLowerCase() === m[1])[Number(m[2]) - 1];
+            if (!cur) return null;
+        }
+        node = cur;
+    }
+    return node;
+})"""
+_DOC_EVALUATE = re.compile(
+    r"document\.evaluate\((\w+), document, null, XPathResult\.FIRST_ORDERED_NODE_TYPE, null\)\.singleNodeValue"
+)
+
+
+def shadow_aware(script: str) -> str:
+    """`script` with its xpath lookups going through SHADOW_XPATH."""
+    return _DOC_EVALUATE.sub(lambda m: f"{SHADOW_XPATH}({m.group(1)})", script)
+
+
+for _name in [n for n, v in list(globals().items()) if n.startswith("JS_") and isinstance(v, str)]:
+    globals()[_name] = shadow_aware(globals()[_name])
