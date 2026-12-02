@@ -111,3 +111,14 @@ def test_the_popups_sign_up_button_is_never_clicked() -> None:
     for label in ("Close", "No thanks", "×", "Shop now", "Add to cart", "Join the queue? No thanks"):
         assert not never_click_match(label, never_click), label
     assert "Join & get my $10" in DISMISS_INSTRUCTION and "perks" in DISMISS_INSTRUCTION
+
+
+def test_a_popups_dismiss_button_is_judged_by_its_own_name() -> None:
+    """Target: 'Remind me later' in a '$10 off for new marketing subscribers' popup was refused for the word in the
+    popup around it. The element list entry's own name decides; the sign-up button itself is still refused."""
+    never_click = load_site_hints("https://www.shop.example")["never_click_re"]
+    context = "for 'New marketing subscribers get $10 off of their first online' (in the open dialog)"
+    assert not never_click_match(f"'Remind me later' button {context}", never_click)
+    assert not never_click_match(f"'Close' button {context}", never_click)
+    assert never_click_match(f"'Subscribe' button {context}", never_click)
+    assert never_click_match("Want $10 OFF? New marketing subscribers get $10 off. Sign Up Now", never_click)

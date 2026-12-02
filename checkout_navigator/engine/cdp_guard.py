@@ -145,9 +145,13 @@ NEGATED_CLAUSE = re.compile(
 )
 # A label that declines something ("No thanks, I don't want points") is not what the never-click list targets.
 DECLINE_WORDS = re.compile(
-    r"^\s*(no\b|no,|no thanks|not now|decline|skip|remove|without|continue without|maybe later|i don'?t)",
+    r"^\s*(no\b|no,|no thanks|not now|decline|skip|remove|without|continue without|maybe later|remind me later"
+    r"|close\b|dismiss\b|i don'?t)",
     re.IGNORECASE,
 )
+# An element list entry names the control first and then its surroundings: "'Remind me later' button for 'New
+# marketing subscribers get $10 off...' (in the open dialog)". Only the control's own words are its action.
+OWN_NAME = re.compile(r"^'(?P<name>.+?)' (?:[a-z]+ ){0,2}?(?:[a-z]+)(?= for '| \(|$)")
 TYPING_METHODS = frozenset({"fill", "type", "press", "selectOptionFromDropdown"})
 
 
@@ -161,6 +165,10 @@ def final_purchase_match(text: str | None, *, strip_negations: bool = True) -> s
 
 
 def never_click_match(text: str | None, pattern: re.Pattern[str] | None) -> str | None:
+    """The never-click phrase in `text`, judged on the control's own name when `text` is an element list entry
+    (Target: 'Remind me later' was refused for the 'subscribers' in the popup it sits in). None for a decline."""
+    if text and (own := OWN_NAME.match(text)):
+        text = own.group("name")
     if not text or pattern is None or DECLINE_WORDS.search(text):
         return None
     found = pattern.search(text)
@@ -2172,7 +2180,9 @@ async def brake_check(page: Any, action: Any, instruction: str | None, never_cli
     if method in TYPING_METHODS and (PAYMENT_FIELD.search(description) or PAYMENT_FIELD.search(live)):
         log.warning("  SAFETY BRAKE: refusing to type into a payment field (%s)", description[:120])
         raise CheckoutReachedInterrupt(description, "payment field")
-    for text in (description, live):
+    # A key press (Escape on a sign-up popup) subscribes to nothing; the never-click list is about what gets clicked or
+    # typed into. Its target can be the whole popup, whose text names the sign-up.
+    for text in (description, live) if method != "press" else ():
         refused = never_click_match(text, never_click)
         if refused:
             raise ActionRefused(f"{text[:120]!r} is on the never-click list ({refused!r})")
