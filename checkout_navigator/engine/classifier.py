@@ -1228,6 +1228,32 @@ def missing_click_label(instruction: str, observed: Observation) -> str | None:
     return str(labels[0])
 
 
+# A sign-in that asks only for the account's email or phone: the tester's account is signed in with %email% (a code the
+# site then sends is entered by the operator, verification.py). With a password field it stays a block.
+SIGN_IN_ID_FIELD = re.compile(r"e-?mail|mobile\s+(?:number\s+)?or\s+e-?mail|phone\s+or\s+e-?mail|username|user\s*id",
+                              re.IGNORECASE)  # fmt: skip
+SIGN_IN_BLOCK = re.compile(r"sign[\s-]?in|log[\s-]?in|account", re.IGNORECASE)
+
+
+def sign_in_with_email(decision: NextActionModel, observed: Observation) -> NextAction | None:
+    """For a blocked_reason that is a sign-in on a page with an empty email / 'mobile number or email' field and no
+    password field: type %email% into that field instead of ending the run. None otherwise."""
+    if not decision.blocked_reason or not SIGN_IN_BLOCK.search(decision.blocked_reason):
+        return None
+    controls = [c for c in observed.controls if isinstance(c, dict)]
+    if any(str(c.get("type") or "").lower() == "password" for c in controls):
+        return None
+    for action in observed.actions:
+        description = str(getattr(action, "description", "") or "")
+        if str(getattr(action, "method", "") or "") in ("fill", "type") and SIGN_IN_ID_FIELD.search(description) \
+                and "value '" not in description and not CREATE_ACCOUNT.search(description):
+            name = description.split("'")[1] if description.count("'") >= 2 else "email"
+            log.info("  Sign-in by email, not a block: typing %%email%% into %r", name)
+            return NextAction(instruction=f"Type %email% into the '{name}' field", target=action,
+                              reason=f"sign in with the tester's account ({decision.reason})")  # fmt: skip
+    return None
+
+
 def block_from_instruction(decision: NextActionModel, context: dict[str, Any]) -> None:
     """An instruction that reports a block or gives up (BLOCK_AS_INSTRUCTION) becomes the decision's blocked_reason,
     so a real block ends the run and anything else counts as stuck, instead of 'clicking' it until the budget runs out."""
@@ -1238,6 +1264,22 @@ def block_from_instruction(decision: NextActionModel, context: dict[str, Any]) -
         guard.note_violation("block_as_instruction")
     decision.blocked_reason = f"{decision.instruction} {decision.reason}".strip()
     decision.instruction = None
+
+
+def _blocked_outcome(decision: NextActionModel, observed: Observation, context: dict[str, Any]) -> NextAction | None:
+    """What a reported block comes to: a block written as the instruction is one; a sign-in that only asks for the
+    account's email is signed in instead; a genuine block (CAPTCHA, sign-in wall) ends the run; anything else is the
+    model being stuck. None when nothing is reported blocked."""
+    block_from_instruction(decision, context)
+    if (signing_in := sign_in_with_email(decision, observed)) is not None:
+        return signing_in
+    if not decision.blocked_reason:
+        return None
+    if is_real_block(decision.blocked_reason):
+        return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
+    log.info("  blocked_reason %r names no CAPTCHA / sign-in wall; treating the step as stuck",
+             decision.blocked_reason)  # fmt: skip
+    return NextAction(stuck=True, reason=decision.blocked_reason)
 
 
 async def determine_next_step(
@@ -1290,13 +1332,8 @@ async def determine_next_step(
                     type(error).__name__, str(error)[:160])  # fmt: skip
         return _fallback(observed_elements, f"decision failed: {error}")
 
-    block_from_instruction(decision, context)
-    if decision.blocked_reason:
-        if is_real_block(decision.blocked_reason):
-            return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
-        log.info("  blocked_reason %r names no CAPTCHA / sign-in wall; treating the step as stuck",
-                 decision.blocked_reason)  # fmt: skip
-        return NextAction(stuck=True, reason=decision.blocked_reason)
+    if (blocked := _blocked_outcome(decision, observed_elements, context)) is not None:
+        return blocked
     target = None
     index = decision.target_index
     if index is not None and 0 <= index < len(observed_elements.actions):
