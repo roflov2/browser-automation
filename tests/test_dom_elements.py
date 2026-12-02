@@ -302,3 +302,28 @@ def test_a_transparent_select_over_its_button_is_a_listed_dropdown(tmp_path: Pat
 
     listed = on_page(TRANSPARENT_SELECT, tmp_path, check)
     assert ("'City/Suburb' dropdown (empty)", "selectOptionFromDropdown") in listed
+
+
+SR_ONLY = "position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)"
+SHOPPING_METHOD = f"""<!doctype html><html><body><main><h2>Shopping method</h2>
+<label style="display:block;width:300px;height:120px"><input type="radio" name="m" value="pickup" style="{SR_ONLY}">
+  <span>Click &amp; Collect</span><span>All items eligible</span></label>
+<label style="display:block;width:300px;height:120px"><input type="radio" name="m" value="delivery" style="{SR_ONLY}">
+  <span>Delivery</span><span>All items eligible</span></label>
+<p>Please select a shopping method</p><button>Continue to checkout</button></main></body></html>"""
+
+
+@needs_chrome
+def test_a_card_whose_radio_is_hidden_for_screen_readers_is_listed_by_its_label(tmp_path: Path) -> None:
+    """Bunnings' shopping method: the radios are 1x1 'sr-only' inputs inside visible label cards. They are listed by
+    the card's words and point at the label, which is what gets clicked."""
+
+    async def check(page: Any) -> tuple[list[dict[str, Any]], list[str]]:
+        dom = await scan_dom(page)
+        return dom["controls"], [a.description for a in dom_actions(dom)]
+
+    controls, descriptions = on_page(SHOPPING_METHOD, tmp_path, check)
+    cards = [c for c in controls if c["type"] == "radio"]
+    assert [c["text"][:15] for c in cards] == ["Click & Collect", "DeliveryAll ite"]
+    assert all(c["xpath"].endswith(f"label[{i}]") for i, c in enumerate(cards, 1))
+    assert any("Delivery" in d and "not selected" in d for d in descriptions)

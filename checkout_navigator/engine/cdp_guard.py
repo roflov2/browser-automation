@@ -1133,13 +1133,23 @@ JS_SCAN = (
     // recommendation links) keeps its buttons and fields first, up to 120, and fills the rest with links, so the
     // product's own buy box is not cut off by the carousels before it. Page order is kept.
     const isLink = el => el.tagName === 'A' || el.getAttribute('role') === 'link';
+    // A radio or checkbox hidden for screen readers only ('sr-only': 1x1, clipped) inside a visible <label> card
+    // (Bunnings' Delivery / Click & Collect shopping method): the label is what a shopper clicks, and clicking it
+    // checks the input. Listed by the label's text, box and xpath, with the input's checked state.
+    const cardLabel = (el, doc) => {
+        if (el.tagName !== 'INPUT' || !/^(radio|checkbox)$/i.test(el.type || '')) return null;
+        let label = el.closest('label');
+        if (!label && el.id) { try { label = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); } catch (e) {} }
+        return label && vis(label) && clean(label.innerText || '') ? label : null;
+    };
     const seen = [];
     for (const doc of docs) {
         for (const el of doc.querySelectorAll(sel)) {
             if (seen.length >= 3000) break;
-            if (!vis(el)) continue;
+            const proxy = vis(el) ? null : cardLabel(el, doc);
+            if (!vis(el) && !proxy) continue;
             if (el.closest(CHROME_SEL)) { if (chromeCount >= 60) continue; chromeCount++; }
-            seen.push([el, doc]);
+            seen.push([el, doc, proxy]);
         }
     }
     let picked = seen;
@@ -1149,10 +1159,10 @@ JS_SCAN = (
         const keep = new Set([...others.slice(0, nOthers), ...links.slice(0, 200 - nOthers)]);
         picked = seen.filter(pair => keep.has(pair));
     }
-    for (const [el, doc] of picked) {
+    for (const [el, doc, proxy] of picked) {
         {
             const tag = el.tagName.toLowerCase();
-            const text = clean(el.innerText || el.value || '').slice(0, 100);
+            const text = clean(proxy ? proxy.innerText : (el.innerText || el.value || '')).slice(0, 100);
             const control = { tag, role: el.getAttribute('role') || '', type: el.getAttribute('type') || '',
                 text: tag === 'input' || tag === 'textarea' ? '' : text, label: labelOf(el, doc),
                 value: tag === 'input' || tag === 'select' || tag === 'textarea' ? clean(String(el.value || '')).slice(0, 60) : '',
@@ -1168,11 +1178,12 @@ JS_SCAN = (
             // Where it is, so the element list built from this scan (dom_elements.py) can act on it and rank it:
             // its xpath (main document only: a frame's xpath cannot be acted on from the page), the page chrome it
             // sits in, and its position.
-            if (doc === document) control.xpath = popupXpath(el);
+            if (doc === document) control.xpath = popupXpath(proxy || el);
+            if (proxy) control.text = text;  // the card's words: the input itself has none
             const chrome = el.closest('footer, [role="contentinfo"]') ? 'footer'
                 : el.closest('header, nav, [role="navigation"], [role="banner"], [role="menubar"]') ? 'nav' : '';
             if (chrome) control.region = chrome;
-            const box = el.getBoundingClientRect();
+            const box = (proxy || el).getBoundingClientRect();
             control.y = Math.round(box.top + (doc.defaultView || window).scrollY);
             const view = doc.defaultView || window;
             control.in_view = box.bottom > 0 && box.top < view.innerHeight && box.right > 0 && box.left < view.innerWidth;
