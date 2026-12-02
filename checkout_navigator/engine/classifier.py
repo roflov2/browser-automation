@@ -1232,8 +1232,10 @@ def _delivery_unavailable(dom: dict[str, Any]) -> str:
             continue
         name = _option_label(control)
         text = f"{name} {control.get('text') or ''} {control.get('unavailable') or ''}"
-        if HOME_DELIVERY.search(name) and not COLLECTION.search(name) and (
-            control.get("disabled") or control.get("unavailable") or UNAVAILABLE_WORDING.search(text)
+        if (
+            HOME_DELIVERY.search(name)
+            and not COLLECTION.search(name)
+            and (control.get("disabled") or control.get("unavailable") or UNAVAILABLE_WORDING.search(text))
         ):
             shut.append(name)
     delivery, _ = delivery_options(dom)
@@ -1303,6 +1305,7 @@ def location_way_line(dom: dict[str, Any]) -> str:
     if opener is None:
         return ""
     return f"- Location: the page asks for it and shows no field; click '{_control_name(opener)}' to open one"
+
 
 def collection_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:
     """The refusal for a step that chooses click and collect, store pickup or a collection point on a retail order;
