@@ -37,7 +37,7 @@ PAYMENT_PROCESSORS = re.compile(
 )
 PAYMENT_ACTION = re.compile(
     r"\bplace\s*(my\s*|your\s*)?order\b|\bpay\s*now\b|\bcomplete\s*(my\s*)?purchase\b|\bpay\s*with\s*card\b"
-    r"|\bsubmit\s*payment\b|\bconfirm\s*(and|&)\s*pay\b"
+    r"|\bsubmit\s*payment\b|\bconfirm\s*(and|&)\s*pay\b|\buse\s+this\s+payment\s+method\b"
     # 'Pay $42.49', but not an instalment offer on a product page ('or pay $5.31 per fortnight', 'pay $10 x 4').
     r"|\bpay\s*\$\s*[\d.,]++(?!\s*(?:/|per\b|a\s+(?:week|fortnight|month)|weekly|fortnightly|monthly|x\s*\d"
     r"|in\s+\d|over\b|for\s+\d|instal|interest|today\b))",
@@ -52,6 +52,35 @@ CARD_KINDS = (
     ("cvv", re.compile(r"\bcvv\b|\bcvc\b|\bcsc\b|cc-csc|security\s*code", re.IGNORECASE)),
     ("billing_postcode", re.compile(r"billing\s*(post\s*code|postal|zip)", re.IGNORECASE)),
 )
+
+
+# A payment-method chooser: a heading that is just 'Payment method' / 'Payment' / 'Payment details', and the kinds of
+# payment it offers ('Add a credit or debit card', 'Add your Afterpay account', 'Add PayTo'...). Two or more kinds under
+# such a heading are one input signal; a product page's 'pay with Zip' line has no such heading.
+PAYMENT_HEADING = re.compile(
+    r"^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?payment(?:\s+(?:method|methods|details|information|"
+    r"options?))?\s*$",
+    re.IGNORECASE,
+)
+PAYMENT_OPTION_KINDS = (
+    ("card", re.compile(r"(?:credit|debit)\s*(?:or\s+(?:credit|debit)\s*)?card|add\s+a\s+card|new\s+card", re.IGNORECASE)),
+    ("paypal", re.compile(r"pay\s*pal", re.IGNORECASE)),
+    ("afterpay", re.compile(r"after\s*pay|clearpay", re.IGNORECASE)),
+    ("zip", re.compile(r"\bzip\s*(?:pay|money|account)\b|your\s+zip\b", re.IGNORECASE)),
+    ("payto", re.compile(r"\bpay\s*to\b(?!\s+(?:the|your|a)\b)", re.IGNORECASE)),
+    ("wallet", re.compile(r"apple\s*pay|google\s*pay|g\s*pay\b", re.IGNORECASE)),
+    ("klarna", re.compile(r"klarna|humm\b|latitude\s*pay", re.IGNORECASE)),
+    ("bank", re.compile(r"bank\s+(?:transfer|account)|direct\s+debit|poli\b", re.IGNORECASE)),
+)
+
+
+def payment_options(dom: dict[str, Any]) -> set[str]:
+    """The kinds of payment a payment-method chooser offers, or an empty set on a page with no such heading."""
+    headings = [str(h) for h in dom.get("headings") or []]
+    if not any(PAYMENT_HEADING.search(h) for h in headings):
+        return set()
+    texts = [f"{c.get('label') or ''} {c.get('text') or ''}" for c in dom.get("controls") or [] if isinstance(c, dict)]
+    return {kind for kind, pattern in PAYMENT_OPTION_KINDS if any(pattern.search(t) for t in texts)}
 
 
 @dataclass(frozen=True)
@@ -109,9 +138,12 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
     actions: set[str] = set()
     for frame in frames:  # Stripe/Adyen/Braintree hosted-field iframes are titled after their field
         inputs |= _card_kinds(frame)
+    if len(payment_options(observed.dom)) >= 2:
+        inputs.add("payment_options")
     for control in observed.controls:
         label = f"{control.get('label', '')} {control.get('text', '')}"
-        if control.get("tag") in ("input", "select", "textarea") or control.get("role") == "combobox":
+        submit = str(control.get("type") or "").lower() in ("submit", "button", "image")
+        if (control.get("tag") in ("input", "select", "textarea") and not submit) or control.get("role") == "combobox":
             inputs |= _card_kinds(label)
         elif _is_payment_button(control) and (m := PAYMENT_ACTION.search(label)) is not None:
             actions.add(" ".join(m.group(0).lower().split()))
