@@ -1077,6 +1077,36 @@ async def _after_typing_address(
     history.append(f"step {step}: {NO_SUGGESTION}")
 
 
+LOCALITY_PLACEHOLDERS = ("%postcode%", "%suburb%")
+LOCALITY_WAIT_S = 2.5  # a plain postcode field shows no list: wait less than for an address lookup
+
+
+async def _after_typing_locality(
+    page: Any, step: int, decision: NextAction, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> None:
+    """After a step typed %postcode% or %suburb%: if a suburb lookup lists the tester's suburb ('LATHAM ACT 2615'
+    under a 'Suburb search' field), line it up for the next step, as for an address. Big W's delivery dialog: the
+    list is plain rows the element list does not show, and 'Save' with the postcode typed but nothing picked kept
+    the dialog open."""
+    typed = (typed_text(decision.instruction) or "").lower() if TYPE_VERB.search(decision.instruction or "") else ""
+    if typed not in LOCALITY_PLACEHOLDERS or not history or not history[-1].startswith(f"step {step}:"):
+        return
+    if "-> ok" not in history[-1] or context.get("address_manual"):
+        return
+    persona = context.get("persona") or {}
+    selector = _field_xpath(str(context.get("acted_selector") or ""))
+    deadline = time.monotonic() + LOCALITY_WAIT_S
+    while True:
+        for word in filter(None, (str(persona.get("suburb") or ""), str(persona.get("postcode") or ""))):
+            found = await address_controls(page, word, field_xpath=selector)
+            if found["suggestions"]:
+                follow.street, follow.field_selector = word, str(context.get("acted_selector") or "")
+                log.info("  Locality suggestion found (%s): %r", found.get("route"), found["suggestions"][0].get("text"))
+                return
+        if time.monotonic() >= deadline:
+            return
+        await asyncio.sleep(SUGGESTION_POLL_S)
+
 def _address_item(
     found: dict[str, Any], follow: AddressFollowUp, street: str, url: str, manual_entry: bool = False
 ) -> tuple[Any, str]:
@@ -1442,6 +1472,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
             return result
         stagnation.record(history[-1] if history else "")
         await _after_typing_address(page, step, decision, context, follow, history)
+        await _after_typing_locality(page, step, decision, context, follow, history)
         _after_manual_click(step, decision, context, history)
 
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
