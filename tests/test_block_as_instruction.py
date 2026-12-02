@@ -17,7 +17,9 @@ from checkout_navigator.engine.navigator import refuse_account_creation
     "instruction",
     ["report_blocked", "Report blocked: the flow requires an account", "Report as blocked: sign-in gate", "STOP",
      "STOP - the page cannot be advanced", "No permitted action exists on this page — stop the flow here.",
-     "Blocked — cannot advance to the Payment step."],
+     "Blocked — cannot advance to the Payment step.",
+     "Report the sign-in gate as a blocker — no guest checkout option is offered.",
+     "No further action is possible on this page. STOP and report a blocker"],
 )  # fmt: skip
 def test_block_reports_are_recognised(instruction: str) -> None:
     assert BLOCK_AS_INSTRUCTION.search(instruction)

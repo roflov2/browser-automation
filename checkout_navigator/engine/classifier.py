@@ -186,7 +186,8 @@ class NextAction:
 # "STOP - the page cannot be advanced", "No permitted action exists"): DeepSeek writes these into `instruction` instead
 # of `blocked_reason`, and acting on them only clicks nothing for the rest of the run.
 BLOCK_AS_INSTRUCTION = re.compile(
-    r"^\W*(?:report[\s_-]*(?:as\s+)?blocked|blocked\b|stop\b|no\s+(?:permitted|possible|valid)\s+(?:action|step)"
+    r"^\W*(?:report[^.]{0,60}?block(?:ed|er)?\b|blocked\b|stop\b"
+    r"|no\s+(?:further|permitted|possible|valid|other)\s+(?:action|step)s?\b"
     r"|cannot\s+(?:proceed|continue|advance)|the\s+flow\s+is\s+blocked)",
     re.IGNORECASE,
 )
