@@ -952,7 +952,11 @@ def panel_line(observed: Observation) -> str:
 def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
     """The form state, with the delivery-method line on a retail checkout that offers home delivery and collection."""
     state = form_state(observed.dom, context.get("persona") or {}, observed.url, bool(context.get("address_pending")))
-    lines = [line for line in (delivery_method_line(observed.dom, context.get("archetype")),
+    # The delivery method is chosen in the bag or at checkout: on a product page its widget ('Delivery options',
+    # 'Click & Collect not selected') is not a step before 'Add to cart' (City Beach: the model left the product for a
+    # store selector it could not leave).
+    on_product = is_product_page(observed.dom, observed.url)
+    lines = [line for line in ("" if on_product else delivery_method_line(observed.dom, context.get("archetype")),
                                delivery_minimum_line(observed.dom, context.get("archetype")),
                                location_way_line(observed.dom)) if line]  # fmt: skip
     if lines:
