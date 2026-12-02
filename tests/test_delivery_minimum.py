@@ -63,3 +63,13 @@ def test_unavailable_home_delivery_means_a_different_product() -> None:
     assert "'Delivery Unavailable' is unavailable" in line and "different product" in line
     available = {"controls": [{**radio, "option": "Delivery"}, {**radio, "option": "Click and Collect"}]}
     assert "different product" not in delivery_method_line(available, SiteArchetype.CATALOG_RETAIL)
+
+
+def test_a_greyed_out_checkout_step_tab_is_not_unavailable_delivery() -> None:
+    """Sephora: '2. DELIVERY OPTIONS' is a step tab not reached yet; with no collection choice open it says nothing."""
+    from checkout_navigator.engine.classifier import delivery_method_line  # noqa: PLC0415
+
+    tab = {"tag": "button", "role": "tab", "choice": True, "group": "checkout steps"}
+    dom = {"controls": [{**tab, "option": "1. SIGN IN / REGISTER", "checked": True},
+                        {**tab, "option": "2. DELIVERY OPTIONS", "disabled": True}]}  # fmt: skip
+    assert "different product" not in delivery_method_line(dom, SiteArchetype.CATALOG_RETAIL)
