@@ -94,3 +94,24 @@ def test_a_password_field_keeps_it_blocked() -> None:
 def test_a_captcha_is_still_a_block() -> None:
     decision = _decide_on(_sign_in_page(), "CAPTCHA: verify you are human")
     assert decision.blocked_reason and decision.instruction is None
+
+
+def test_the_reason_inside_an_instruction_is_not_what_is_clicked() -> None:
+    """Best & Less: a size click explained with 'did not register as selected' was refused as registering."""
+    refuse_account_creation(
+        "Click the available size option '13-3' in the 'Select size' group, since '5-8' and '2-5' did not register "
+        "as selected.", None,
+    )  # fmt: skip
+
+
+def test_a_quoted_or_targeted_sign_up_is_still_refused() -> None:
+    from stagehand._generated.models import Action  # noqa: PLC0415
+
+    with pytest.raises(SelfExplainedRefusal):
+        refuse_account_creation("Click the 'Register' button to continue", None)
+    with pytest.raises(SelfExplainedRefusal):
+        refuse_account_creation("Click sign up now", None)
+    target = Action(selector="xpath=/b", description="'Create an account' button for 'Checkout'", method="click",
+                    arguments=[])  # fmt: skip
+    with pytest.raises(SelfExplainedRefusal):
+        refuse_account_creation("Click the button to continue", target)
