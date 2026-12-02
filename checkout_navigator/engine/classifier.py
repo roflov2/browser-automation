@@ -37,9 +37,14 @@ PAYMENT_PROCESSORS = re.compile(
 )
 PAYMENT_ACTION = re.compile(
     r"\bplace\s*(my\s*|your\s*)?order\b|\bpay\s*now\b|\bcomplete\s*(my\s*)?purchase\b|\bpay\s*with\s*card\b"
-    r"|\bsubmit\s*payment\b|\bconfirm\s*(and|&)\s*pay\b|\bpay\s*\$\s*\d",
+    r"|\bsubmit\s*payment\b|\bconfirm\s*(and|&)\s*pay\b"
+    # 'Pay $42.49', but not an instalment offer on a product page ('or pay $5.31 per fortnight', 'pay $10 x 4').
+    r"|\bpay\s*\$\s*[\d.,]++(?!\s*(?:/|per\b|a\s+(?:week|fortnight|month)|weekly|fortnightly|monthly|x\s*\d"
+    r"|in\s+\d|over\b|for\s+\d|instal|interest|today\b))",
     re.IGNORECASE,
 )
+# A payment action is a button: the payment wall's own submit. Links and text ('Learn more about paying later') are not.
+BUTTON_ROLES = ("button",)
 # Which kind of card field a label names, so card number + expiry + CVV count as three signals, not one each time.
 CARD_KINDS = (
     ("card_number", re.compile(r"card\s*number|card\s*no\b|cc-number|cardnumber", re.IGNORECASE)),
@@ -88,6 +93,12 @@ def _card_kinds(text: str) -> set[str]:
     return {name for name, pattern in CARD_KINDS if pattern.search(text)}
 
 
+def _is_payment_button(control: dict[str, Any]) -> bool:
+    """A button or submit input: what a payment wall's 'Place order' / 'Pay now' is (not a link, not text)."""
+    return (control.get("tag") == "button" or control.get("role") in BUTTON_ROLES
+            or str(control.get("type") or "").lower() in ("submit", "button"))  # fmt: skip
+
+
 def checkout_signals(frames: Sequence[str], observed: Observation, url: str = "") -> CheckoutSignals:
     """Pure function over the page's frames, DOM scan and observed elements."""
     processors = {m.group(0).lower() for f in frames if (m := PAYMENT_PROCESSORS.search(f))}
@@ -102,14 +113,17 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
         label = f"{control.get('label', '')} {control.get('text', '')}"
         if control.get("tag") in ("input", "select", "textarea") or control.get("role") == "combobox":
             inputs |= _card_kinds(label)
-        elif (m := PAYMENT_ACTION.search(label)) is not None:
+        elif _is_payment_button(control) and (m := PAYMENT_ACTION.search(label)) is not None:
             actions.add(" ".join(m.group(0).lower().split()))
     for action in observed.actions:
         description = str(getattr(action, "description", "") or "")
         method = str(getattr(action, "method", "") or "")
         if method in ("fill", "type"):
             inputs |= _card_kinds(description)
-        elif (m := PAYMENT_ACTION.search(description)) is not None:
+        elif (
+            "link" not in description.split("(", maxsplit=1)[0]
+            and (m := PAYMENT_ACTION.search(description)) is not None
+        ):
             actions.add(" ".join(m.group(0).lower().split()))
     return CheckoutSignals(tuple(sorted(processors)), tuple(sorted(inputs)), tuple(sorted(actions)))
 
