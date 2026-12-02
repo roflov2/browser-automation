@@ -1112,7 +1112,8 @@ JS_SCAN = (
             if (chrome) control.region = chrome;
             const box = el.getBoundingClientRect();
             control.y = Math.round(box.top + (doc.defaultView || window).scrollY);
-            control.in_view = box.bottom > 0 && box.top < (doc.defaultView || window).innerHeight;
+            const view = doc.defaultView || window;
+            control.in_view = box.bottom > 0 && box.top < view.innerHeight && box.right > 0 && box.left < view.innerWidth;
             if (!chrome && doc === document && (text.length <= 25 || tag === 'a') && tag !== 'input' && tag !== 'select') {
                 const card = cardOf(el);
                 if (card && card.label && card.label !== text) { control.card = card.label; control.card_id = card.xpath; }
