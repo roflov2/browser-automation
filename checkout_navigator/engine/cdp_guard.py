@@ -1154,9 +1154,19 @@ JS_SCAN = (
     }
     let picked = seen;
     if (seen.length > 200) {
-        const others = seen.filter(([el]) => !isLink(el)), links = seen.filter(([el]) => isLink(el));
-        const nOthers = Math.min(others.length, Math.max(120, 200 - links.length));
-        const keep = new Set([...others.slice(0, nOthers), ...links.slice(0, 200 - nOthers)]);
+        // What is on screen or in an open dialog / popup first (Officeworks' shopping-method slide-out comes last in
+        // the page, after hundreds of carousel buttons: its 'Continue' was cut), then the rule above for the rest.
+        const shown = ([el, doc, proxy]) => {
+            if (doc !== document) return false;
+            const r = (proxy || el).getBoundingClientRect();
+            return (r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth)
+                || inPopup(el) || !!el.closest('[role="dialog"], [aria-modal="true"]');
+        };
+        const first = seen.filter(shown).slice(0, 120), firstSet = new Set(first);
+        const rest = seen.filter(pair => !firstSet.has(pair)), room = 200 - first.length;
+        const others = rest.filter(([el]) => !isLink(el)), links = rest.filter(([el]) => isLink(el));
+        const nOthers = Math.min(others.length, Math.max(Math.min(120, room), room - links.length));
+        const keep = new Set([...first, ...others.slice(0, nOthers), ...links.slice(0, Math.max(0, room - nOthers))]);
         picked = seen.filter(pair => keep.has(pair));
     }
     for (const [el, doc, proxy] of picked) {
