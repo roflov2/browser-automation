@@ -327,3 +327,25 @@ def test_a_card_whose_radio_is_hidden_for_screen_readers_is_listed_by_its_label(
     assert [c["text"][:15] for c in cards] == ["Click & Collect", "DeliveryAll ite"]
     assert all(c["xpath"].endswith(f"label[{i}]") for i, c in enumerate(cards, 1))
     assert any("Delivery" in d and "not selected" in d for d in descriptions)
+
+
+SLIDE_OUT = (
+    "<!doctype html><html><body><main>"
+    + "".join(f'<div class="tile"><button>Add to Cart</button> Item {i} ${i}.00</div>' for i in range(260))
+    + """</main><div style="position:fixed;top:0;right:0;width:400px;height:100%;background:#fff">
+<h1>Set your shopping method to continue</h1><button><span>Close Drawer</span></button>
+<p>Order delivery to Latham, 2615</p><button>Continue</button></div></body></html>"""
+)
+
+
+@needs_chrome
+def test_a_slide_out_after_hundreds_of_buttons_keeps_its_own_buttons(tmp_path: Path) -> None:
+    """Officeworks: the shopping-method drawer is the last thing in the page, after hundreds of carousel buttons; the
+    scan's 200-control cap cut its 'Continue'. What is on screen is kept first."""
+
+    async def check(page: Any) -> list[str]:
+        return [str(c.get("text")) for c in (await scan_dom(page))["controls"]]
+
+    texts = on_page(SLIDE_OUT, tmp_path, check)
+    assert "Continue" in texts and "Close Drawer" in texts
+    assert len(texts) <= 200
