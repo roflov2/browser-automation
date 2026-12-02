@@ -4,12 +4,13 @@
 start included). The run folders under `logs/` are not committed; the ledger is rendered into a committed Markdown
 file with each run's diagnosis.
 
-    python -m checkout_navigator.ledger backfill                 # add runs from logs/ that predate the ledger
+    python -m checkout_navigator.ledger backfill                 # add unrecorded runs from logs/ (killed ones too)
     python -m checkout_navigator.ledger note <run folder> --category page_state --diagnosis "..." [--fix <sha>]
     python -m checkout_navigator.ledger render                   # -> docs/retail-ledger.md
 
 Diagnosis categories, in the order a failed run is checked (docs/retail-hardening-plan.md): environment, contract,
-loop, page_state, step0, genuine_block, expected; `ok` for a DONE run.
+loop, page_state, step0, cost (the token cap ran out while the run was still progressing), genuine_block, expected;
+`ok` for a DONE run.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ log = logging.getLogger(__name__)
 
 LEDGER_NAME = "ledger.jsonl"
 DEFAULT_MARKDOWN = Path("docs/retail-ledger.md")
-CATEGORIES = ("ok", "environment", "contract", "loop", "page_state", "step0", "genuine_block", "expected")
+CATEGORIES = ("ok", "environment", "contract", "loop", "page_state", "step0", "cost", "genuine_block", "expected")
 MAX_REASON = 160
 
 
@@ -45,7 +46,7 @@ def entry_for(result: dict[str, Any], run_dir: Path) -> dict[str, Any]:
     return {
         "run": str(run_dir),
         "started": started,
-        "site": urlparse(url).hostname or run_dir.parent.name,
+        "site": run_dir.parent.name or urlparse(url).hostname,  # the start site; `url` is where the run ended
         "url": url,
         "archetype": result.get("archetype") or "",
         "status": result.get("status") or "",
@@ -90,17 +91,33 @@ def backfill(log_dir: Path = DEFAULT_LOG_DIR) -> int:
     entries = read(log_dir)
     known = {e["run"] for e in entries}
     added = []
-    for result_path in sorted(log_dir.glob("*/*/result.json")):
-        run_dir = result_path.parent
+    for run_log in sorted(log_dir.glob("*/*/run.log")):
+        run_dir = run_log.parent
         if str(run_dir) in known:
             continue
-        try:
-            result = json.loads(result_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        added.append(entry_for(result, run_dir))
+        added.append(entry_for(_result_of(run_dir), run_dir))
     write(sorted([*entries, *added], key=lambda e: (e.get("started") or "", e["run"])), log_dir)
     return len(added)
+
+
+def _result_of(run_dir: Path) -> dict[str, Any]:
+    """The run's result.json; a run killed before it could write one (a hang past the runner's time limit) is KILLED,
+    with the URL its log names."""
+    try:
+        return dict(json.loads((run_dir / "result.json").read_text(encoding="utf-8")))
+    except (OSError, json.JSONDecodeError):
+        pass
+    url = ""
+    try:
+        with (run_dir / "run.log").open(encoding="utf-8") as file:
+            for line in file:
+                if " Run: " in line:
+                    url = line.split(" Run: ", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+    return {"status": "KILLED", "url": url, "failure_stage": "infra",
+            "reason": "the process was killed before it wrote result.json (a hang past the runner's time limit)"}  # fmt: skip
 
 
 def note(run: str, category: str, diagnosis: str, fix: str = "", log_dir: Path = DEFAULT_LOG_DIR) -> dict[str, Any]:

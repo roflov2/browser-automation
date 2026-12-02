@@ -43,6 +43,7 @@ def test_backfill_adds_only_unrecorded_runs(tmp_path: Path) -> None:
         folder = tmp_path / "shop.example" / name
         folder.mkdir(parents=True)
         (folder / "result.json").write_text(json.dumps(_result(status)), encoding="utf-8")
+        (folder / "run.log").write_text("", encoding="utf-8")
     assert ledger.backfill(tmp_path) == 2
     assert ledger.backfill(tmp_path) == 0
     entries = ledger.read(tmp_path)
@@ -53,3 +54,12 @@ def test_recording_never_raises(tmp_path: Path) -> None:
     blocker = tmp_path / "file"
     blocker.write_text("", encoding="utf-8")
     ledger.record_run(_result("DONE"), tmp_path / "run", blocker)  # the log dir is a file: logged, not raised
+
+
+def test_backfill_records_a_killed_run(tmp_path: Path) -> None:
+    folder = tmp_path / "shop.example" / "2026-12-02_11-16-22"
+    folder.mkdir(parents=True)
+    (folder / "run.log").write_text("2026-12-02 11:16:22.1 INFO    checkout_navigator.run: Run: https://shop.example/\n")
+    assert ledger.backfill(tmp_path) == 1
+    entry = ledger.read(tmp_path)[0]
+    assert (entry["status"], entry["failure_stage"], entry["url"]) == ("KILLED", "infra", "https://shop.example/")
