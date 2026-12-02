@@ -717,11 +717,32 @@ async def _current_url(page: Any) -> str | None:
         return None
 
 
+# Text cut to a length in the page (`.slice(0, 100)`) can split an emoji and leave half of it, a lone UTF-16
+# surrogate, which the reply's JSON cannot carry (Spotlight: "Invalid JSON: lone leading surrogate", and Step 0 died).
+# The expression is run once more with every string in its result made well-formed.
+WELL_FORMED = (
+    "(async () => {{ const fix = x => typeof x === 'string' ? (x.toWellFormed ? x.toWellFormed() : x) "
+    ": Array.isArray(x) ? x.map(fix) : (x && typeof x === 'object') "
+    "? Object.fromEntries(Object.entries(x).map(([k, y]) => [k, fix(y)])) : x; "
+    "return fix(await ({expression})); }})()"
+)
+
+
+def _bad_json(error: Exception) -> bool:
+    return "Invalid JSON" in str(error) or "surrogate" in str(error)
+
+
 async def safe_evaluate(page: Any, expression: str, default: Any = None) -> Any:
     """page.evaluate that returns `default` when the page navigated away mid-script."""
     for attempt in range(MAX_HICCUP_RETRIES + 1):
         try:
-            value = await page.evaluate(expression)
+            try:
+                value = await page.evaluate(expression)
+            except Exception as error:
+                if not _bad_json(error):
+                    raise
+                log.debug("evaluate returned text JSON cannot carry (%s); making its strings well-formed", error)
+                value = await page.evaluate(WELL_FORMED.format(expression=expression))
         except BROWSER_ERRORS as error:
             if is_transient(error) and attempt < MAX_HICCUP_RETRIES:
                 await asyncio.sleep(HICCUP_PAUSE_S / 2)
