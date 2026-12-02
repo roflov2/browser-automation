@@ -60,6 +60,15 @@ def _label(control: dict[str, Any]) -> str:
     return (worded or parts or [""])[0]
 
 
+PROMPT_VALUE = re.compile(r"^\s*(?:-+\s*)?(?:choose|select|please\s+(?:select|choose)|pick)\b", re.IGNORECASE)
+
+
+def _value(control: dict[str, Any]) -> str:
+    """The field's value; '' for a dropdown still on its prompt ('Choose city or suburb', 'Please select')."""
+    value = str(control.get("value") or "")
+    return "" if control.get("tag") == "select" and PROMPT_VALUE.search(value) else value
+
+
 def _name(control: dict[str, Any]) -> str:
     """A field or dropdown by its label (a dropdown's text is all its options); anything else by its text."""
     if control.get("tag") in ("input", "select", "textarea"):
@@ -107,7 +116,7 @@ def describe(control: dict[str, Any]) -> str:
             text += f" for '{card[:70]}'"
     notes = []
     if kind in ("text field", "search field", "dropdown"):
-        value = str(control.get("value") or "")
+        value = _value(control)
         notes.append(f"value '{value[:40]}'" if value else "empty")
         if control.get("required"):
             notes.append("required")
@@ -136,7 +145,8 @@ def _base_score(control: dict[str, Any], name: str, kind: str) -> int:
         return 20
     if kind in ("text field", "dropdown"):
         # A form's empty fields before the button that submits it.
-        return 92 if control.get("required") and not control.get("value") else 89 if not control.get("value") else 35
+        value = _value(control)
+        return 92 if control.get("required") and not value else 89 if not value else 35
     if kind == "search field":
         return 60
     if control.get("choice") or kind in ("checkbox", "radio"):

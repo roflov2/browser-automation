@@ -956,7 +956,11 @@ ADDRESS_TOKEN = re.compile(r"[A-Za-z0-9/'-]+")
 SUGGESTION_WAIT_S = 4.0  # lookups debounce their requests; the street word in a row is what ends the wait
 SUGGESTION_POLL_S = 0.25
 KEYBOARD_SETTLE_MS = 800
-NO_SUGGESTION = "No address suggestion appeared; check the address field and the 'Is this address correct?' prompt"
+NO_SUGGESTION = (
+    "No address suggestion appeared: this field is not a working lookup. Put only %street_address% in it, then fill "
+    "the postcode, suburb / city and state fields by hand (a suburb or state dropdown: choose the shopper's), and "
+    "confirm the address"
+)
 KEYBOARD_PICK = "no clickable address suggestion was found, so the first one was picked with ArrowDown + Enter"
 MANUAL_NEXT = (
     "No address suggestion appeared; the page offers '{text}': it is clicked next, then fill the address fields "
@@ -1071,6 +1075,7 @@ async def _after_typing_address(
         follow.manual = found["manual"]
         history.append(f"step {step}: {MANUAL_NEXT.format(text=found['manual'].get('text') or 'Enter address manually')}")
         return
+    context["address_pending"] = False  # no suggestion will come: the parts are typed by hand, not picked
     history.append(f"step {step}: {NO_SUGGESTION}")
 
 
