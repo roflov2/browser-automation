@@ -528,9 +528,12 @@ async def do_step(
         # 'Close' button' named a hidden 'Similar products' panel's x, off-screen, while the bag drawer's x was open.
         action = popup_target(instruction, observed) or action
     action = on_visible_twin(action, observed)
-    typing_address = (typed_text(instruction) or "").lower() == TYPED_ADDRESS and bool(TYPE_VERB.search(instruction))
-    if typing_address and page is not None:
-        await mark_visible(page)  # the address lookup's suggestions are what appears after this
+    typed = (typed_text(instruction) or "").lower() if TYPE_VERB.search(instruction) else ""
+    typing_address = typed == TYPED_ADDRESS
+    if (typing_address or typed in LOCALITY_PLACEHOLDERS) and page is not None:
+        # A lookup's suggestions are what appears after this (Fantastic Furniture's suburb rows are plain divs that
+        # only the 'appeared near the field' route finds).
+        await mark_visible(page)
     try:
         outcome = await cdp_act(
             stagehand, page, instruction,

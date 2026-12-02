@@ -1675,7 +1675,11 @@ JS_ADDRESS_CONTROLS = r"""((street, confirmPattern, fieldXpath, manualPattern) =
     const LIST = 'ul, ol, [role="listbox"], [role="list"], table, tbody';
     const shows = el => !!want && clean(el.innerText).toLowerCase().includes(want);
     const rowsOf = nodes => {
-        const hits = nodes.filter(el => el.nodeType === 1 && vis(el) && shows(el) && !(field && (el === field || el.contains(field))));
+        // A hit whose text is a whole list (the dropdown around a row scrolled out of reach, Fantastic Furniture's
+        // nine suburbs of 2615) is not a row: a row is a line or two, a list is many.
+        const lines = el => (el.innerText || '').split('\n').filter(t => t.trim()).length;
+        const hits = nodes.filter(el => el.nodeType === 1 && vis(el) && shows(el) && lines(el) <= 3
+            && !(field && (el === field || el.contains(field))));
         const inner = hits.filter(el => !hits.some(o => o !== el && el.contains(o)));
         const out = [];
         for (let el of inner) {
