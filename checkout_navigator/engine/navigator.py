@@ -59,6 +59,7 @@ from checkout_navigator.engine.cdp_guard import (
     scan_dom,
     settle,
     wait_for_hydration,
+    wait_for_panel,
     wait_out_bot_check,
     wait_out_microsoft_login,
     wait_out_queue,
@@ -1391,6 +1392,7 @@ async def _observe(
     stagehand: Any, page: Any, entry: EntryClassification, context: dict[str, Any], timeout: int
 ) -> Observation:
     """Observe the page with the archetype's instruction, and note where the run is in the funnel."""
+    await wait_for_panel(page)  # a cart drawer still 'Updating cart' has no Checkout button yet
     # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
     page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
     instruction = observe_instruction(entry.archetype, page_scan)

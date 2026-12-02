@@ -201,3 +201,23 @@ def test_a_flagged_close_target_goes_to_the_popups_own_close(monkeypatch: pytest
     clear = Observation(actions=[hidden_x], dom=dom)
     assert asyncio.run(navigator.do_step(None, None, decision, NavigatorConfig().context(), clear))
     assert acted[-1] is hidden_x
+
+
+UPDATING_DRAWER = """<!doctype html><html><body><main><h1>Massager</h1><button>ADD TO CART</button></main>
+<div role="dialog" aria-modal="true" style="position:fixed;top:0;right:0;width:400px;height:100%;background:#fff">
+<h2>My Cart</h2><p id="s">Updating cart</p><div id="foot"></div></div>
+<script>setTimeout(() => { document.getElementById('s').remove();
+  document.getElementById('foot').innerHTML = '<button>CHECKOUT NOW</button>'; }, 1000);</script></body></html>"""
+
+
+@needs_chrome
+def test_a_drawer_still_updating_is_waited_for(tmp_path: Path) -> None:
+    """The Good Guys: the cart drawer was read while 'Updating cart', before its 'CHECKOUT NOW' existed, and the
+    model closed it as a dead end."""
+    from checkout_navigator.engine.cdp_guard import wait_for_panel  # noqa: PLC0415
+
+    async def check(page: Any) -> list[str]:
+        await wait_for_panel(page)
+        return [str(c.get("text")) for c in (await scan_dom(page))["controls"]]
+
+    assert "CHECKOUT NOW" in on_page(UPDATING_DRAWER, tmp_path, check)
