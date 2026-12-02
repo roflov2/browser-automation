@@ -1064,13 +1064,21 @@ def address_part_refusal(instruction: str, target: Any, dom: dict[str, Any]) -> 
     typed = (typed_text(instruction) or "").lower()
     if typed == "%address%":
         return None
-    if typed.strip("%") in ADDRESS_PART_KEYS and (lookup := address_lookup(dom)) is not None:
+    lookup = address_lookup(dom)
+    if lookup is None or lookup_gave_no_parts(lookup):
+        return None
+    if typed.strip("%") in ADDRESS_PART_KEYS:
         return address_part_message(lookup)
     field = typed_field(instruction, target)
     if not ADDRESS_FIELD_PART.search(field) or ADDRESS_WORD.search(field):
         return None
-    lookup = address_lookup(dom)
-    return address_part_message(lookup) if lookup is not None else None
+    return address_part_message(lookup)
+
+
+def lookup_gave_no_parts(lookup: dict[str, Any]) -> bool:
+    """The address lookup already holds a value, yet the page still has a postcode, suburb or state to fill: no
+    suggestion filled them (none appeared, or the field only looks like a lookup), so they are typed by hand."""
+    return bool(str(lookup.get("value") or "").strip())
 
 
 # ---------------------------------------------------------------------------
