@@ -63,3 +63,49 @@ def test_backfill_records_a_killed_run(tmp_path: Path) -> None:
     assert ledger.backfill(tmp_path) == 1
     entry = ledger.read(tmp_path)[0]
     assert (entry["status"], entry["failure_stage"], entry["url"]) == ("KILLED", "infra", "https://shop.example/")
+
+
+LOGIN_PAGE = """<html><head><script>var guest = "Checkout as guest";</script></head><body><h1>Login to Club</h1>
+<input type="password"><p>Already have an account? Sign in</p><a href="/guest">Checkout as
+  guest</a></body></html>"""
+
+
+def _blocked_run(tmp_path: Path, page: str | None, reason: str) -> Path:
+    run_dir = tmp_path / "logs" / "www.shop.example" / "2026-12-03_09-47-33"
+    (run_dir / "screenshots").mkdir(parents=True)
+    if page is not None:
+        (run_dir / "screenshots" / "final.html").write_text(page, encoding="utf-8")
+    ledger.record_run({"status": "BLOCKED", "reason": reason, "url": "https://www.shop.example/login"}, run_dir,
+                      tmp_path / "logs")  # fmt: skip
+    return run_dir
+
+
+def test_a_sign_in_block_records_the_guest_path_it_left_untaken(tmp_path: Path) -> None:
+    """BCF: the login page also said 'Checkout as guest' (script text does not count)."""
+    _blocked_run(tmp_path, LOGIN_PAGE, "Sign-in is required: the page asks for a password")
+    [entry] = ledger.read(tmp_path / "logs")
+    assert entry["guest_offered"] == ["Checkout as guest"]
+    assert "MISSED: Checkout as guest" in ledger.render([entry])
+
+
+def test_a_sign_in_block_without_a_guest_path_says_none(tmp_path: Path) -> None:
+    _blocked_run(tmp_path, "<html><body><input type='password'></body></html>", "account required, no guest path")
+    [entry] = ledger.read(tmp_path / "logs")
+    assert entry["guest_offered"] == [] and "| none |" in ledger.render([entry])
+
+
+def test_other_blocks_are_not_checked(tmp_path: Path) -> None:
+    _blocked_run(tmp_path, LOGIN_PAGE, "bot check not solved in time: Just a moment")
+    [entry] = ledger.read(tmp_path / "logs")
+    assert "guest_offered" not in entry and "## Sign-in blocks" not in ledger.render([entry])
+
+
+def test_recorded_sign_in_blocks_are_checked_afterwards(tmp_path: Path) -> None:
+    run_dir = _blocked_run(tmp_path, LOGIN_PAGE, "Sign-in required")
+    entries = ledger.read(tmp_path / "logs")
+    for e in entries:
+        e.pop("guest_offered")
+    ledger.write(entries, tmp_path / "logs")
+    assert ledger.check_guest(tmp_path / "logs") == 1
+    assert ledger.read(tmp_path / "logs")[0]["guest_offered"] == ["Checkout as guest"]
+    assert ledger.check_guest(tmp_path / "logs") == 0 and run_dir.exists()
