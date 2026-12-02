@@ -21,13 +21,18 @@ AUTOCOMPLETE_PAGE = """<!doctype html><html><body><p>Check your phone</p>
 <input autocomplete="one-time-code" inputmode="numeric"><button>Continue</button></body></html>"""
 CARD_PAGE = """<!doctype html><html><body><h2>Payment</h2><p>Enter the security code on the back of your card.</p>
 <input autocomplete="cc-number" aria-label="Card number"><input aria-label="Security code"></body></html>"""
+# BCF's checkout login: a password form that also offers a one-time passcode; no code was sent.
+LOGIN_OFFERING_OTP = """<!doctype html><html><body><h2>Login</h2><input type="email" aria-label="Email">
+<input type="password" aria-label="Password"><a href="#">Forgot Password?</a><button>LOGIN</button>
+<p>OR</p><button>LOGIN WITH ONE TIME PASSCODE</button><p>Login via mobile number with one time passcode.</p>
+<p>Not a member? Continue as guest</p></body></html>"""
 GUEST_PAGE = """<!doctype html><html><body><h2>Contact details</h2>
 <input type="email" aria-label="Email"><input type="text" aria-label="First name"><button>Continue</button></body></html>"""
 
 
 @needs_chrome
 @pytest.mark.parametrize(("html", "asked"), [(CODE_PAGE, True), (AUTOCOMPLETE_PAGE, True), (CARD_PAGE, False),
-                                             (GUEST_PAGE, False)])  # fmt: skip
+                                             (GUEST_PAGE, False), (LOGIN_OFFERING_OTP, False)])  # fmt: skip
 def test_a_code_prompt_is_detected(tmp_path: Path, html: str, asked: bool) -> None:
     assert bool(on_page(html, tmp_path, code_requested)) is asked
 

@@ -36,8 +36,11 @@ JS_CODE_PROMPT = r"""(() => {
                         el.getAttribute('placeholder')].join(' ');
     if (fields.some(el => /cc-number|card.?number|cardnumber/i.test(name(el)))) return '';
     const otp = fields.find(el => /one-time-code/i.test(el.getAttribute('autocomplete') || ''));
+    // A login form that only offers a one-time passcode as another way in ('LOGIN WITH ONE TIME PASSCODE', BCF) has a
+    // password field and no code was sent: not a prompt.
+    if (!otp && fields.some(el => (el.getAttribute('type') || '').toLowerCase() === 'password')) return '';
     const text = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').slice(0, 4000);
-    const asks = /one[- ]time (?:pass(?:word|code)|code)|\bOTP\b|verification code|we(?:'ve| have)? (?:just )?(?:sent|emailed|texted) (?:a|an|the|you a)\b[^.]{0,40}\bcode|enter the (?:security |verification )?code|authentication required/i;
+    const asks = /\bOTP\b|verification code|we(?:'ve| have)? (?:just )?(?:sent|emailed|texted) (?:a|an|the|you a)\b[^.]{0,40}\b(?:code|passcode|password)|enter the (?:security |verification |one[- ]time )?(?:code|passcode)|authentication required/i;
     if (!otp && !(fields.length && asks.test(text))) return '';
     const match = text.match(asks);
     return (match ? text.slice(Math.max(0, match.index - 60), match.index + 140) : 'one-time code field').trim();
