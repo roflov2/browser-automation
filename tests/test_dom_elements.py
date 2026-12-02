@@ -234,3 +234,19 @@ def test_a_chat_box_is_not_a_form_field_to_fill() -> None:
         _control(text="Add to cart", xpath="/add"),
     ]
     assert dom_actions({"controls": controls})[0].selector == "xpath=/add"
+
+
+PARKED = """<!doctype html><html><body><main><a href="#p">Game Over Socks $14.95</a></main>
+<div role="dialog" aria-modal="true" style="position:fixed;top:0;left:-3000px;width:400px;height:300px">
+  Join our mailing list <input type="email" aria-label="Email"><button>Close</button></div>
+</body></html>"""
+
+
+@needs_chrome
+def test_a_modal_parked_off_screen_is_not_the_open_dialog(tmp_path: Path) -> None:
+    async def check(page: Any) -> list[str]:
+        return [a.description for a in dom_actions(await scan_dom(page))]
+
+    descriptions = on_page(PARKED, tmp_path, check)
+    assert not any("in the open dialog" in d for d in descriptions)
+    assert descriptions.index("'Game Over Socks $14.95' link") < descriptions.index("'Close' button")

@@ -115,13 +115,19 @@ def describe(control: dict[str, Any]) -> str:
         notes.append("selected" if control.get("checked") else "not selected")
     if control.get("error"):
         notes.append(f"error: {control['error']}")
-    if control.get("in_dialog") or control.get("in_popup"):
+    if in_open_dialog(control):
         notes.append("in the open dialog")
     elif control.get("region") == "nav":
         notes.append("in the header / navigation")
     elif control.get("region") == "footer":
         notes.append("in the footer")
     return f"{text} ({', '.join(notes)})" if notes else text
+
+
+def in_open_dialog(control: dict[str, Any]) -> bool:
+    """In a dialog or popup that is on screen. A closed modal a page keeps parked off-screen (a newsletter sign-up
+    still marked as a dialog) passes the size check but is not open: it gets no dialog boost and is not called one."""
+    return bool((control.get("in_dialog") or control.get("in_popup")) and control.get("in_view", True))
 
 
 def _base_score(control: dict[str, Any], name: str, kind: str) -> int:
@@ -149,7 +155,7 @@ def _score(control: dict[str, Any]) -> int:
     """The base score, then where it is: the open dialog first, header / nav and footer last."""
     name, kind = _name(control), _kind(control)
     score = _base_score(control, name, kind)
-    if control.get("in_dialog") or control.get("in_popup"):
+    if in_open_dialog(control):
         # The open dialog comes first: its accept / close / checkout button, or its fields, before the page under it.
         score = max(score, 95) if FORWARD.search(name) or DISMISS.search(name) else score + 20
     region_penalty = {"nav": 30, "footer": 60}.get(str(control.get("region") or ""), 0)
