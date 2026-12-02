@@ -952,8 +952,10 @@ def panel_line(observed: Observation) -> str:
 def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
     """The form state, with the delivery-method line on a retail checkout that offers home delivery and collection."""
     state = form_state(observed.dom, context.get("persona") or {}, observed.url, bool(context.get("address_pending")))
-    if line := delivery_method_line(observed.dom, context.get("archetype")):
-        return line if state == NOTHING_FOUND else f"{state}\n{line}"
+    lines = [line for line in (delivery_method_line(observed.dom, context.get("archetype")),
+                               delivery_minimum_line(observed.dom, context.get("archetype"))) if line]  # fmt: skip
+    if lines:
+        return "\n".join(lines if state == NOTHING_FOUND else [state, *lines])
     return state
 
 
@@ -1232,6 +1234,20 @@ def delivery_method_line(dom: dict[str, Any], archetype: Any) -> str:
     if _checked_option(dom, delivery):
         return f"- Delivery method: '{delivery[0]}' is selected (keep it; never '{collect[0]}')"
     return f"- Delivery method: choose '{delivery[0]}' (home delivery) if it is not selected yet; never '{collect[0]}'"
+
+
+def delivery_minimum_line(dom: dict[str, Any], archetype: Any) -> str:
+    """On a retail page whose order is under the site's delivery minimum (the scan's `delivery_minimum`), the way
+    on: more of the same item, not collection (IKEA: a $6.99 hanger under a $15 minimum left only click and collect,
+    which the retail profile never picks, and the run looped on 'Show delivery options')."""
+    said = str(dom.get("delivery_minimum") or "")
+    if archetype not in RETAIL_ARCHETYPES or not said:
+        return ""
+    return (
+        f"- Delivery minimum: the page says '{said}'. Raise the quantity of the item in the bag (its '+' button or "
+        "quantity field, in the bag or on this page) until the order qualifies for home delivery; never switch to "
+        "collection"
+    )
 
 
 def collection_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:
