@@ -158,3 +158,20 @@ def test_do_step_refuses_collect_and_lets_delivery_through(monkeypatch: pytest.M
         run("Click the 'Free Click & Collect' button", monkeypatch)
     assert run("Click the 'Delivery to 2615' tab", monkeypatch) == ["Click the 'Delivery to 2615' tab"]
     assert run("Click 'Pick up at the venue'", monkeypatch, SiteArchetype.EVENT_TICKETING)
+
+
+def test_no_delivery_method_line_on_a_product_page() -> None:
+    """City Beach: the product page's 'Delivery options' / 'Click & Collect' widget drew the model away from 'Add to
+    cart'. The delivery method is a bag / checkout matter."""
+    from checkout_navigator.engine.archetype import SiteArchetype  # noqa: PLC0415
+    from checkout_navigator.engine.cdp_guard import Observation  # noqa: PLC0415
+    from checkout_navigator.engine.classifier import _form_state_text  # noqa: PLC0415
+
+    choices = [{"tag": "button", "text": "Click & Collect", "choice": True, "checked": True, "group": "Delivery"},
+               {"tag": "button", "text": "Delivery", "choice": True, "group": "Delivery"}]  # fmt: skip
+    context = {"archetype": SiteArchetype.CATALOG_RETAIL, "persona": {}}
+    product = Observation(dom={"controls": [*choices, {"tag": "button", "text": "Add to cart"}]},
+                          url="https://shop.example/p/tee")  # fmt: skip
+    cart = Observation(dom={"controls": choices}, url="https://shop.example/cart")
+    assert "Delivery method" not in _form_state_text(product, context)
+    assert "Delivery method" in _form_state_text(cart, context)
