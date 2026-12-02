@@ -23,7 +23,7 @@ DEFAULT_MODEL = "google/gemini-3.8-flash"
 DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
 DEFAULT_AZURE_TPM = 150_000  # the deployment's rate limit (tokens per minute)
 DEFAULT_AZURE_RPM = 900  # the deployment's rate limit (requests per minute)
-DEFAULT_TOGETHER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast"
+DEFAULT_TOGETHER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 LLM_TIMEOUT_MS = 90_000  # Stagehand timeouts are in milliseconds
 
 # Placeholder shopper typed into contact / passenger / guest forms. The email is a real-looking mailbox on a
