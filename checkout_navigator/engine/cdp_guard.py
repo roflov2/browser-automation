@@ -1221,6 +1221,7 @@ JS_SCAN = (
             // its xpath (main document only: a frame's xpath cannot be acted on from the page), the page chrome it
             // sits in, and its position.
             if (doc === document) control.xpath = popupXpath(proxy || el);
+            if (tag === 'a') control.href = (el.getAttribute('href') || '').slice(0, 200);
             if (proxy) control.text = text;  // the card's words: the input itself has none
             const chrome = el.closest('footer, [role="contentinfo"]') ? 'footer'
                 : el.closest('header, nav, [role="navigation"], [role="banner"], [role="menubar"]') ? 'nav' : '';

@@ -349,3 +349,18 @@ def test_a_slide_out_after_hundreds_of_buttons_keeps_its_own_buttons(tmp_path: P
     texts = on_page(SLIDE_OUT, tmp_path, check)
     assert "Continue" in texts and "Close Drawer" in texts
     assert len(texts) <= 200
+
+
+def test_in_page_tabs_in_a_priced_box_are_both_kept() -> None:
+    """Supercheap Auto: 'Click & Collect Free' and 'Delivery' are href='#' tabs in a box that shows the price; one
+    link per card dropped 'Delivery'. A product card's links to the same page are still collapsed to its title."""
+    box = {"card": "Confirm your delivery or collection method: $38.99", "card_id": "/box"}
+    tabs = [_control(tag="a", text="Click & Collect Free", href="#", xpath="/cnc", **box),
+            _control(tag="a", text="Delivery", href="#", xpath="/home", **box)]  # fmt: skip
+    card = {"card": "Ribbed Socks $9.95", "card_id": "/card"}
+    product = [_control(tag="a", text="Ribbed Socks", href="/p/socks", xpath="/title", **card),
+               _control(tag="a", text="$9.95", href="/p/socks", xpath="/price", **card)]  # fmt: skip
+    descriptions = [a.description for a in dom_actions({"controls": tabs + product})]
+    assert any(d.startswith("'Delivery' link") for d in descriptions)
+    assert any(d.startswith("'Click & Collect Free' link") for d in descriptions)
+    assert sum("Ribbed Socks" in d or "$9.95" in d for d in descriptions) == 1

@@ -206,16 +206,31 @@ def _letters(text: str) -> int:
     return sum(ch.isalpha() for ch in text)
 
 
+IN_PAGE_HREF = re.compile(r"^\s*(?:#|javascript:|$)", re.IGNORECASE)
+
+
+def _card_key(control: dict[str, Any]) -> str:
+    """The card a link belongs to and where it goes; '' for a link that is not collapsed: in no card, or an in-page
+    control (href '#', 'javascript:'), such as a Click & Collect / Delivery tab pair in a box that shows a price."""
+    card = str(control.get("card_id") or control.get("card") or "") if _kind(control) == "link" else ""
+    href = control.get("href")
+    if not card or (href is not None and IN_PAGE_HREF.match(str(href))):
+        return ""
+    return f"{card}\n{href or ''}"
+
+
 def _one_link_per_card(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """A product card's price, rating, unit-price and badge links all lead to the same product: keep its link with the
-    most letters (its title), which carries the price in its description. Buttons and fields are all kept."""
+    most letters (its title), which carries the price in its description. Only links to the same address are
+    collapsed (Supercheap Auto: 'Click & Collect Free' kept and the 'Delivery' tab beside it dropped). Buttons and
+    fields are all kept."""
     best: dict[str, dict[str, Any]] = {}
     for c in controls:
-        card = str(c.get("card_id") or c.get("card") or "") if _kind(c) == "link" else ""
-        if card and (card not in best or _letters(_name(c)) > _letters(_name(best[card]))):
-            best[card] = c
+        key = _card_key(c)
+        if key and (key not in best or _letters(_name(c)) > _letters(_name(best[key]))):
+            best[key] = c
     keep = {id(c) for c in best.values()}
-    return [c for c in controls if not (_kind(c) == "link" and c.get("card")) or id(c) in keep]
+    return [c for c in controls if not _card_key(c) or id(c) in keep]
 
 
 def dom_actions(dom: dict[str, Any], limit: int = MAX_ELEMENTS) -> list[Action]:
