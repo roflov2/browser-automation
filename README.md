@@ -154,7 +154,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Placeholder shopper | Alex Testbooking, `tester900010@yahoo.com` (a real inbox, for one-time codes), `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
 | Model | `google/gemini-3.8-flash` | `NAVIGATOR_MODEL`, `GOOGLE_GENERATIVE_AI_API_KEY` or `MODEL_API_KEY` |
 | Azure OpenAI (replaces the model) | off | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_MANAGED_IDENTITY` |
-| Together AI (replaces the model; Azure wins if both are set) | off | `TOGETHER_API_KEY`, `TOGETHER_MODEL` (default `deepseek-ai/DeepSeek-V4.1-Flash-1017-fast`) |
+| Together AI (replaces the model; Azure wins if both are set) | off | `TOGETHER_API_KEY`, `TOGETHER_MODEL` (default `deepseek-ai/DeepSeek-V4.1-Flash-1017`) |
 | Azure rate limits (paced to stay under) | 150,000 tokens/min, 900 requests/min | `AZURE_OPENAI_TPM_LIMIT`, `AZURE_OPENAI_RPM_LIMIT` (0 = no pacing) |
 | Browser | headed, `.chrome-profile/`, no proxy | `HEADLESS`, `CHROME_PATH`, `CHROME_PROFILE_DIR`, `BROWSER_PROXY_SERVER`, `BROWSER_PROXY_BYPASS` |
 | Clear the start site's data before the run | on | `CLEAR_SITE_DATA` (`0` keeps it; CLI `--keep-site-data`) |
@@ -197,7 +197,7 @@ Requirements:
 
 ```bash
 pip install -r requirements-together.txt
-export TOGETHER_API_KEY=...      # optional: TOGETHER_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1017-fast (the default)
+export TOGETHER_API_KEY=...      # optional: TOGETHER_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1017 (the default)
 python main.py --url https://shop.example.com.au
 ```
 
