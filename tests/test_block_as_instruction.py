@@ -59,3 +59,38 @@ def test_account_creation_is_refused(label: str) -> None:
 def test_guest_checkout_is_not() -> None:
     refuse_account_creation("Click 'Continue as guest'", None)
     refuse_account_creation("Click 'Checkout'", None)
+
+
+def _sign_in_page(*extra: dict[str, object]) -> object:
+    from stagehand._generated.models import Action  # noqa: PLC0415
+
+    from checkout_navigator.engine.cdp_guard import Observation  # noqa: PLC0415
+
+    field = Action(selector="xpath=//input[1]", description="'Enter mobile number or email' text field (empty)",
+                   method="fill", arguments=[])  # fmt: skip
+    button = Action(selector="xpath=//button[1]", description="'Continue' button", method="click", arguments=[])
+    controls = [{"tag": "input", "type": "email", "label": "Enter mobile number or email"}, *extra]
+    return Observation(actions=[field, button], dom={"controls": controls})
+
+
+def _decide_on(observed: object, blocked_reason: str) -> object:
+    reply = {"target_index": None, "instruction": None, "blocked_reason": blocked_reason, "reason": "sign-in page"}
+    llm, _ = fake_llm([json.dumps(reply)])
+    return asyncio.run(determine_next_step(NoStagehand(), observed, [], {"llm": llm}))
+
+
+def test_an_email_only_sign_in_is_signed_in_not_blocked() -> None:
+    decision = _decide_on(_sign_in_page(), "Sign in or create account page with no guest checkout")
+    assert decision.instruction == "Type %email% into the 'Enter mobile number or email' field"
+    assert decision.blocked_reason is None and decision.target is not None
+
+
+def test_a_password_field_keeps_it_blocked() -> None:
+    password = {"tag": "input", "type": "password", "label": "Password"}
+    decision = _decide_on(_sign_in_page(password), "Sign in required: password")
+    assert decision.blocked_reason and decision.instruction is None
+
+
+def test_a_captcha_is_still_a_block() -> None:
+    decision = _decide_on(_sign_in_page(), "CAPTCHA: verify you are human")
+    assert decision.blocked_reason and decision.instruction is None
