@@ -86,6 +86,7 @@ def _address_step(
     monkeypatch.setattr(navigator, "address_controls", fake_controls)
     monkeypatch.setattr(navigator, "scan_dom", fake_scan)
     monkeypatch.setattr(navigator, "_act", fake_act)
+    monkeypatch.setattr(navigator, "CONFIRM_APPEARS_S", 0.0)
     history: list[str] = []
     did, result = asyncio.run(
         navigator._address_step(None, Page(), 9, NavigatorConfig().context(), EntryClassification(None), follow,
@@ -106,6 +107,24 @@ def test_the_pending_suggestion_is_clicked(monkeypatch: pytest.MonkeyPatch) -> N
     assert acted[0].target.selector == "xpath=/html[1]/body[1]/ul[1]/li[1]"
     assert history == ["step 9: Click the address suggestion '1 Jeffcott Pl, Latham ACT, Australia' -> ok"]
     assert follow.street == ""  # once
+
+
+def test_after_a_suggestion_the_confirmation_is_waited_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bunnings shows 'Confirm Address' a moment after the pick: wait for it, so the next step clicks it (not the
+    model, which clicked 'Continue to checkout' and lost the address)."""
+    polls: list[str] = []
+
+    async def late_confirm(_page: Any, street: str = "", **_kwargs: Any) -> dict[str, Any]:
+        polls.append(street)
+        return {"confirm": CONFIRM if len(polls) >= 3 else None}
+
+    async def instant(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(navigator, "address_controls", late_confirm)
+    monkeypatch.setattr(navigator.asyncio, "sleep", instant)
+    asyncio.run(navigator._await_confirmation(Page(), AddressFollowUp()))
+    assert len(polls) == 3  # stopped once it showed
 
 
 def test_the_confirmation_is_clicked_twice_at_most(monkeypatch: pytest.MonkeyPatch) -> None:

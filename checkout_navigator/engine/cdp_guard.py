@@ -594,6 +594,54 @@ async def wait_out_queue(page: Any, seconds: float = 300) -> bool:
     return False
 
 
+# A bot-check interstitial ('Just a moment... We're checking your browser', 'Verification Required: slide to secure
+# your access', 'Press & hold'): a short page that stands in for the one asked for. The self-clearing kind reloads on
+# its own after a few seconds; the interactive kind needs a person. Only a short page counts: a store page that mentions
+# 'security check' in its footer is not one.
+JS_BOT_CHECK = r"""() => {
+    const t = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim();
+    if (t.length > 1500) return '';
+    const m = t.match(/just a moment|checking (?:your|the) browser|verif(?:y|ying) (?:that )?you are (?:a )?human|are you a robot|please wait while we (?:check|verify)|ddos protection|browser check|pardon (?:our|the) interruption|press (?:&|and) hold|verification required|slide (?:right )?to (?:verify|secure)|security check(?:point)?\b|access to this page has been denied/i);
+    return m ? t.slice(Math.max(0, m.index - 40), m.index + 120) : '';
+}"""
+BOT_CHECK_WAIT_S = 30.0  # a self-clearing check is gone well within this
+BOT_CHECK_OPERATOR_S = 300.0  # then, in a headed run, the operator may solve an interactive one
+
+
+async def bot_check(page: Any) -> str:
+    """The bot-check page's words, or '' when the page is not one."""
+    found = await safe_evaluate(page, f"({JS_BOT_CHECK})()", default="")
+    return found if isinstance(found, str) else ""
+
+
+async def wait_out_bot_check(page: Any, headless: bool, seconds: float = BOT_CHECK_WAIT_S,
+                             operator_seconds: float = BOT_CHECK_OPERATOR_S) -> None:  # fmt: skip
+    """Wait for a bot check to clear: `seconds` on its own, then (headed) `operator_seconds` more for the operator to
+    solve it in the browser window. Raises LoginWallBlocked if it is still there."""
+    if not (words := await bot_check(page)):
+        return
+    log.info("  Bot check (%r); waiting up to %ds for it to clear", words[:80], int(seconds))
+    if await _bot_check_cleared(page, seconds):
+        return
+    if headless:
+        raise LoginWallBlocked(f"bot check that did not clear on its own: {words[:100]}")
+    log.warning("  The bot check is still showing. Solve it in the browser window (%d s): %s",
+                int(operator_seconds), words[:100])  # fmt: skip
+    if not await _bot_check_cleared(page, operator_seconds):
+        raise LoginWallBlocked(f"bot check not solved in time: {words[:100]}")
+
+
+async def _bot_check_cleared(page: Any, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2)
+        if not await bot_check(page):
+            await settle(page, 3000)
+            log.info("  Bot check cleared")
+            return True
+    return False
+
+
 # Microsoft Entra ID (Azure AD) sign-in hosts. A corporate network or proxy can bounce the browser through one of
 # these before it reaches the site; with a valid session in the profile the bounce returns on its own.
 MICROSOFT_LOGIN_HOSTS = ("login.microsoftonline.com", "login.windows.net", "login.microsoft.com", "login.live.com")

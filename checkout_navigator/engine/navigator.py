@@ -59,6 +59,7 @@ from checkout_navigator.engine.cdp_guard import (
     scan_dom,
     settle,
     wait_for_hydration,
+    wait_out_bot_check,
     wait_out_microsoft_login,
     wait_out_queue,
 )
@@ -143,12 +144,13 @@ async def clear_microsoft_login(page: Any, hints: dict[str, Any], headless: bool
 
 
 async def _arrive(page: Any, hints: dict[str, Any], headless: bool = False) -> None:
-    """After a navigation: get past any Microsoft (Azure) sign-in, load, sit out any virtual queue, and give the SPA
-    time to hydrate."""
+    """After a navigation: get past any Microsoft (Azure) sign-in, load, sit out any virtual queue or bot check, and give
+    the SPA time to hydrate."""
     await clear_microsoft_login(page, hints, headless)
     await settle(page, int(hints.get("settle_ms") or 1500))
     if not await wait_out_queue(page, float(hints.get("queue_wait_s") or 300)):
         raise LoginWallBlocked("still in the virtual waiting room after the queue limit")
+    await wait_out_bot_check(page, headless)
     await wait_for_hydration(page, float(hints.get("hydration_wait_s") or 10))
 
 
@@ -1124,7 +1126,25 @@ async def _address_step(
         if label == "manual address link":
             context["address_manual"] = True
             history.append(f"step {step}: {MANUAL_DONE}")
+        elif label == "address suggestion" and not context.get("address_manual"):
+            await _await_confirmation(page, follow)
     return True, result
+
+
+CONFIRM_APPEARS_S = 4.0  # Bunnings shows 'Confirm Address' a moment after the suggestion is picked
+
+
+async def _await_confirmation(page: Any, follow: AddressFollowUp) -> None:
+    """After a suggestion was picked: wait briefly for the lookup's 'Confirm Address' / 'Use this address' button, so
+    the next step's follow-up clicks it. Without the wait the model was asked first and clicked 'Continue to
+    checkout', which dropped the picked address (Bunnings)."""
+    deadline = time.monotonic() + CONFIRM_APPEARS_S
+    while time.monotonic() < deadline:
+        found = await address_controls(page, "", field_xpath=_field_xpath(follow.field_selector))
+        if found.get("confirm"):
+            log.info("  Address confirmation offered: %r", str(found["confirm"].get("text") or "")[:60])
+            return
+        await asyncio.sleep(0.5)
 
 
 def chose_manual_entry(decision: NextAction | None, history_line: str) -> bool:
@@ -1222,6 +1242,11 @@ async def _before_decision(
         return False, stop
     if (code := await _code_step(page, step, context, entry, history)) is not None:
         return code
+    try:  # a bot check that came up without a navigation (a click that swapped the page in place)
+        await wait_out_bot_check(page, bool(context.get("headless")))
+    except LoginWallBlocked as blocked:
+        await snapshot(page, context, f"step-{step + 1:02d}_blocked")
+        return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
     if is_microsoft_login(url := await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
         try:
             await clear_microsoft_login(page, context.get("hints") or {}, bool(context.get("headless")))
