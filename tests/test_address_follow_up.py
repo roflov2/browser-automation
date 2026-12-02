@@ -208,3 +208,35 @@ def test_address_controls_in_a_real_page(tmp_path: Path) -> None:
     ]
     assert found["confirm"]["text"] == "Yes, use this address"
     assert texts == ["1 Jeffcott Pl, Latham ACT, Australia", "1 Jeffcott St, Wantirna", "Yes, use this address"]
+
+
+def _locality(instruction: str, rows: list[str], monkeypatch: pytest.MonkeyPatch) -> AddressFollowUp:
+    async def fake_controls(_page: Any, street: str = "", **_kwargs: Any) -> dict[str, Any]:
+        hits = [{"text": r, "xpath": f"/li[{i}]"} for i, r in enumerate(rows, 1) if street.lower() in r.lower()]
+        return {"suggestions": hits, "route": "selector"}
+
+    monkeypatch.setattr(navigator, "address_controls", fake_controls)
+    monkeypatch.setattr(navigator, "LOCALITY_WAIT_S", 0.0)
+    follow = AddressFollowUp()
+    context = {**NavigatorConfig().context(), "acted_selector": "xpath=/html[1]/body[1]/input[1]"}
+    decision = NextAction(instruction=instruction, reason="")
+    history = [f"step 4: {instruction} -> ok"]
+    asyncio.run(navigator._after_typing_locality(Page(), 4, decision, context, follow, history))
+    return follow
+
+
+def test_a_suburb_lookup_lines_up_the_testers_suburb(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Big W: %postcode% typed into 'Suburb search' lists every suburb of 2615; the tester's is picked next step."""
+    rows = ["CHARNWOOD ACT 2615", "HOLT ACT 2615", "LATHAM ACT 2615"]
+    follow = _locality("Type %postcode% into the 'Suburb search' field", rows, monkeypatch)
+    assert follow.street == "Latham" and follow.field_selector.endswith("input[1]")
+
+
+def test_a_list_without_the_suburb_falls_back_to_the_postcode(monkeypatch: pytest.MonkeyPatch) -> None:
+    follow = _locality("Type %suburb% into the 'Suburb' field", ["2615 - Canberra region"], monkeypatch)
+    assert follow.street == "2615"
+
+
+def test_other_typing_and_plain_fields_line_up_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _locality("Type %email% into the 'Email' field", ["LATHAM ACT 2615"], monkeypatch).street == ""
+    assert _locality("Type %postcode% into the 'Postcode' field", [], monkeypatch).street == ""
