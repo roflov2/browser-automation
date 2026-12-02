@@ -454,7 +454,7 @@ SUBMIT_TEXT = re.compile(r"\b(?:search|find|continue|next|submit|go)\b", re.IGNO
 # Inputs that are not part of the form being filled in (site search, newsletter, codes), or must never be typed.
 NOT_FORM_FIELD = re.compile(
     r"search|newsletter|subscribe|promo|coupon|voucher|gift\s*card|discount|referral|card\s*number|cvv|cvc|expir"
-    r"|security\s*code|quantity|\bqty\b",
+    r"|security\s*code|quantity|\bqty\b|\bchat\b|ask\s+(?:me|us)|question|feedback",
     re.IGNORECASE,
 )
 # Disabled buttons that say nothing about a form: carousel and scroller arrows.
@@ -603,6 +603,7 @@ def form_gaps(controls: Sequence[dict[str, Any]]) -> FormGaps:
     empty_required = [
         c for c in controls
         if c.get("required") and not c.get("disabled")
+        and not NOT_FORM_FIELD.search(f"{c.get('label') or ''} {c.get('text') or ''}")  # a chat box, a coupon code
         and ((_is_choice(c) and not c.get("checked"))
              or (not _is_choice(c) and (c.get("tag") in FIELD_TAGS or c.get("role") == "combobox")
                  and not str(c.get("value") or "").strip()))
