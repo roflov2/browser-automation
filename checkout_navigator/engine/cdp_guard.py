@@ -1115,7 +1115,7 @@ JS_SCAN = (
         }
         return invalid ? 'invalid' : '';
     };
-    const sel = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
+    const sel = 'button, a[href], a:not([href])[class*="btn" i], a:not([href])[class*="button" i], a:not([href])[onclick], a:not([href])[tabindex], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
         + '[role="checkbox"], [role="combobox"], input:not([type="hidden"]), select, textarea';
     // Auto-rotating carousels change the page on their own; their controls, headings and text are kept out of the
     // stagnation hash (in_carousel, headings_stable, text_len_stable). CAROUSEL and inCarousel: JS_CAROUSEL.
@@ -1182,6 +1182,8 @@ JS_SCAN = (
     };
     try { walkShadows(document); } catch (e) {}
     out.shadow_controls = shadowControls;
+    // Anchors with no href count when they are buttons in all but markup ('<a class="btn" id="kleber-use-suggestion">Yes,
+    // use this address</a>' in David Jones' Australia Post popup): a btn / button class, an onclick or a tabindex.
     // Which visible controls to describe, at most 200. A page with more (a marketplace product page under hundreds of
     // recommendation links) keeps its buttons and fields first, up to 120, and fills the rest with links, so the
     // product's own buy box is not cut off by the carousels before it. Page order is kept.
@@ -1716,7 +1718,7 @@ JS_ADDRESS_CONTROLS = r"""((street, confirmPattern, fieldXpath, manualPattern) =
     const suggestions = rows.slice(0, 5).map(el => ({ text: clean(el.innerText).slice(0, 80), xpath: xpathOf(el) }));
 
     const CONFIRM = new RegExp(confirmPattern, 'i'), MANUAL = new RegExp(manualPattern, 'i');
-    const buttons = Array.from(document.querySelectorAll('button, [role="button"], a[href], a[role="link"], [role="link"], '
+    const buttons = Array.from(document.querySelectorAll('button, [role="button"], a[href], a:not([href])[class*="btn" i], a:not([href])[class*="button" i], a:not([href])[onclick], a:not([href])[tabindex], a[role="link"], [role="link"], '
         + 'input[type="submit"], input[type="button"]')).filter(el => vis(el) && !el.disabled);
     const name = el => clean(el.innerText || el.value || el.getAttribute('aria-label'));
     const button = buttons.find(el => CONFIRM.test(name(el)));
@@ -1995,9 +1997,9 @@ JS_CLICK_TARGET = (
     try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
     catch (e) { return null; }
     if (!el || el.nodeType !== 1) return null;
-    const CONTROL = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="radio"], [role="option"], '
+    const CONTROL = 'button, a[href], a:not([href])[class*="btn" i], a:not([href])[class*="button" i], a:not([href])[onclick], a:not([href])[tabindex], [role="button"], [role="link"], [role="tab"], [role="radio"], [role="option"], '
         + '[role="checkbox"], [role="menuitem"], input, select, textarea, label, summary';
-    const BUTTON = 'button, a[href], [role="button"], input[type="submit"], input[type="button"]';
+    const BUTTON = 'button, a[href], a:not([href])[class*="btn" i], a:not([href])[class*="button" i], a:not([href])[onclick], a:not([href])[tabindex], [role="button"], input[type="submit"], input[type="button"]';
     const nameOf = c => norm(c.innerText || c.value || '') || norm(c.getAttribute('aria-label'));
     const named = c => { const n = nameOf(c); return wanted.some(l => n === l || (n.startsWith(l) && n.length - l.length <= 30)); };
     const shown = c => { const r = c.getBoundingClientRect(), s = getComputedStyle(c);
