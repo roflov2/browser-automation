@@ -953,7 +953,8 @@ def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
     """The form state, with the delivery-method line on a retail checkout that offers home delivery and collection."""
     state = form_state(observed.dom, context.get("persona") or {}, observed.url, bool(context.get("address_pending")))
     lines = [line for line in (delivery_method_line(observed.dom, context.get("archetype")),
-                               delivery_minimum_line(observed.dom, context.get("archetype"))) if line]  # fmt: skip
+                               delivery_minimum_line(observed.dom, context.get("archetype")),
+                               location_way_line(observed.dom)) if line]  # fmt: skip
     if lines:
         return "\n".join(lines if state == NOTHING_FOUND else [state, *lines])
     return state
@@ -1249,6 +1250,32 @@ def delivery_minimum_line(dom: dict[str, Any], archetype: Any) -> str:
         "collection"
     )
 
+
+# A page message asking for a postcode / location, and the control that opens the place to give it.
+ASKS_LOCATION = re.compile(r"post\s*code|suburb|your\s+location|delivery\s+location|delivery\s+address", re.IGNORECASE)
+LOCATION_FIELD = re.compile(r"post\s*code|suburb|location", re.IGNORECASE)
+OPENS_LOCATION = re.compile(
+    r"^(?:change|set|enter|add|update|edit)\s+(?:your\s+|my\s+|the\s+)?(?:delivery\s+)?(?:location|postcode|suburb)\b"
+    r"|^deliver(?:y)?\s+to\b|^check\s+(?:postcode|stock|delivery)",
+    re.IGNORECASE,
+)
+
+
+def location_way_line(dom: dict[str, Any]) -> str:
+    """When the page asks for a postcode or location and shows no field for it, the control that opens one
+    (Priceline's cart: 'Please enter your postcode to check stock availability', reached by 'Change location'; the
+    model scrolled for a postcode field for 20 steps). '' otherwise."""
+    if not any(ASKS_LOCATION.search(str(m)) for m in dom.get("page_errors") or []):
+        return ""
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    fields = [c for c in controls if c.get("tag") in ("input", "select", "textarea")]
+    if any(LOCATION_FIELD.search(str(c.get("label") or "")) for c in fields):
+        return ""
+    opener = next((c for c in controls if c.get("tag") not in ("input", "select", "textarea")
+                   and OPENS_LOCATION.search(_control_name(c))), None)  # fmt: skip
+    if opener is None:
+        return ""
+    return f"- Location: the page asks for it and shows no field; click '{_control_name(opener)}' to open one"
 
 def collection_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:
     """The refusal for a step that chooses click and collect, store pickup or a collection point on a retail order;

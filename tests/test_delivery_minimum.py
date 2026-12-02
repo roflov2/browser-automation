@@ -33,3 +33,18 @@ def test_the_retail_line_says_raise_the_quantity() -> None:
     assert "Raise the quantity" in line and "never switch to collection" in line
     assert delivery_minimum_line(dom, SiteArchetype.DATE_BOOKING) == ""
     assert delivery_minimum_line({}, SiteArchetype.CATALOG_RETAIL) == ""
+
+
+def test_a_location_prompt_with_no_field_names_the_control_that_opens_one() -> None:
+    """Priceline: 'Please enter your postcode to check stock availability' with only 'Change location' on the page."""
+    from checkout_navigator.engine.classifier import location_way_line  # noqa: PLC0415
+
+    dom: dict[str, Any] = {
+        "page_errors": ["Please enter your postcode to check stock availability"],
+        "controls": [{"tag": "a", "text": "Continue Shopping"}, {"tag": "a", "text": "Change location"},
+                     {"tag": "button", "text": "Checkout", "disabled": True}],
+    }  # fmt: skip
+    assert "click 'Change location'" in location_way_line(dom)
+    with_field = {**dom, "controls": [*dom["controls"], {"tag": "input", "label": "Postcode"}]}
+    assert location_way_line(with_field) == ""
+    assert location_way_line({**dom, "page_errors": ["Something went wrong"]}) == ""
