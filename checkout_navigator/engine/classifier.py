@@ -1242,8 +1242,10 @@ def _delivery_unavailable(dom: dict[str, Any]) -> str:
             and (control.get("disabled") or control.get("unavailable") or UNAVAILABLE_WORDING.search(text))
         ):
             shut.append(name)
-    delivery, _ = delivery_options(dom)
-    return shut[0] if shut and not [d for d in delivery if d not in shut] else ""
+    # Only beside an open collection choice: a checkout's greyed-out step tab ('2. DELIVERY OPTIONS', not reached yet,
+    # Sephora) is not a delivery method the bag cannot have.
+    delivery, collect = delivery_options(dom)
+    return shut[0] if shut and collect and not [d for d in delivery if d not in shut] else ""
 
 
 def delivery_method_line(dom: dict[str, Any], archetype: Any) -> str:
