@@ -1271,6 +1271,13 @@ JS_SCAN = (
         }
     }
     out.page_errors = pageErrors.slice(0, 4);
+    // A delivery minimum the order is under (IKEA: 'Shop for $15 or more to qualify for delivery. Spend $8.01 more to
+    // qualify for delivery'): only collection is open until it is met. Not a free-delivery nudge ('Spend $87 more to
+    // get FREE standard delivery'), which delivery does not need.
+    const DELIVERY_MIN = /(?:spend|add|shop for)\s+(?:another\s+)?\$\s?[\d,.]+(?:\s+or)?\s+more\s+to\s+(?:qualify\s+for|be\s+eligible\s+for|unlock|get)\s+(?!free)(?:home\s+|standard\s+)?delivery\b|minimum\s+(?:order|spend)\s+(?:of\s+)?\$\s?[\d,.]+\s+(?:is\s+required\s+)?(?:for|to\s+qualify\s+for)\s+(?!free)(?:home\s+)?delivery\b/i;
+    const bodyText = clean(document.body ? document.body.innerText : '').slice(0, 30000);
+    const minimum = bodyText.match(DELIVERY_MIN);
+    if (minimum) out.delivery_minimum = minimum[0];
     const overlaySel = '[role="dialog"], [aria-modal="true"], [class*="popup" i], [class*="modal" i], '
         + '[class*="newsletter" i], [id*="klaviyo" i], [class*="cookie" i], [id*="cookie" i], [id*="consent" i], '
         + '[class*="consent" i], [class*="age-gate" i], [id*="onetrust" i]';
