@@ -250,3 +250,22 @@ def test_a_modal_parked_off_screen_is_not_the_open_dialog(tmp_path: Path) -> Non
     descriptions = on_page(PARKED, tmp_path, check)
     assert not any("in the open dialog" in d for d in descriptions)
     assert descriptions.index("'Game Over Socks $14.95' link") < descriptions.index("'Close' button")
+
+
+SHADOW = """<!doctype html><html><body><main><h1>Search results</h1><search-results></search-results></main>
+<script>
+customElements.define('search-results', class extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({ mode: 'open' });
+    root.innerHTML = Array.from({ length: 8 }, (_, i) => `<a href="#p${i}">Socks ${i} $9.95</a>`).join(' ');
+  }
+});
+</script></body></html>"""
+
+
+@needs_chrome
+def test_controls_in_shadow_dom_are_counted(tmp_path: Path) -> None:
+    async def check(page: Any) -> int:
+        return int((await scan_dom(page)).get("shadow_controls") or 0)
+
+    assert on_page(SHADOW, tmp_path, check) == 8

@@ -1067,6 +1067,20 @@ JS_SCAN = (
         const label = letters(name) ? `${name.slice(0, 60)}${price && !name.includes(price) ? ' ' + price : ''}` : price;
         return { label, xpath: popupXpath(card) };
     };
+    // Controls inside open shadow roots (a search app's results drawn by a web component): querySelectorAll does not
+    // reach them and their xpath cannot be acted on, so they are only counted; dom_elements asks observe() instead
+    // when a page has enough of them.
+    let shadowControls = 0;
+    const walkShadows = root => {
+        for (const host of root.querySelectorAll('*')) {
+            if (!host.shadowRoot) continue;
+            for (const el of host.shadowRoot.querySelectorAll(sel)) if (vis(el)) shadowControls++;
+            walkShadows(host.shadowRoot);
+            if (shadowControls >= 50) return;
+        }
+    };
+    try { walkShadows(document); } catch (e) {}
+    out.shadow_controls = shadowControls;
     // Which visible controls to describe, at most 200. A page with more (a marketplace product page under hundreds of
     // recommendation links) keeps its buttons and fields first, up to 120, and fills the rest with links, so the
     // product's own buy box is not cut off by the carousels before it. Page order is kept.
@@ -1239,6 +1253,9 @@ OBSERVE_INSTRUCTION = (
 
 
 DESCRIBE_LIMIT = 15  # observed elements shown to the model (and checked for clickability)
+# Visible controls in open shadow roots that make a step ask observe(), which reads the accessibility tree and so sees
+# them, instead of building the list from the scan, which cannot act on them.
+SHADOW_CONTROLS_FOR_OBSERVE = 5
 
 
 @dataclass
@@ -1309,11 +1326,14 @@ async def cdp_observe(
     an observe that fails outright leaves `actions` empty."""
     options.setdefault("timeout", 90_000)
     dom = await scan_dom(page) if from_dom else None
-    actions: list[Any] = dom_actions(dom) if dom else []
+    shadow = int((dom or {}).get("shadow_controls") or 0)
+    actions: list[Any] = dom_actions(dom) if dom and shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
     if from_dom and actions:
         log.debug("  elements from the DOM scan: %d (no observe call)", len(actions))
     else:
-        if from_dom:
+        if from_dom and shadow >= SHADOW_CONTROLS_FOR_OBSERVE:
+            log.info("  %d controls are in shadow DOM, which the scan cannot act on; asking observe()", shadow)
+        elif from_dom:
             log.info("  the DOM scan offers no usable element; asking observe()")
         try:
             result = await with_frame_retry(lambda: stagehand.observe(instruction, **options), "observe")
