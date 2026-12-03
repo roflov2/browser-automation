@@ -1370,7 +1370,10 @@ JS_SCAN = (
         {
             const tag = el.tagName.toLowerCase();
             const text = clean(proxy ? proxy.innerText : (el.innerText || el.value || '')).slice(0, 100);
-            const control = { tag, role: el.getAttribute('role') || '', type: el.getAttribute('type') || '',
+            // An input's type as the browser treats it: Priceline's type="name" is a text field (the attribute
+            // made the listing call First name and Last name buttons, and the model clicked them to no effect).
+            const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : (el.getAttribute('type') || '');
+            const control = { tag, role: el.getAttribute('role') || '', type,
                 text: tag === 'input' || tag === 'textarea' ? '' : text, label: labelOf(el, doc),
                 value: tag === 'input' || tag === 'select' || tag === 'textarea' ? clean(String(el.value || '')).slice(0, 60) : '',
                 checked: isChecked(el),
