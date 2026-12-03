@@ -46,3 +46,18 @@ def test_a_native_radio_is_read_by_its_own_state_not_its_aria(tmp_path: Path) ->
     found = dict(on_page(STALE_ARIA, tmp_path, check))
     assert found["m | Standard Delivery"] is False and found["m | Fast Delivery"] is False
     assert found["Express"] is True  # a custom radio has only its aria state
+
+
+@needs_chrome
+def test_an_input_with_an_unknown_type_is_a_text_field(tmp_path: Path) -> None:
+    """Priceline's First name is <input type="name">: the browser makes it a text field, and so must the listing."""
+    from checkout_navigator.engine.cdp_guard import scan_dom  # noqa: PLC0415
+    from checkout_navigator.engine.dom_elements import dom_actions  # noqa: PLC0415
+
+    html = """<!doctype html><html><body><form><label>First name <input type="name" name="firstName"></label>
+    <label>Phone <input type="text" name="mobile"></label></form></body></html>"""
+
+    async def check(page: Any) -> Any:
+        return [a.method for a in dom_actions(await scan_dom(page))]
+
+    assert on_page(html, tmp_path, check) == ["fill", "fill"]
