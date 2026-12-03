@@ -30,6 +30,7 @@ from checkout_navigator.engine.cdp_guard import (
     safe_evaluate,
     with_frame_retry,
 )
+from checkout_navigator.engine.dom_elements import ADDED_BUTTON, added_to_cart, is_cart_way
 
 log = logging.getLogger(__name__)
 
@@ -1395,6 +1396,23 @@ def collection_refusal(instruction: str, target: Any, dom: dict[str, Any], arche
         f"home delivery only: '{picked}' is click and collect / store pickup. Choose {choose} instead (Delivery, "
         "Home delivery, Ship to my address, Standard delivery) and never pick a store"
     )
+
+
+def repeat_add_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:
+    """The refusal for pressing add to cart again on a retail order once the page says the item is in (a bag panel's
+    'Added to your Bag', a mini-bag's "It's in the bag"): one run added the same item 25 times. None off retail, before
+    the add, and for any other step."""
+    if archetype not in RETAIL_ARCHETYPES or not (evidence := added_to_cart(dom)):
+        return None
+    labels = QUOTED_LABEL.findall(instruction or "")
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    own = OWN_NAME.match(target_text)
+    named = labels[0] if labels else (own.group("name") if own else target_text or instruction or "")
+    if not CLICK_VERB.search(instruction or "") or not ADD_TO_CART.search(named) or ADDED_BUTTON.search(named):
+        return None
+    ways = [_control_name(c) for c in dom.get("controls") or [] if isinstance(c, dict) and is_cart_way(c)]
+    way = " / ".join(f"'{w}'" for w in list(dict.fromkeys(ways))[:2]) or "the cart / bag link in the header"
+    return f"the item is already in the bag (the page says '{_shown(evidence, 60)}'): click {way} instead of adding it again"
 
 
 # A step that takes the item out of the bag ('Click the Remove button for ...', 'Delete item').

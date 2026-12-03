@@ -25,7 +25,8 @@ TEXT_INPUT_TYPES = frozenset({"", "text", "email", "tel", "search", "number", "p
 # Buttons that move a purchase forward. The payment brake still stands behind every one of them.
 FORWARD = re.compile(
     r"add\s+to\s+(?:cart|bag|basket|trolley)|\bcheck\s*out\b|checkout|continue|proceed|\bnext\b|guest|buy\s+now"
-    r"|view\s+(?:cart|bag|basket|trolley)|review\s+(?:cart|bag)|go\s+to\s+(?:cart|bag|checkout)|\bsave\b|confirm"
+    r"|view\s+(?:your\s+|my\s+)?(?:cart|bag|basket|trolley)|review\s+(?:your\s+)?(?:cart|bag)"
+    r"|go\s+to\s+(?:your\s+|my\s+)?(?:cart|bag|basket|checkout)|\bsave\b|confirm"
     r"|\bsubmit\b|\bsearch\b|\bselect\b|\bchoose\b|\bshop\s+now\b",
     re.IGNORECASE,
 )
@@ -38,6 +39,24 @@ FULL_CART = re.compile(
 # The page says an item went in ('✓ 1 Added to bag'): the header cart is then the way on even when its own label still
 # reads '0 items currently in your cart' (a badge showed 3; the label never updated).
 ADDED_TO_CART = re.compile(r"\badded\s+to\s+(?:your\s+)?(?:cart|bag|basket|trolley)\b", re.IGNORECASE)
+# The page says the item is in: a bag panel's 'Added to your Bag', a mini-bag's "It's in the bag", or a message under a
+# greyed-out add button ('You already have the maximum quantity of this item in your bag'). The scan reads it from the
+# page's text (`added_to_cart`); a former add button that now reads 'Added' ('✓ ADDED') says the same.
+ADDED_STATE = re.compile(
+    r"\badded\s+to\s+(?:your\s+|my\s+|the\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)\b"
+    r"|\bit'?s\s+in\s+(?:the|your)\s+(?:bag|cart|basket|trolley)\b|\b(?:items?\s+)?successfully\s+added\b"
+    r"|\bmaximum\s+quantity\b.{0,40}?\bin\s+your\s+(?:bag|cart|basket|trolley)\b",
+    re.IGNORECASE,
+)
+ADDED_BUTTON = re.compile(r"^\W*added\b", re.IGNORECASE)
+# The way from an added item to the bag: 'View your Bag', 'VIEW BAG', 'Checkout', 'Proceed to Checkout', 'Go to cart'.
+CART_WAY = re.compile(
+    r"^\W*(?:view\s+(?:your\s+|my\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)"
+    r"|(?:proceed\s+to\s+|go\s+to\s+|continue\s+to\s+)?(?:secure\s+)?check\s?out"
+    r"|go\s+to\s+(?:your\s+|my\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)|review\s+(?:your\s+)?(?:cart|bag|basket))\b",
+    re.IGNORECASE,
+)
+CART_WAY_SCORE = 120  # above the open dialog: once the item is in, the bag is the way on, wherever its button sits
 CART_NAME = re.compile(r"\b(?:cart|bag|basket|trolley)\b", re.IGNORECASE)
 ADD_TO = re.compile(r"\badd(?:ed)?\s+to\b", re.IGNORECASE)
 DISMISS = re.compile(r"accept|agree|allow|got\s+it|\bok\b|close|dismiss|no\s+thanks|not\s+now|maybe\s+later|reject",
@@ -152,6 +171,37 @@ def in_open_dialog(control: dict[str, Any]) -> bool:
     return bool((control.get("in_dialog") or control.get("in_popup")) and control.get("in_view", True))
 
 
+def added_to_cart(dom: dict[str, Any]) -> str:
+    """What says the item went into the cart ('Added to your Bag', '✓ ADDED'), '' if nothing does."""
+    texts = [str(dom.get("added_to_cart") or ""), *(str(e) for e in dom.get("page_errors") or []),
+             str(dom.get("overlay_text") or "")]  # fmt: skip
+    for text in texts:
+        if found := ADDED_STATE.search(text):
+            return found.group(0)
+    for control in dom.get("controls") or []:
+        name = _name(control) if isinstance(control, dict) else ""
+        if ADDED_BUTTON.search(name) or ADDED_TO_CART.search(name):
+            return name.strip()[:60]
+    return ""
+
+
+def is_cart_way(control: dict[str, Any]) -> bool:
+    """A usable control that leads from an added item to the bag or checkout."""
+    name = " ".join(_name(control).split())
+    return bool(CART_WAY.search(name)) and not ADD_TO.search(name) and not control.get("disabled")
+
+
+def cart_fallback_href(dom: dict[str, Any]) -> str | None:
+    """Once the item is in and the page lists no way to the bag (only 'maximum quantity ... in your bag' under a
+    greyed-out add button), the address of the page's cart link (the scan's `cart_href`). None otherwise."""
+    if not added_to_cart(dom) or not dom.get("cart_href"):
+        return None
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    if any(is_cart_way(c) and usable(c) for c in controls):
+        return None
+    return str(dom["cart_href"])
+
+
 def _base_score(control: dict[str, Any], name: str, kind: str) -> int:
     """What the control is: a side field or way back (20) ... an empty required field (92)."""
     if SIDE_FIELD.search(name) or BACKWARD.search(name):
@@ -180,6 +230,8 @@ CROSS_SELL_PENALTY = 50  # a recommended product's size or add button, below the
 def _score(control: dict[str, Any]) -> int:
     """The base score, then where it is: the open dialog first, header / nav and footer last."""
     name, kind = _name(control), _kind(control)
+    if control.get("cart_way"):
+        return CART_WAY_SCORE + (3 if control.get("in_view") else 0)
     score = _base_score(control, name, kind)
     if in_open_dialog(control):
         # The open dialog comes first: its accept / close / checkout button, or its fields, before the page under it.
@@ -278,6 +330,8 @@ def dom_actions(dom: dict[str, Any], limit: int = MAX_ELEMENTS) -> list[Action]:
     """The scan's controls as ranked observe()-style actions, at most `limit`, one per xpath."""
     controls = [c for c in dom.get("controls") or [] if isinstance(c, dict) and usable(c)]
     controls = _mark_cart_after_add(_page_copy_first(_one_link_per_card(_mark_facets(controls))))
+    if added_to_cart(dom):
+        controls = [{**c, "cart_way": True} if is_cart_way(c) else c for c in controls]
     ranked = sorted(enumerate(controls), key=lambda ic: (-_score(ic[1]), int(ic[1].get("y") or 0), ic[0]))
     seen: set[str] = set()
     actions = []

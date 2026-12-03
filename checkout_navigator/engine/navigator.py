@@ -74,6 +74,7 @@ from checkout_navigator.engine.classifier import (
     NO_TYPED_TEXT,
     PLACEHOLDER,
     QUOTED_LABEL,
+    RETAIL_ARCHETYPES,
     SEPARATORS,
     TYPE_VERB,
     NextAction,
@@ -89,12 +90,14 @@ from checkout_navigator.engine.classifier import (
     persona_variables,
     popup_kind,
     removal_refusal,
+    repeat_add_refusal,
     target_matches_instruction,
     typed_field,
     typed_text,
     unknown_placeholder_message,
     unknown_placeholders,
 )
+from checkout_navigator.engine.dom_elements import added_to_cart, cart_fallback_href
 from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import StageTracker, is_aside, page_stage
 from checkout_navigator.engine.verification import code_requested, remembered, wait_for_code
@@ -619,8 +622,10 @@ async def do_step(
     refuse_account_creation(instruction, decision.target)
     dom = observed.dom if observed is not None else {}
     archetype = context.get("archetype")
-    if refusal := collection_refusal(instruction, decision.target, dom, archetype) or removal_refusal(
-        instruction, decision.target, dom, archetype
+    if refusal := (
+        collection_refusal(instruction, decision.target, dom, archetype)
+        or removal_refusal(instruction, decision.target, dom, archetype)
+        or repeat_add_refusal(instruction, decision.target, dom, archetype)
     ):
         raise SelfExplainedRefusal(refusal)
     persona: dict[str, str] = context.get("persona") or {}
@@ -1431,6 +1436,31 @@ async def _back_to_product(
     return True
 
 
+TO_CART_AFTER_ADD = (
+    "the page says the item is in the bag ('{said}') and shows no way to it: opened the cart page ({href}). Go on to "
+    "checkout from there; do not add the item again"
+)
+
+
+async def _to_cart_after_add(
+    page: Any, step: int, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> bool:
+    """On a retail order, once the page says the item is in and lists no way to the bag (a greyed-out add button over
+    'You already have the maximum quantity of this item in your bag'; the run opened quick views for 24 steps), open
+    the page's cart link by its address, once per page. True if it did (this step's action)."""
+    if context.get("archetype") not in RETAIL_ARCHETYPES:
+        return False
+    dom = await scan_dom(page)
+    url = await _url(page)
+    if (href := cart_fallback_href(dom)) is None or href == url or not follow.allow("cart_after_add", url):
+        return False
+    log.info("Step %d: the item is in the bag and the page shows no way to it; opening %s", step + 1, href)
+    await page.goto(href)
+    await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
+    history.append(f"step {step}: {TO_CART_AFTER_ADD.format(said=added_to_cart(dom)[:60], href=href)}")
+    return True
+
+
 BACK_TO_CHECKOUT = (
     "the last click left the checkout for '{heading}', a terms / privacy / help page that does not move the order on: "
     "went back to the checkout. Never click Terms & Conditions, Privacy or help links; press the step's own button"
@@ -1493,6 +1523,8 @@ async def _before_decision(
             return False, browser_closed(step, gone, url, history, entry)
     try:
         if await _back_to_product(page, step, context, follow, history):
+            return True, None
+        if await _to_cart_after_add(page, step, context, follow, history):
             return True, None
         if await _back_to_checkout(page, step, context, follow, history):
             return True, None

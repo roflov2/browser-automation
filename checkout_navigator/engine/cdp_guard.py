@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 from stagehand import LLMGenerateCallback, Stagehand, local_browser
 
 from checkout_navigator.config import SITE_HINTS_PATH, NavigatorConfig
-from checkout_navigator.engine.dom_elements import dom_actions
+from checkout_navigator.engine.dom_elements import MAX_ELEMENTS, dom_actions
 
 log = logging.getLogger(__name__)
 
@@ -1578,6 +1578,16 @@ JS_SCAN = (
         if (name) logos.add(name.slice(0, 80));
     }
     if (logos.size) out.payment_logos = [...logos];
+    // The item went in (dom_elements.ADDED_STATE): a bag panel with no dialog role, a header mini-bag, or the message
+    // under a greyed-out add button. And the page's cart link, for when no bag control is listed.
+    const ADDED = /\badded\s+to\s+(?:your\s+|my\s+|the\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)\b|\bit'?s\s+in\s+(?:the|your)\s+(?:bag|cart|basket|trolley)\b|\b(?:items?\s+)?successfully\s+added\b|\bmaximum\s+quantity\b.{0,40}?\bin\s+your\s+(?:bag|cart|basket|trolley)\b/i;
+    const added = clean(document.body ? document.body.innerText : '').slice(0, 30000).match(ADDED);
+    if (added) out.added_to_cart = added[0];
+    for (const a of document.querySelectorAll('a[href]')) {
+        let path = '';
+        try { path = new URL(a.href, location.href).pathname; } catch (e) { continue; }
+        if (/(?:^|\/)(?:shopping[-_]?)?(?:cart|bag|basket|trolley)(?:\/|\.\w+)?$/i.test(path)) { out.cart_href = a.href; break; }
+    }
     const bodyText = clean(document.body ? document.body.innerText : '').slice(0, 30000);
     const minimum = bodyText.match(DELIVERY_MIN);
     if (minimum) out.delivery_minimum = minimum[0];
@@ -1784,7 +1794,7 @@ async def cdp_observe(
     options.setdefault("timeout", 90_000)
     dom = await scan_dom(page) if from_dom else None
     shadow = int((dom or {}).get("shadow_controls") or 0)
-    actions: list[Any] = dom_actions(dom) if dom and shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
+    actions: list[Any] = dom_actions(dom, DOM_CANDIDATES) if dom and shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
     if dom and dom.get("opaque_frame") and len(actions) < FEW_ELEMENTS_BESIDE_A_FRAME:
         log.info("  a large frame the scan cannot read fills the page (%d other elements); asking observe()",
                  len(actions))  # fmt: skip
@@ -1792,10 +1802,11 @@ async def cdp_observe(
     if from_dom and actions and dom and dom.get("frame_popup"):
         if await _dismiss_frame_popup(page):
             dom = await scan_dom(page)
-            actions = dom_actions(dom) if shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
+            actions = dom_actions(dom, DOM_CANDIDATES) if shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
         elif await _first_ask_on(page):
             actions = [*(await _frame_popup_close(stagehand, options)), *actions]
-    if from_dom and actions:
+    from_scan = bool(from_dom and actions)
+    if from_scan:
         log.debug("  elements from the DOM scan: %d (no observe call)", len(actions))
     else:
         if from_dom and shadow >= SHADOW_CONTROLS_FOR_OBSERVE:
@@ -1820,7 +1831,8 @@ async def cdp_observe(
         len(actions), len(dom.get("controls") or []), dom.get("a11y_hidden_count"), dom.get("dialogs"),
         dom.get("overlay"),
     )  # fmt: skip
-    unavailable, blocked, twins = await actions_checked(page, actions, limit)
+    actions, unavailable, blocked, twins = await _checked_list(page, actions, limit, from_scan)
+    limit = max(len(actions), DESCRIBE_LIMIT) if from_scan else limit
     if blocked:
         log.debug("  not clickable: %s", "; ".join(
             f"[{i}] {_short_description(actions[i])!r} {r}" for i, r in sorted(blocked.items()) if i < len(actions)
@@ -1833,6 +1845,44 @@ async def cdp_observe(
                            describe_limit=limit)  # fmt: skip
     log.debug("  observed elements:\n%s", observed.describe())  # the only record of what the model was offered
     return observed
+
+
+MAX_FLAGGED = 5  # NOT CLICKABLE entries kept in a DOM-built list: covered or off-screen cards took 20 of 40 places
+DOM_CANDIDATES = 2 * MAX_ELEMENTS  # ranked controls checked for clickability before the list is cut to MAX_ELEMENTS
+
+
+def cap_flagged(
+    actions: list[Any], unavailable: dict[int, str], blocked: dict[int, str], twins: dict[int, str],
+    limit: int = MAX_ELEMENTS, max_flagged: int = MAX_FLAGGED,
+) -> tuple[list[Any], dict[int, str], dict[int, str], dict[int, str]]:
+    """The first `limit` actions in rank order, keeping at most `max_flagged` of those that cannot be clicked, with the
+    unavailable / blocked / twin maps re-indexed to the kept list."""
+    kept: list[int] = []
+    flagged = 0
+    for index in range(len(actions)):
+        if len(kept) >= limit:
+            break
+        if index in blocked:
+            if flagged >= max_flagged:
+                continue
+            flagged += 1
+        kept.append(index)
+    where = {old: new for new, old in enumerate(kept)}
+
+    def remap(found: dict[int, str]) -> dict[int, str]:
+        return {where[i]: v for i, v in found.items() if i in where}
+
+    return [actions[i] for i in kept], remap(unavailable), remap(blocked), remap(twins)
+
+
+async def _checked_list(
+    page: Any, actions: list[Any], limit: int, from_scan: bool
+) -> tuple[list[Any], dict[int, str], dict[int, str], dict[int, str]]:
+    """The actions with their clickable checks; a list built from the scan is cut to MAX_ELEMENTS (cap_flagged)."""
+    unavailable, blocked, twins = await actions_checked(page, actions, limit)
+    if from_scan:
+        return cap_flagged(actions, unavailable, blocked, twins)
+    return actions, unavailable, blocked, twins
 
 
 def _short_description(action: Any, limit: int = 50) -> str:
