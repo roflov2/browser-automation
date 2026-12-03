@@ -1175,8 +1175,28 @@ JS_SCAN = (
         }
         return invalid ? 'invalid' : '';
     };
+    // A text-less <a> with no href in a payment block (a checkout's logo tile, its click handler bound by a framework).
     const sel = 'button, a[href], a:not([href])[class*="btn" i], a:not([href])[class*="button" i], a:not([href])[onclick], a:not([href])[tabindex], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
+        + '[class*="payment" i] a:not([href]), '
         + '[role="checkbox"], [role="combobox"], input:not([type="hidden"]), select, textarea';
+    // A logo's name: its alt, and the words its alt leaves out from its file name and from the BEM modifier classes
+    // around it ('Pay Now' on PayPalBrainTree-logo.svg in .payment-option--paypalbraintree reads
+    // 'Pay Now (PayPalBrainTree, paypalbraintree)'). '' for no image.
+    const LOGO_NOISE = /^(?:logo|logos|icon|image|img|payment|checkout|default|svg|png|jpg|webp|aunz|\d+)$/i;
+    const logoName = img => {
+        if (!img) return '';
+        const alt = clean(img.getAttribute('alt') || '');
+        const squash = t => t.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const have = new Set([squash(alt)]);
+        const extras = [];
+        const add = word => { const w = clean(word); if (w && !LOGO_NOISE.test(w) && !have.has(squash(w))) { have.add(squash(w)); extras.push(w); } };
+        const file = (img.getAttribute('src') || '').split(/[?#]/)[0].split('/').pop().replace(/\.[a-z0-9]+$/i, '');
+        file.split(/[-_.\s]+/).forEach(add);
+        for (let n = img, i = 0; n && i < 6; n = n.parentElement, i++)
+            for (const c of n.classList || []) { const m = c.match(/--(.+)$/); if (m) add(m[1]); }
+        if (!alt && !extras.length) return '';
+        return extras.length ? `${alt || extras.shift()}${extras.length ? ` (${extras.slice(0, 3).join(', ')})` : ''}` : alt;
+    };
     // Auto-rotating carousels change the page on their own; their controls, headings and text are kept out of the
     // stagnation hash (in_carousel, headings_stable, text_len_stable). CAROUSEL and inCarousel: JS_CAROUSEL.
     const out = { url: location.href, title: document.title, iframes: [], controls: [], dialogs: 0, overlay: false,
@@ -1437,6 +1457,8 @@ JS_SCAN = (
             if (isLookup(el)) control.lookup = true;
             const error = fieldError(el, doc);
             if (error) control.error = error;
+            if (!control.text && !control.label && (tag === 'a' || tag === 'button' || control.role === 'button'))
+                control.text = logoName(el.querySelector('img')).slice(0, 100);
             if (!control.text && !control.label && !control.option) continue;
             if (control.a11y_hidden) out.a11y_hidden_count++;
             out.controls.push(control);
@@ -1515,7 +1537,7 @@ JS_SCAN = (
     // A payment step whose heading is a styled <div> ('5. PAYMENT METHODS' in a checkout accordion) and whose options
     // are tiles the scan does not list: the text of the block right after the heading, if it shows (a collapsed
     // step's block is display: none, so it reads empty).
-    const PAY_HEAD = /^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?payment(?:\s+(?:method|methods|details|information|options?))?\s*$/i;
+    const PAY_HEAD = /^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?(?:secure\s+)?payment(?:\s+(?:method|methods|details|information|options?))?\s*$/i;
     const payWalker = document.body ? document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT) : null;
     for (let node = payWalker && payWalker.nextNode(), n = 0; node && n < 20000; node = payWalker.nextNode(), n++) {
         if (!PAY_HEAD.test(node.nodeValue || '') || !node.parentElement || !vis(node.parentElement)) continue;
@@ -1525,6 +1547,15 @@ JS_SCAN = (
         const text = block && vis(block) ? clean(block.innerText || '').slice(0, 1500) : '';
         if (text) { out.payment_section = text; break; }
     }
+    // Logos in a payment block ('.payment-options' tiles that carry no text): what payment_options reads beside the
+    // controls, under a payment heading only (a footer's 'We accept' logos have none).
+    const logos = new Set();
+    for (const img of document.querySelectorAll('[class*="payment" i] img, [id*="payment" i] img')) {
+        if (logos.size >= 20) break;
+        const name = vis(img) ? logoName(img) : '';
+        if (name) logos.add(name.slice(0, 80));
+    }
+    if (logos.size) out.payment_logos = [...logos];
     const bodyText = clean(document.body ? document.body.innerText : '').slice(0, 30000);
     const minimum = bodyText.match(DELIVERY_MIN);
     if (minimum) out.delivery_minimum = minimum[0];
