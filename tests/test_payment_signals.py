@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from browser_page import needs_chrome, on_page
 
-from checkout_navigator.engine.cdp_guard import Observation
+from checkout_navigator.engine.cdp_guard import Observation, scan_dom
 from checkout_navigator.engine.classifier import PAYMENT_ACTION, checkout_signals
 
 
@@ -62,3 +64,23 @@ def test_a_product_page_mentioning_zip_and_afterpay_is_not() -> None:
 def test_the_chooser_without_its_button_is_one_signal_only() -> None:
     dom = {**CHOOSER, "controls": CHOOSER["controls"][:3]}
     assert not checkout_signals([], Observation(dom=dom)).at_checkout
+
+
+ACCORDION = """<!doctype html><html><body><main><div class="steps">
+<div class="step"><div class="head">2. DELIVERY OPTIONS</div><div>Alex Testbooking 1 Jeffcott Pl Latham ACT 2615</div></div>
+<div class="step"><div class="head">5. PAYMENT METHODS</div><div class="body" style="display: {shown}">
+<p>Select your payment:</p><div class="tile">Google Pay</div><div class="tile">Credit / Debit Card</div>
+<div class="tile">PayPal</div><div class="tile">Afterpay</div></div></div></div>
+<aside><p>We accept Afterpay, PayPal and Google Pay</p><button disabled>PLACE ORDER</button></aside></main></body></html>"""
+
+
+@needs_chrome
+@pytest.mark.parametrize(("shown", "at_checkout"), [("block", True), ("none", False)])
+def test_an_open_payment_step_with_a_styled_heading_is_the_payment_wall(
+    tmp_path: Path, shown: str, at_checkout: bool
+) -> None:
+    """A checkout accordion's '5. PAYMENT METHODS' (a <div>, not a heading) opened with tiles the scan does not list;
+    the run went back to the delivery step. Collapsed, the same step is not the wall."""
+    dom = on_page(ACCORDION.replace("{shown}", shown), tmp_path, scan_dom)
+    assert bool(dom.get("payment_section")) is at_checkout
+    assert checkout_signals([], Observation(dom=dom)).at_checkout is at_checkout
