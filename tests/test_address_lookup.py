@@ -139,6 +139,28 @@ def test_a_field_that_kept_the_text_is_left_alone(tmp_path: Path) -> None:
     assert on_page(show("<input id='addr'>"), tmp_path, check) is None
 
 
+UNTRUSTED_FIELD = show("""
+  <input id="addr" class="ng-invalid">
+  <script>
+    // A framework's field: valid only once it has seen real key presses.
+    document.getElementById('addr').addEventListener('input', e => {
+      if (e.isTrusted && e.inputType === 'insertText') e.target.className = 'ng-valid';
+    });
+  </script>""")
+
+
+@needs_chrome
+def test_a_field_that_stays_invalid_after_pasting_is_typed_again_key_by_key(tmp_path: Path) -> None:
+    async def check(page: Any) -> Any:
+        await page.evaluate(f"document.getElementById('addr').value = {ADDRESS!r}")
+        note = await keep_typed_text(page, FIELD, ADDRESS)
+        return note, await page.evaluate("document.getElementById('addr').className")
+
+    note, cls = on_page(UNTRUSTED_FIELD, tmp_path, check)
+    assert note == "the page did not take the pasted text, so it was typed again key by key"
+    assert cls == "ng-valid"
+
+
 MANUAL = show("""
   <form><input id="addr" placeholder="Start typing your address">
     <a href="#manual" id="manual">Can't find your address? Enter it manually</a></form>""")
