@@ -74,6 +74,9 @@ PAYMENT_OPTION_KINDS = (
 )
 
 
+PAYMENT_KINDS_FOR_WALL = 3
+
+
 def payment_options(dom: dict[str, Any]) -> set[str]:
     """The kinds of payment a payment-method chooser offers, or an empty set on a page with no such heading."""
     headings = [str(h) for h in dom.get("headings") or []]
@@ -140,8 +143,19 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
     actions: set[str] = set()
     for frame in frames:  # Stripe/Adyen/Braintree hosted-field iframes are titled after their field
         inputs |= _card_kinds(frame)
-    if len(payment_options(observed.dom)) >= 2:
+    options = payment_options(observed.dom)
+    if len(options) >= 2:
         inputs.add("payment_options")
+    unfinished = any(
+        isinstance(c, dict) and c.get("required") and c.get("tag") in ("input", "select", "textarea")
+        and not str(c.get("value") or "").strip()
+        for c in observed.dom.get("controls") or []
+    )
+    if len(options) >= PAYMENT_KINDS_FOR_WALL and not unfinished:
+        # Under a payment heading, three kinds of payment are the payment step on their own: a checkout listed Apple
+        # Pay, cards, PayPal, Afterpay and Zip with no 'Pay' button until one is picked, and the run went on 8 steps.
+        # Not while a required field is empty: a one-page checkout shows its payment choices beside the address form.
+        inputs.add("payment_choices")
     for control in observed.controls:
         label = f"{control.get('label', '')} {control.get('text', '')}"
         submit = str(control.get("type") or "").lower() in ("submit", "button", "image")

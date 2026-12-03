@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from browser_page import needs_chrome, on_page
@@ -61,9 +62,12 @@ def test_a_product_page_mentioning_zip_and_afterpay_is_not() -> None:
     assert not checkout_signals([], Observation(dom=dom)).at_checkout
 
 
-def test_the_chooser_without_its_button_is_one_signal_only() -> None:
-    dom = {**CHOOSER, "controls": CHOOSER["controls"][:3]}
+def test_the_chooser_beside_an_unfinished_form_is_one_signal_only() -> None:
+    """A one-page checkout shows its payment choices beside the address form still to fill."""
+    postcode = {"tag": "input", "type": "text", "label": "Postcode", "required": True, "value": ""}
+    dom = {**CHOOSER, "controls": [*CHOOSER["controls"][:3], postcode]}
     assert not checkout_signals([], Observation(dom=dom)).at_checkout
+    assert checkout_signals([], Observation(dom={**CHOOSER, "controls": CHOOSER["controls"][:3]})).at_checkout
 
 
 ACCORDION = """<!doctype html><html><body><main><div class="steps">
@@ -84,3 +88,23 @@ def test_an_open_payment_step_with_a_styled_heading_is_the_payment_wall(
     dom = on_page(ACCORDION.replace("{shown}", shown), tmp_path, scan_dom)
     assert bool(dom.get("payment_section")) is at_checkout
     assert checkout_signals([], Observation(dom=dom)).at_checkout is at_checkout
+
+
+def test_three_kinds_of_payment_under_a_payment_heading_are_the_wall() -> None:
+    """A checkout's payment step listed Apple Pay, cards, PayPal, Afterpay and Zip as buttons with no 'Pay' button."""
+    controls = [{"tag": "button", "text": t} for t in ("Apple Pay", "Credit Cards", "PayPal", "Afterpay", "Zip Pay")]
+    dom = {"headings": ["Payment"], "controls": controls}
+    assert checkout_signals([], Observation(dom=dom)).at_checkout
+
+
+@pytest.mark.parametrize(
+    "dom",
+    [
+        # A cart's express checkout buttons: no payment heading.
+        {"headings": ["Your cart"], "controls": [{"tag": "button", "text": t} for t in ("PayPal", "Apple Pay", "Afterpay")]},
+        # Two kinds under a payment heading, nothing else: not enough on their own.
+        {"headings": ["Payment"], "controls": [{"tag": "button", "text": t} for t in ("PayPal", "Afterpay")]},
+    ],
+)  # fmt: skip
+def test_express_buttons_or_two_kinds_alone_are_not(dom: dict[str, Any]) -> None:
+    assert not checkout_signals([], Observation(dom=dom)).at_checkout
