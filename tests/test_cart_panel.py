@@ -72,3 +72,14 @@ def test_do_step_refuses_before_acting(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(SelfExplainedRefusal):
         asyncio.run(navigator.do_step(None, None, decision, NavigatorConfig().context(), drawer()))
     assert acted == []
+
+
+def test_a_covered_panel_button_does_not_stop_closing_the_popup_over_it() -> None:
+    """A sign-up popup's backdrop covered the cart panel's 'Go to cart': clicking it was refused as covered, and
+    closing the sign-up popup was refused for it, until the run timed out."""
+    go = Action(selector="xpath=/html[1]/body[1]/div[3]/a[2]", description="'Go to cart' link (in the open dialog)",
+                method="click", arguments=[])  # fmt: skip
+    controls = [{"tag": "a", "text": "Go to cart", "in_dialog": True, "xpath": "/html[1]/body[1]/div[3]/a[2]"}]
+    observed = Observation(actions=[CLOSE, go], blocked={1: "covered by 'a fixed element'"}, dom={"controls": controls})
+    assert cart_panel_checkout(observed) is None
+    refuse_closing_cart_panel("Click the 'Close' button of the sign-up popup", None, observed)

@@ -235,8 +235,12 @@ def cart_panel_checkout(observed: Observation | None) -> str | None:
     clickable check did not flag (so it is not under the popup). None if there is none."""
     if observed is None:
         return None
+    # A panel button the clickable check flagged (a sign-up popup's backdrop over the cart panel's 'Go to cart') is
+    # not one to use: closing that popup was refused for it, and clicking it was refused as covered, a deadlock.
+    covered = {str(getattr(observed.actions[i], "selector", "") or "").removeprefix("xpath=")
+               for i in observed.blocked if i < len(observed.actions)}  # fmt: skip
     for control in observed.controls:
-        if not isinstance(control, dict) or control.get("disabled"):
+        if not isinstance(control, dict) or control.get("disabled") or str(control.get("xpath") or "") in covered:
             continue
         if not (control.get("in_dialog") or control.get("in_popup")):
             continue
