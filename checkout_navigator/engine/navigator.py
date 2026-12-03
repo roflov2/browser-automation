@@ -1279,6 +1279,16 @@ BACK_TO_PRODUCT = (
     "the cart says it is empty, so the add to cart did not work: went back to the product page. Choose every option "
     "it still needs (size, colour...), then add it to the cart again"
 )
+REMOVED_PRODUCT = (
+    "the cart is empty because the item was removed (it could not be delivered): do not add {product} again; go back "
+    "to the product list or search, open a DIFFERENT product and add that one to the cart"
+)
+REMOVED_RECENTLY = re.compile(r"^step \d+: .*\b(?:remove|delete)\b.*-> ok", re.IGNORECASE)
+
+
+def _removed_on_purpose(history: list[str]) -> bool:
+    """The run itself removed the bag item in one of its last few steps (an item that could not be delivered)."""
+    return any(REMOVED_RECENTLY.search(line) for line in history[-3:])
 
 
 async def _back_to_product(
@@ -1286,14 +1296,21 @@ async def _back_to_product(
 ) -> bool:
     """After an add to cart that did not take (Myer opened "Your Bag is empty" and the run tried to close it): go back
     to the last product page, at most twice per product, instead of closing the panel or checking out an empty bag.
-    True if it went back (this step's action). On the product page itself the panel is left to the model, which the
+    True if it went back (this step's action). When the run itself just removed the item (it could not be delivered),
+    it does not go back: the model is told to pick a different product. On the product page itself the panel is left to the model, which the
     decision prompt tells what happened."""
     tracker: StageTracker | None = context.get("stages")
     product = tracker.product_url if tracker is not None else ""
     if not product:
         return False
     url = await _url(page)
-    if url == product or not cart_is_empty(await scan_dom(page), url) or not follow.allow("back_to_product", product):
+    if url == product or not cart_is_empty(await scan_dom(page), url):
+        return False
+    if _removed_on_purpose(history):
+        if follow.allow("removed_product", product):
+            history.append(f"step {step}: {REMOVED_PRODUCT.format(product=product)}")
+        return False
+    if not follow.allow("back_to_product", product):
         return False
     log.info("Step %d: the cart is empty; back to the product page %s", step + 1, product)
     await page.goto(product)
