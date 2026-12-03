@@ -1206,8 +1206,34 @@ async def _after_typing_address(
         follow.manual = found["manual"]
         history.append(f"step {step}: {MANUAL_NEXT.format(text=found['manual'].get('text') or 'Enter address manually')}")
         return
+    if selector and street and await _lookup_by_keys(page, selector, street, context):
+        follow.street, follow.field_selector = street, selector
+        history.append(f"step {step}: {KEYED_LOOKUP}")
+        return
     context["address_pending"] = False  # no suggestion will come: the parts are typed by hand, not picked
     history.append(f"step {step}: {NO_SUGGESTION}")
+
+
+KEYED_LOOKUP = (
+    "the pasted address showed no suggestion, so its street was typed again key by key and suggestions appeared: "
+    "click the one that matches the address"
+)
+
+
+async def _lookup_by_keys(page: Any, selector: str, street: str, context: dict[str, Any]) -> bool:
+    """A lookup that searches on key presses shows nothing for pasted text (a checkout's 'Start typing your address'
+    stayed 'Please enter a valid address' for 15 steps). Type the street part once more, key by key, and wait for a
+    suggestion again. True if one appeared."""
+    persona = context.get("persona") or {}
+    text = str(persona.get("street_address") or str(persona.get("address") or "").split(",")[0]).strip()
+    if not text:
+        return False
+    log.info("  No suggestion for the pasted address; typing its street again key by key")
+    focused, _ = await _retype(page, selector, text)
+    if not focused:
+        return False
+    found = await wait_for_suggestion(page, street, _field_xpath(selector))
+    return bool(found.get("suggestions"))
 
 
 LOCALITY_PLACEHOLDERS = ("%postcode%", "%suburb%")

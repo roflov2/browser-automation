@@ -270,3 +270,29 @@ def test_plain_div_suburb_rows_are_found_and_a_list_is_not_a_row(tmp_path: Path)
     latham, postcode = on_page(SUBURB_LOOKUP, tmp_path, check)
     assert all(text.count("2615") == 1 for text in latham)  # never the whole list
     assert postcode[:2] == ["2615 CHARNWOOD ACT", "2615 DUNLOP ACT"]
+
+
+def test_a_lookup_that_needs_key_presses_gets_the_street_typed_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 'Start typing your address' lookup showed nothing for the pasted address (15 steps of 'Please enter a valid
+    address'): the street is typed again key by key, and the suggestions that then appear are lined up."""
+    typed: list[str] = []
+
+    async def fake_controls(_page: Any, street: str = "", **_kwargs: Any) -> dict[str, Any]:
+        return {"suggestions": [SUGGESTION] if typed else [], "confirm": None, "manual": None, "route": "aria",
+                "field": None}  # fmt: skip
+
+    async def retype(_page: Any, _selector: str, text: str) -> tuple[bool, dict[str, Any] | None]:
+        typed.append(text)
+        return True, {"value": text}
+
+    monkeypatch.setattr(navigator, "address_controls", fake_controls)
+    monkeypatch.setattr(navigator, "_retype", retype)
+    monkeypatch.setattr(navigator, "SUGGESTION_WAIT_S", 0.0)
+    follow, decision = AddressFollowUp(), NextAction(instruction="Type %address% into the 'Address' field")
+    history = ["step 4: Type %address% into the 'Address' field -> ok"]
+    context = NavigatorConfig().context()
+    context["typed_field"] = "xpath=//input[@id='addr']"
+    asyncio.run(navigator._after_typing_address(Page(), 4, decision, context, follow, history))
+    assert typed and "," not in typed[0]
+    assert follow.street == "Jeffcott" and history[-1] == f"step 4: {navigator.KEYED_LOOKUP}"
+    assert context["address_pending"] is True
