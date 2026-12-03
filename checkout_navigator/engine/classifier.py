@@ -1345,15 +1345,30 @@ DELIVERY_TAB = re.compile(r"^\s*(?:home\s+)?deliver(?:y|\s+to\s+(?:me|my\s+addre
                           r"|^\s*(?:standard|express|regular|economy)\s+(?:shipping|delivery)\s*$", re.IGNORECASE)  # fmt: skip
 
 
+# The page's own message that an item in the bag cannot be delivered ('Some items are not available for delivery.
+# Please remove them below or select Click & Collect'): removing it is the way on.
+NOT_DELIVERABLE = re.compile(
+    r"not\s+(?:available|eligible)\s+for\s+(?:home\s+)?delivery|(?:cannot|can'?t)\s+be\s+(?:delivered|shipped)"
+    r"|unavailable\s+for\s+(?:home\s+)?delivery|collect(?:ion)?[\s-]+only\b",
+    re.IGNORECASE,
+)
+
+
+def _says_not_deliverable(dom: dict[str, Any]) -> bool:
+    texts = [*(dom.get("page_errors") or []), str(dom.get("overlay_text") or "")]
+    return any(NOT_DELIVERABLE.search(str(t)) for t in texts)
+
+
 def removal_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:
     """The refusal for taking the item out of the bag on a retail order while home delivery is still offered for it.
     The model read a delivery tab that reset the page as 'this item is collect-only', removed it, added another, and
     looped remove / re-add to the step limit. A bag whose delivery the page shows as unavailable
-    (`_delivery_unavailable`) may still swap its item. None off retail or for any other step."""
+    (`_delivery_unavailable`), or that the page says cannot be delivered (`NOT_DELIVERABLE`), may still swap its
+    item. None off retail or for any other step."""
     target_text = str(getattr(target, "description", "") or "")
     if archetype not in RETAIL_ARCHETYPES or not REMOVE_ITEM.search(f"{instruction} {target_text}"):
         return None
-    if _delivery_unavailable(dom):
+    if _delivery_unavailable(dom) or _says_not_deliverable(dom):
         return None
     delivery, _ = delivery_options(dom)
     tabs = [_control_name(c) for c in dom.get("controls") or [] if isinstance(c, dict) and not c.get("disabled")
