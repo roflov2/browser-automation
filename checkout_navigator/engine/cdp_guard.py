@@ -1145,7 +1145,12 @@ JS_SCAN = (
     for (const f of document.querySelectorAll('iframe, frame')) {
         out.iframes.push({ src: f.src || f.getAttribute('src') || '', name: f.name || '', title: f.title || '',
                            visible: vis(f) });
-        try { if (f.contentDocument && f.contentDocument.body) docs.push(f.contentDocument); } catch (e) {}
+        let readable = false;
+        try { if (f.contentDocument && f.contentDocument.body) { docs.push(f.contentDocument); readable = true; } } catch (e) {}
+        // A large frame the scan cannot read (another site's hosted checkout form filling the page): its controls
+        // are not in the scan, so cdp_observe asks observe(), which reads frames, when the scan has little else.
+        const fr = f.getBoundingClientRect();
+        if (!readable && vis(f) && fr.width * fr.height >= 0.2 * innerWidth * innerHeight) out.opaque_frame = true;
     }
     // A popup no selector below names (a 'PERKS $10 coupon' box fixed in a corner, a cart drawer over a dimmed
     // backdrop): found by where it sits. Its buttons are listed, and tagged in_popup among the controls.
@@ -1462,6 +1467,7 @@ DESCRIBE_LIMIT = 15  # observed elements shown to the model (and checked for cli
 # Visible controls in open shadow roots that make a step ask observe(), which reads the accessibility tree and so sees
 # them, instead of building the list from the scan, which cannot act on them.
 SHADOW_CONTROLS_FOR_OBSERVE = 5
+FEW_ELEMENTS_BESIDE_A_FRAME = 6  # a page that is a header around another site's checkout frame
 
 
 @dataclass
@@ -1534,6 +1540,10 @@ async def cdp_observe(
     dom = await scan_dom(page) if from_dom else None
     shadow = int((dom or {}).get("shadow_controls") or 0)
     actions: list[Any] = dom_actions(dom) if dom and shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
+    if dom and dom.get("opaque_frame") and len(actions) < FEW_ELEMENTS_BESIDE_A_FRAME:
+        log.info("  a large frame the scan cannot read fills the page (%d other elements); asking observe()",
+                 len(actions))  # fmt: skip
+        actions = []
     if from_dom and actions:
         log.debug("  elements from the DOM scan: %d (no observe call)", len(actions))
     else:
