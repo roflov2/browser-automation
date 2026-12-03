@@ -1415,6 +1415,27 @@ JS_SCAN = (
             out.controls.push(control);
         }
     }
+    // An address finder drawn by a web component whose input sits in a closed shadow root (<gmp-place-autocomplete>
+    // under 'Your set location *' on a cart that would not check out without a postcode): no input reaches the scan,
+    // so the host is listed as the lookup field, and typing into it clicks it and types on the keyboard (cdp_act).
+    for (const host of document.querySelectorAll('*')) {
+        const tag = host.tagName.toLowerCase();
+        if (!tag.includes('-') || !/autocomplete|address|postcode|location/.test(tag) || host.shadowRoot) continue;
+        if (host.querySelector('input, textarea') || !vis(host) || host.closest('[aria-hidden="true"]')) continue;
+        // The innermost component: a site's own wrapper elements around it are not fields.
+        if (Array.from(host.querySelectorAll('*')).some(d => d.tagName.includes('-'))) continue;
+        const box = host.getBoundingClientRect();
+        if (box.width < 60 || box.height < 16 || box.height > 120) continue;
+        let label = clean(host.getAttribute('placeholder') || host.getAttribute('aria-label') || '');
+        for (let n = host, i = 0; !label && n && i < 4; n = n.parentElement, i++)
+            for (let sib = n.previousElementSibling; sib && !label; sib = sib.previousElementSibling) {
+                const t = clean(sib.innerText || '');
+                if (/[a-z]/i.test(t)) label = t.slice(0, 60);  // not a lone '*' required mark
+            }
+        out.controls.push({ tag: 'input', type: 'text', role: '', text: '', label: label || 'Address or postcode',
+                            value: '', lookup: true, closed_field: true, xpath: popupXpath(host), y: Math.round(box.top + scrollY),
+                            in_view: box.bottom > 0 && box.top < innerHeight });
+    }
     // Messages that belong to no field (Bunnings' red "Please select a shopping method" under two cards that are not
     // inputs, Myer's "Something went wrong, please retry."): alerts and error-styled boxes that hold no field, and any
     // visible text that reads as a form prompt or failure whatever its styling. Not a label, button or link ("Please
@@ -2463,6 +2484,46 @@ async def _page_state(page: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
+JS_CLOSED_FIELD = r"""(xpath => {
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return null; }
+    if (!el || el.nodeType !== 1 || !el.tagName.includes('-') || el.shadowRoot || el.querySelector('input, textarea')) return null;
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? { x: r.left + Math.min(r.width / 2, 120), y: r.top + r.height / 2 } : null;
+})"""
+CLOSED_FIELD_DELAY_MS = 60.0
+CLOSED_FIELD_SUGGESTION_WAIT_S = 2.5
+
+
+async def _type_into_closed_field(page: Any, action: Any, variables: dict[str, Any]) -> ActOutcome | None:
+    """A typing step on a web component whose input is in a closed shadow root (an address finder): fill cannot
+    reach it, so click it, type the text key by key and take its first suggestion with ArrowDown and Enter. None when
+    the target is an ordinary field."""
+    if str(getattr(action, "method", "") or "") not in ("fill", "type"):
+        return None
+    selector = str(getattr(action, "selector", "") or "")
+    xpath = selector.removeprefix("xpath=")
+    if not xpath.startswith("/"):
+        return None
+    point = await safe_evaluate(page, f"{JS_CLOSED_FIELD}({json.dumps(xpath)})", default=None)
+    if not isinstance(point, dict):
+        return None
+    arguments = list(getattr(action, "arguments", None) or [])
+    text = re.sub(r"%(\w+)%", lambda m: str(variables.get(m.group(1), m.group(0))), str(arguments[0] if arguments else ""))
+    log.info("  The field is inside a closed component: clicking it and typing on the keyboard")
+    await page.click(float(point["x"]), float(point["y"]))
+    await page.type(text, delay=CLOSED_FIELD_DELAY_MS)
+    # Its suggestions are inside the closed component too, out of the model's reach: pick the first with the keyboard
+    # (a cart's postcode finder then showed 'to Fraser, 2615' and dropped its 'Please enter your postcode').
+    await asyncio.sleep(CLOSED_FIELD_SUGGESTION_WAIT_S)
+    await page.key_press("ArrowDown")
+    await asyncio.sleep(0.3)
+    await page.key_press("Enter")
+    return ActOutcome(True, "typed on the keyboard into a closed address finder and picked its first suggestion", selector)
+
+
 async def cdp_act(
     stagehand: Any,
     page: Any,
@@ -2513,6 +2574,8 @@ async def cdp_act(
     clicking = str(getattr(action, "method", "") or "") in CLICK_METHODS
     before_choice = await choice_state(page, choice_selector) if clicking else None
     before = await _page_state(page)
+    if (typed := await _type_into_closed_field(page, action, variables or {})) is not None:
+        return typed
     try:
         result = await stagehand.act(action, **options)
     except Exception as error:
