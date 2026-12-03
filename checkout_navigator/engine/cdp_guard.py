@@ -997,7 +997,11 @@ JS_POPUP = r"""
         const ownText = el => Array.from(el.childNodes).some(n => n.nodeType === 3 && n.nodeValue.trim());
         for (let i = 1; i < 5; i++) for (let j = 1; j < 5; j++) {
             const x = left + (right - left) * i / 5, y = top + (bottom - top) * j / 5;
-            const under = doc.elementsFromPoint(x, y).find(e => !box.contains(e) && !e.contains(box));
+            // Only where the box is on top: a fixed header over the card's scrolled-up top is not under it.
+            const stack = doc.elementsFromPoint(x, y);
+            const own = stack.findIndex(e => box.contains(e) || e === box);
+            if (own < 0 || stack.slice(0, own).some(e => !e.contains(box))) continue;
+            const under = stack.slice(own).find(e => !box.contains(e) && !e.contains(box));
             if (!under || under === doc.documentElement || under === doc.body) continue;
             if (ownText(under) || under.matches('input, select, textarea, button, a, img, svg, video, canvas, iframe')) return true;
         }
@@ -1008,9 +1012,9 @@ JS_POPUP = r"""
         if (s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05 || r.width < 2 || r.height < 2) return false;
         const big = r.width * r.height >= 0.15 * view.innerWidth * view.innerHeight || (r.width >= 300 && r.height >= 200);
         if (!big || isSiteChrome(box, view)) return false;
-        // A card in the layout's own column (narrow, off the window's edges) over nothing: a sidebar. A drawer is
-        // pinned to an edge, and counts even over an empty page.
-        const inColumn = r.width < view.innerWidth / 2 && r.top > 4 && r.left > 4 && r.right < view.innerWidth - 4;
+        // A card in the layout's own column (narrow, off the window's side edges) over nothing: a sidebar, also
+        // when scrolled up under a fixed header. A drawer is pinned to a side edge, and counts even over an empty page.
+        const inColumn = r.width < view.innerWidth / 2 && r.left > 4 && r.right < view.innerWidth - 4;
         if (inColumn && !coversContent(box, view)) return false;
         return Array.from(box.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON)).some(isCloseControl);
     };

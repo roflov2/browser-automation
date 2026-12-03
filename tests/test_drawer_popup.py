@@ -272,3 +272,17 @@ FIXED_SUMMARY = SUMMARY_SIDEBAR.replace("position: sticky; top: 110px", "positio
 def test_an_order_summary_fixed_over_an_empty_column_is_not_a_popup(tmp_path: Path) -> None:
     dom = scan(HEADER + FIXED_SUMMARY, tmp_path)
     assert dom["overlay"] is False and "popup_controls" not in dom
+
+
+# The summary scrolled up under a fixed header whose 'Back' link and logo sit over the card's top (BCF).
+BACK_HEADER = (
+    '<header style="position: fixed; top: 0; left: 0; width: 100%; height: 100px; background: #123; z-index: 50">'
+    '<a href="/cart">Back</a><img alt="logo" style="width: 120px; height: 80px"></header>'
+)
+SCROLLED_SUMMARY = SUMMARY_SIDEBAR.replace("position: sticky; top: 110px", "position: fixed; top: -60px; right: 2%")
+
+
+@needs_chrome
+def test_an_order_summary_scrolled_under_a_fixed_header_is_not_a_popup(tmp_path: Path) -> None:
+    dom = scan(BACK_HEADER + '<div style="height: 100px"></div>' + SCROLLED_SUMMARY, tmp_path)
+    assert dom["overlay"] is False and "popup_controls" not in dom
