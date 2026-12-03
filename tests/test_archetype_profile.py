@@ -108,6 +108,8 @@ def test_which_links_are_opened_directly() -> None:
     assert link_to_open("https://www.shop.example/c/laptops#reviews", here) is None
     assert link_to_open("javascript:void(0)", here) is None
     assert link_to_open("https://www.shop.example/checkout/place-order", here) is None
+    assert link_to_open("https://www.shop.example/store/Checkout-Login?flyout=true", here) is None  # a panel
+    assert link_to_open("https://www.shop.example/cart?format=ajax", here) is None
 
 
 class Page:

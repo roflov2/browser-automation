@@ -612,10 +612,17 @@ def same_site(url: str, other: str) -> bool:
     return bool(a and b) and (a == b or a.endswith(f".{b}") or b.endswith(f".{a}"))
 
 
+# A link whose address loads a piece of the current page (a flyout, modal or ajax partial): opened on its own it is a
+# blank fragment (a 'Checkout' link to Checkout-Login?flyout=true opens a sign-in flyout in place).
+IN_PAGE_PANEL = re.compile(r"[?&](?:flyout|modal|popup|overlay|ajax|partial|fragment|format=(?:ajax|json))\b",
+                           re.IGNORECASE)  # fmt: skip
+
+
 def link_to_open(href: str, current: str) -> str | None:
     """`href` when it is worth opening directly: an http(s) page of this site other than the current one (a hash on
-    the same page does not count), and not a purchase action. None otherwise."""
-    if not href.startswith(("http://", "https://")) or not same_site(href, current):
+    the same page does not count), not a piece of a page (`IN_PAGE_PANEL`), and not a purchase action. None
+    otherwise."""
+    if not href.startswith(("http://", "https://")) or not same_site(href, current) or IN_PAGE_PANEL.search(href):
         return None
     if href.split("#", maxsplit=1)[0].rstrip("/") == current.split("#", maxsplit=1)[0].rstrip("/"):
         return None
