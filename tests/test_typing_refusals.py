@@ -121,4 +121,4 @@ def test_a_phone_field_that_shows_a_country_code_gets_the_national_number() -> N
     assert phone_for_field("0491 570 156", "+61 ") == "491570156"
     assert phone_for_field("0491 570 156", "") == "0491570156"  # a '10 numbers only' check
     assert phone_for_field("0491 570 156", "0400 000 000") == "0491570156"
-    assert phone_for_field("+61 491 570 156", "+61") == "+61 491 570 156"
+    assert phone_for_field("+61 491 570 156", "+61") == "+61491570156"
