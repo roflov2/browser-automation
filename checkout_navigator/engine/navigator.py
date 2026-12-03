@@ -97,7 +97,8 @@ from checkout_navigator.engine.classifier import (
     unknown_placeholder_message,
     unknown_placeholders,
 )
-from checkout_navigator.engine.dom_elements import added_to_cart, cart_fallback_href
+from checkout_navigator.engine.dom_elements import _name as scanned_name
+from checkout_navigator.engine.dom_elements import added_to_cart, cart_fallback_href, in_open_dialog
 from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import StageTracker, is_aside, page_stage
 from checkout_navigator.engine.verification import code_requested, remembered, wait_for_code
@@ -304,6 +305,67 @@ def refuse_closing_cart_panel(instruction: str, target: Any, observed: Observati
         return  # an empty bag's 'View bag' leads nowhere: closing it is fine
     if (label := cart_panel_checkout(observed)) is not None:
         raise SelfExplainedRefusal(f"the cart panel has a '{label}' button: click that instead of closing the panel")
+
+
+# A dialog's own way on: opened by 'Continue to check-out', it asks how to go on ('Continue as guest').
+STEP_ACTION = re.compile(
+    r"^\W*(?:continue\s+as\s+(?:a\s+)?guest|guest\s+check\s?out|check\s?out\s+as\s+(?:a\s+)?guest"
+    r"|(?:proceed\s+to\s+|continue\s+to\s+)?(?:secure\s+)?check\s?out|continue|proceed)\b"
+    r"(?!\s+(?:shopping|browsing|without|reading|to\s+(?:shop|site|store|home)))",
+    re.IGNORECASE,
+)
+# Closing or declining a dialog: a close control, Escape, 'Not now', 'No thanks', 'Maybe later'.
+DISMISSES = re.compile(r"\b(?:close|dismiss|escape|esc|not\s+now|no\s+thanks|maybe\s+later|cancel)\b|[×✕✖]",
+                       re.IGNORECASE)  # fmt: skip
+
+
+def refuse_closing_step_dialog(instruction: str, target: Any, observed: Observation | None) -> None:
+    """An open dialog that lists a guest, checkout or continue action is the next step: closing or declining it is
+    refused, naming that action (a checkout's 'Continue as guest' dialog was closed three times, then opened again).
+    A popup with no such action (a newsletter, cookies) may still be closed."""
+    if observed is None:
+        return
+    labels = QUOTED_LABEL.findall(instruction)
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    own = OWN_NAME.match(target_text)
+    named = labels[0] if labels else (own.group("name") if own else instruction)
+    if not DISMISSES.search(named) or STEP_ACTION.search(named):
+        return
+    steps = [
+        " ".join(scanned_name(c).split()) for c in observed.controls
+        if isinstance(c, dict) and in_open_dialog(c) and not c.get("disabled") and STEP_ACTION.search(scanned_name(c))
+    ]  # fmt: skip
+    if not steps:
+        return
+    guest = [s for s in steps if "guest" in s.lower()]
+    raise SelfExplainedRefusal(f"this dialog is the next step: click '{(guest or steps)[0]}' instead of closing it")
+
+
+def refuse_newsletter(instruction: str, target: Any, observed: Observation | None) -> None:
+    """A click on a newsletter / loyalty sign-up band's button, or typing into its field, is refused: it is not the
+    checkout (an email typed into a footer band, then 'Go', opened a 'Join / Sign in' panel and ended the run)."""
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    if "newsletter sign-up" in target_text:
+        raise SelfExplainedRefusal(NEWSLETTER_REFUSAL)
+    if observed is None or not (labels := QUOTED_LABEL.findall(instruction)):
+        return
+    if TYPE_VERB.search(instruction):
+        named = (typed_field(instruction) or labels[-1]).strip().lower()
+    elif CLICK_VERB.search(instruction):
+        named = labels[0].strip().lower()
+    else:
+        return
+    signup = {scanned_name(c).strip().lower() for c in observed.controls if isinstance(c, dict) and c.get("newsletter")}
+    page = {scanned_name(c).strip().lower() for c in observed.controls
+            if isinstance(c, dict) and not c.get("newsletter")}  # fmt: skip
+    if named in signup and named not in page:
+        raise SelfExplainedRefusal(NEWSLETTER_REFUSAL)
+
+
+NEWSLETTER_REFUSAL = (
+    "that is a newsletter / rewards sign-up, not the checkout: leave it empty and use the page's own Checkout / "
+    "Continue button"
+)
 
 
 def refuse_account_creation(instruction: str, target: Any) -> None:
@@ -619,6 +681,8 @@ async def do_step(
     decision was made from (its DOM scan and clickable checks feed the refusals below)."""
     instruction = decision.instruction or "Click the primary button that continues to the next step"
     refuse_closing_cart_panel(instruction, decision.target, observed)
+    refuse_closing_step_dialog(instruction, decision.target, observed)
+    refuse_newsletter(instruction, decision.target, observed)
     refuse_account_creation(instruction, decision.target)
     dom = observed.dom if observed is not None else {}
     archetype = context.get("archetype")

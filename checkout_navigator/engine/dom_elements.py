@@ -56,6 +56,7 @@ CART_WAY = re.compile(
     r"|go\s+to\s+(?:your\s+|my\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)|review\s+(?:your\s+)?(?:cart|bag|basket))\b",
     re.IGNORECASE,
 )
+NEWSLETTER_SCORE = -50  # a newsletter / loyalty sign-up band's field and button (the scan's `newsletter`)
 CART_WAY_SCORE = 120  # above the open dialog: once the item is in, the bag is the way on, wherever its button sits
 CART_NAME = re.compile(r"\b(?:cart|bag|basket|trolley)\b", re.IGNORECASE)
 ADD_TO = re.compile(r"\badd(?:ed)?\s+to\b", re.IGNORECASE)
@@ -156,13 +157,18 @@ def describe(control: dict[str, Any]) -> str:
         notes.append(f"error: {control['error']}")
     if control.get("cross_sell"):
         notes.append(f"in '{control['cross_sell']}': another product's option, not this one's")
-    if in_open_dialog(control):
-        notes.append("in the open dialog")
-    elif control.get("region") == "nav":
-        notes.append("in the header / navigation")
-    elif control.get("region") == "footer":
-        notes.append("in the footer")
+    if where := _where(control):
+        notes.append(where)
     return f"{text} ({', '.join(notes)})" if notes else text
+
+
+def _where(control: dict[str, Any]) -> str:
+    """The note on where a control sits: a sign-up band, the open dialog, the header or the footer; '' in the page."""
+    if control.get("newsletter"):
+        return "newsletter sign-up"
+    if in_open_dialog(control):
+        return "in the open dialog"
+    return {"nav": "in the header / navigation", "footer": "in the footer"}.get(str(control.get("region") or ""), "")
 
 
 def in_open_dialog(control: dict[str, Any]) -> bool:
@@ -232,6 +238,8 @@ def _score(control: dict[str, Any]) -> int:
     name, kind = _name(control), _kind(control)
     if control.get("cart_way"):
         return CART_WAY_SCORE + (3 if control.get("in_view") else 0)
+    if control.get("newsletter"):
+        return NEWSLETTER_SCORE  # a sign-up band: last, below the footer
     score = _base_score(control, name, kind)
     if in_open_dialog(control):
         # The open dialog comes first: its accept / close / checkout button, or its fields, before the page under it.

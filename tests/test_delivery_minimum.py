@@ -103,3 +103,27 @@ def test_a_greyed_out_checkout_step_tab_is_not_unavailable_delivery() -> None:
     dom = {"controls": [{**tab, "option": "1. SIGN IN / REGISTER", "checked": True},
                         {**tab, "option": "2. DELIVERY OPTIONS", "disabled": True}]}  # fmt: skip
     assert "different product" not in delivery_method_line(dom, SiteArchetype.CATALOG_RETAIL)
+
+
+SPEND_BUTTON = """<!doctype html><html><body><h1>Shopping bag</h1><p>Subtotal $6.50</p>
+<button>Delivery to 2615 Available when you spend $8.50 $ 8.50 or more</button><button>Continue to check-out</button>
+</body></html>"""
+
+
+@needs_chrome
+def test_available_when_you_spend_is_a_minimum_and_the_subtotal_is_read(tmp_path: Path) -> None:
+    dom = on_page(SPEND_BUTTON, tmp_path, scan_dom)
+    assert "spend $8.50" in str(dom.get("delivery_minimum"))
+    assert dom.get("subtotal") == "6.50"
+
+
+@pytest.mark.parametrize(
+    ("said", "subtotal", "count"),
+    [("Shop for $15 or more to qualify for delivery", "6.50", "3"),
+     ("Spend $8.01 more to qualify for delivery", "6.99", "3"),
+     ("Available when you spend $8.50 $ 8.50 or more", "6.50", "2")],
+)  # fmt: skip
+def test_the_line_names_the_smallest_quantity_that_qualifies(said: str, subtotal: str, count: str) -> None:
+    line = delivery_minimum_line({"delivery_minimum": said, "subtotal": subtotal}, SiteArchetype.CATALOG_RETAIL)
+    assert f"quantity of {count}" in line
+    assert "not another product" in line

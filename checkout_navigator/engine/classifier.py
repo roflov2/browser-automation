@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -698,6 +699,7 @@ class FormGaps:
 
 
 def form_gaps(controls: Sequence[dict[str, Any]]) -> FormGaps:
+    controls = [c for c in controls if not c.get("newsletter")]  # a sign-up band's 'required' is only its own
     errors = [c for c in controls if str(c.get("error") or "").strip() and not c.get("disabled")]
     empty_required = [
         c for c in controls
@@ -1351,6 +1353,25 @@ def delivery_method_line(dom: dict[str, Any], archetype: Any) -> str:
     return f"- Delivery method: choose '{delivery[0]}' (home delivery) if it is not selected yet; never '{collect[0]}'"
 
 
+MONEY = re.compile(r"\$\s?([\d,]+(?:\.\d+)?)")
+SHORTFALL = re.compile(r"\$\s?[\d,.]+\s+more\s+to\b", re.IGNORECASE)  # 'Spend $8.01 more to qualify': what is missing
+
+
+def _quantity_needed(said: str, subtotal: Any) -> str:
+    """' to a quantity of 3 ($19.50, the bag holds $6.50)': the smallest count of the bag's one item that reaches the
+    minimum the page states, from the bag's subtotal. '' when either amount is unknown."""
+    try:
+        amount = float(MONEY.findall(said)[0].replace(",", ""))
+        each = float(str(subtotal or "").replace(",", ""))
+    except (IndexError, ValueError):
+        return ""
+    if each <= 0:
+        return ""
+    target = each + amount if SHORTFALL.search(said) else amount
+    count = max(2, math.ceil(round(target / each, 6)))
+    return f" to a quantity of {count} (${count * each:.2f}; the bag holds ${each:.2f})"
+
+
 def delivery_minimum_line(dom: dict[str, Any], archetype: Any, remembered: str = "") -> str:
     """On a retail page whose order is under the site's delivery minimum (the scan's `delivery_minimum`), the way
     on: more of the same item, not collection (a $6.99 item under a $15 minimum left only click and collect, which
@@ -1362,13 +1383,14 @@ def delivery_minimum_line(dom: dict[str, Any], archetype: Any, remembered: str =
     if said := str(dom.get("delivery_minimum") or ""):
         return (
             f"- Delivery minimum: the page says '{said}'. Raise the quantity of the item in the bag (its '+' button or "
-            "quantity field, in the bag or on this page) until the order qualifies for home delivery; never switch to "
-            "collection"
+            f"quantity field, in the bag or on this page){_quantity_needed(said, dom.get('subtotal'))} until the order "
+            "qualifies for home delivery, not another product; never switch to collection"
         )
     if remembered:
         return (
             f"- Delivery minimum: checkout said '{remembered}'. If the bag's total is still under that amount, raise this "
-            "item's quantity here (its '+' button or quantity field) until it qualifies before continuing to checkout"
+            f"item's quantity here (its '+' button or quantity field){_quantity_needed(remembered, dom.get('subtotal'))} "
+            "until it qualifies before continuing to checkout"
         )
     return ""
 
@@ -1553,7 +1575,27 @@ def purchase_button_on_page(observed: Observation) -> str | None:
     return next((name for name in names if final_purchase_match(name, strip_negations=False)), None)
 
 
-def _blocked_outcome(decision: NextActionModel, observed: Observation, context: dict[str, Any]) -> NextAction | None:
+# A block that names a registration panel's fields (first and last name, password, birthday, a 'profile' form): after a
+# click of our own that opened it (a newsletter's 'Go' opened 'Join / Sign in'), it is not the site's wall.
+SIGN_UP_FIELDS = re.compile(
+    r"first[\s_-]*name|last[\s_-]*name|password|birth|\bprofile\b|_profile_|sign[\s-]?up|regist|\bjoin\b", re.IGNORECASE
+)
+NOT_SIGN_UP = re.compile(r"captcha|robot|human|\bbot\b|access\s*denied|forbidden|verif|waiting\s*room|queue", re.IGNORECASE)
+
+
+def opened_sign_up(reason: str, history: Sequence[str]) -> bool:
+    """The block names a sign-up panel's fields and the last step was a click that changed the page: that click opened
+    the panel, so closing it or going back is the way on."""
+    last = history[-1] if history else ""
+    return bool(
+        SIGN_UP_FIELDS.search(reason) and not NOT_SIGN_UP.search(reason)
+        and re.search(r":\s*(?:click|press|tap)\b", last, re.IGNORECASE) and "-> ok" in last
+    )  # fmt: skip
+
+
+def _blocked_outcome(
+    decision: NextActionModel, observed: Observation, context: dict[str, Any], history: Sequence[str] = ()
+) -> NextAction | None:
     """What a reported block comes to: a block written as the instruction is one; a sign-in that only asks for the
     account's email is signed in instead; a genuine block (CAPTCHA, sign-in wall) ends the run; anything else is the
     model being stuck. None when nothing is reported blocked."""
@@ -1562,6 +1604,11 @@ def _blocked_outcome(decision: NextActionModel, observed: Observation, context: 
         return signing_in
     if not decision.blocked_reason:
         return None
+    if opened_sign_up(decision.blocked_reason, history):
+        log.info("  blocked_reason %r names the sign-up panel the last click opened; treating the step as stuck",
+                 decision.blocked_reason[:120])  # fmt: skip
+        return NextAction(stuck=True, reason=f"the last click opened a sign-up panel, which is not the checkout: close it "
+                          f"or go back ({decision.blocked_reason[:80]})")  # fmt: skip
     if is_real_block(decision.blocked_reason):
         return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
     if PURCHASE_NEXT.search(decision.blocked_reason) and (button := purchase_button_on_page(observed)) is not None:
@@ -1622,7 +1669,7 @@ async def determine_next_step(
                     type(error).__name__, str(error)[:160])  # fmt: skip
         return _fallback(observed_elements, f"decision failed: {error}")
 
-    if (blocked := _blocked_outcome(decision, observed_elements, context)) is not None:
+    if (blocked := _blocked_outcome(decision, observed_elements, context, history)) is not None:
         return blocked
     target = None
     index = decision.target_index
