@@ -84,6 +84,17 @@ def test_unavailable_home_delivery_means_a_different_product() -> None:
     assert "different product" not in delivery_method_line(available, SiteArchetype.CATALOG_RETAIL)
 
 
+def test_the_chosen_delivery_method_is_not_unavailable() -> None:
+    """Supercheap: the chosen 'Express Shipping' is drawn as a disabled radio; the run was told the item was
+    collect-only and removed it three times."""
+    from checkout_navigator.engine.classifier import delivery_method_line  # noqa: PLC0415
+
+    radio = {"tag": "input", "type": "radio", "choice": True, "group": "shipping method"}
+    dom = {"controls": [{**radio, "option": "Express Shipping", "checked": True, "disabled": True},
+                        {**radio, "option": "Click & Collect Free"}]}  # fmt: skip
+    assert "different product" not in delivery_method_line(dom, SiteArchetype.CATALOG_RETAIL)
+
+
 def test_a_greyed_out_checkout_step_tab_is_not_unavailable_delivery() -> None:
     """Sephora: '2. DELIVERY OPTIONS' is a step tab not reached yet; with no collection choice open it says nothing."""
     from checkout_navigator.engine.classifier import delivery_method_line  # noqa: PLC0415
