@@ -1236,11 +1236,14 @@ JS_SCAN = (
         }
     }
     for (const el of shadowFound) if (seen.length < 3000) seen.push([el, document, null]);
-    // A tab drawn as a plain <div class="tab"> with only a pointer cursor ('Click & Collect | Standard Delivery | Fast
-    // Delivery' over a cart whose checkout waits for one of them): no tag, role, tabindex or onclick names it, so the
+    // A tab or option drawn as a plain element with only a pointer cursor: <div class="tab"> ('Click & Collect |
+    // Standard Delivery | Fast Delivery' over a cart whose checkout waits for one of them), <li class="size-item">
+    // ('4 | 6 | 8' on a product that says 'Please select a size'). No tag, role, tabindex or onclick names it, so the
     // selector above misses it. Short text, a pointer cursor, and no control inside or around it.
-    const POINTER_TAB = '[class~="tab" i], [class*="-tab" i], [class*="tab-" i], [class*="_tab" i]';
-    for (const el of document.querySelectorAll(POINTER_TAB)) {
+    const POINTER_CHOICE = '[class~="tab" i], [class*="-tab" i], [class*="tab-" i], [class*="_tab" i], '
+        + '[class*="size-item" i], [class*="size-option" i], [class*="swatch" i], [class*="variant-item" i], '
+        + '[class*="variant-option" i], li[class*="size" i]';
+    for (const el of document.querySelectorAll(POINTER_CHOICE)) {
         if (seen.length >= 3000) break;
         const t = clean(el.innerText || '');
         if (!t || t.length > 40 || !vis(el) || el.matches(sel) || el.closest(sel) || el.querySelector(sel)) continue;

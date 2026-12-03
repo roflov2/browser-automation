@@ -463,3 +463,16 @@ def test_a_plain_div_tab_with_a_pointer_cursor_is_listed(tmp_path: Path) -> None
     assert "Standard Delivery" in texts and "Click & Collect" in texts
     assert "Fast Delivery" not in texts  # no pointer cursor: not shown as clickable
     assert any("Standard Delivery" in a.description for a in dom_actions(dom))
+
+
+SIZE_ITEMS = """<!doctype html><html><body><main><h1>Boys Satin Boxer Shorts</h1><p>$2.98</p><p>Size</p>
+<ul><li class="pointer size-item" style="cursor: pointer"><span class="text-value">4</span></li>
+<li class="pointer size-item" style="cursor: pointer"><span class="text-value">6</span></li></ul>
+<button>Add to bag</button></main></body></html>"""
+
+
+@needs_chrome
+def test_size_items_with_only_a_pointer_cursor_are_listed(tmp_path: Path) -> None:
+    """'Please select a size' with sizes drawn as <li class="size-item">: the model hopped products for 15 steps."""
+    dom = on_page(SIZE_ITEMS, tmp_path, scan_dom)
+    assert {"4", "6"} <= {c["text"] for c in dom["controls"]}
