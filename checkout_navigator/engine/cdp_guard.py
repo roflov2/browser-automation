@@ -631,6 +631,20 @@ async def wait_out_queue(page: Any, seconds: float = 300) -> bool:
 # its own after a few seconds; the interactive kind needs a person. Only a short page counts: a store page that mentions
 # 'security check' in its footer is not one.
 JS_BOT_CHECK = r"""() => {
+    // An image challenge shown over the page ('Select all squares with bicycles' in a reCAPTCHA / hCaptcha frame):
+    // its words are in a cross-origin frame, so the frame itself is what is read. The challenge frame sits hidden off
+    // screen until it is shown; only a visible one on screen counts.
+    const CHALLENGE = 'iframe[title*="challenge" i], iframe[src*="recaptcha"][src*="bframe"], iframe[src*="hcaptcha"][src*="challenge"]';
+    for (const f of document.querySelectorAll(CHALLENGE)) {
+        const r = f.getBoundingClientRect(), s = getComputedStyle(f);
+        let shown = s.visibility !== 'hidden' && s.display !== 'none';
+        for (let n = f.parentElement; shown && n && n !== document.body; n = n.parentElement) {
+            const ps = getComputedStyle(n);
+            if (ps.visibility === 'hidden' || ps.display === 'none' || parseFloat(ps.opacity || '1') < 0.05) shown = false;
+        }
+        if (shown && r.width >= 200 && r.height >= 200 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth)
+            return `image challenge over the page (${f.getAttribute('title') || 'captcha'})`;
+    }
     const t = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim();
     if (t.length > 1500) return '';
     const m = t.match(/just a moment|checking (?:your|the) browser|verif(?:y|ying) (?:that )?you are (?:a )?human|are you a robot|please wait while we (?:check|verify)|ddos protection|browser check|pardon (?:our|the) interruption|press (?:&|and) hold|verification required|slide (?:right )?to (?:verify|secure)|security check(?:point)?\b|access to this page has been denied/i);

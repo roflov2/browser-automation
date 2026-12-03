@@ -17,6 +17,13 @@ CHECKING = """<!doctype html><html><body><h1>Just a moment...</h1>
 <p>Still here after a few seconds? <a href="#">Contact us</a>.</p></body></html>"""
 SLIDER = """<!doctype html><html><body><h2>Verification Required</h2><p>Slide right to secure your access</p>
 <div role="slider" aria-label="slider"></div></body></html>"""
+CHALLENGE = (
+    "<!doctype html><html><body><h1>Checkout</h1>"
+    + "<p>Enter your email address. Next.</p>" * 80
+    + '<div style="position: absolute; top: 0; left: 100px"><iframe title="recaptcha challenge expires in two minutes"'
+    + ' width="400" height="580"></iframe></div></body></html>'
+)
+HIDDEN_CHALLENGE = CHALLENGE.replace('<div style="', '<div style="visibility: hidden; ')
 STORE = (
     "<!doctype html><html><body><h1>Socks</h1>"
     + "<p>3 pack ankle socks $2.75. Add to cart.</p>" * 60
@@ -25,7 +32,9 @@ STORE = (
 
 
 @needs_chrome
-@pytest.mark.parametrize(("html", "seen"), [(CHECKING, True), (SLIDER, True), (STORE, False)])
+@pytest.mark.parametrize(
+    ("html", "seen"), [(CHECKING, True), (SLIDER, True), (CHALLENGE, True), (HIDDEN_CHALLENGE, False), (STORE, False)]
+)
 def test_a_bot_check_page_is_recognised(tmp_path: Path, html: str, seen: bool) -> None:
     assert bool(on_page(html, tmp_path, bot_check)) is seen
 
