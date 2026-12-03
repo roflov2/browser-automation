@@ -436,6 +436,14 @@ JS_FIELD_VALUE = r"""(xpath => {
     return { value: String(field.value || ''), type: (field.getAttribute('type') || 'text').toLowerCase(),
              maxlength: field.maxLength > 0 ? field.maxLength : null, invalid, prefix };
 })"""
+# Take the focus off a field the way a person moving on does, so a form that checks fields on blur checks it.
+JS_BLUR = r"""(xpath => {
+    const el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    if (!el || document.activeElement !== el) return false;
+    el.blur();
+    return true;
+})"""
+BLUR_SETTLE_S = 0.3
 JS_FOCUS_AND_SELECT = r"""(xpath => {
     let el = null;
     try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
@@ -511,8 +519,15 @@ async def _fit_phone(page: Any, action: Any, variables: dict[str, str]) -> None:
     current = None
     if page is not None and action is not None:
         current = await field_value(page, str(getattr(action, "selector", "") or ""))
-    found = current or {}
-    variables["phone"] = phone_for_field(variables["phone"], str(found.get("value") or found.get("prefix") or ""))
+    variables["phone"] = phone_for_field(variables["phone"], phone_context(current or {}))
+
+
+def phone_context(found: dict[str, Any]) -> str:
+    """What the phone field shows before the number: its value when that is a country code ('+61 '), else the code
+    drawn beside it or given in its hint. A national number already typed there does not hide the code (Anaconda:
+    retyping over '491570156' wrote '0491570156', which the '+61' field refused)."""
+    value, prefix = str(found.get("value") or ""), str(found.get("prefix") or "")
+    return value if COUNTRY_PREFIX.match(value) or not prefix else prefix
 
 async def field_value(page: Any, selector: str) -> dict[str, Any] | None:
     xpath = selector.removeprefix("xpath=") if selector.startswith(("xpath=", "/")) else ""
@@ -541,6 +556,13 @@ async def _retype_if_invalid(page: Any, selector: str, typed: str, found: dict[s
     'invalid' through 30 steps). Typed once more key by key. A note for the history, None if it was valid."""
     if not found.get("invalid"):
         return None
+    # A form that checks a field when it loses focus (Angular's updateOn 'blur') marks it invalid until then: the
+    # scan read Anaconda's accepted '491570156' as invalid, and the model typed the number again.
+    if await safe_evaluate(page, f"{JS_BLUR}({json.dumps(selector.removeprefix('xpath='))})", default=False):
+        await asyncio.sleep(BLUR_SETTLE_S)
+        again = await field_value(page, selector)
+        if again is not None and not again.get("invalid"):
+            return None
     log.info("  The field shows the text but the page marks it invalid; typing it again key by key")
     focused, again = await _retype(page, selector, typed)
     if focused and again is not None and not again.get("invalid"):

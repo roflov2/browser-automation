@@ -160,3 +160,12 @@ def test_a_country_code_drawn_beside_the_field_is_read(tmp_path: Path) -> None:
     assert on_page(PREFIXED_MOBILE, tmp_path / "m3", read("//input[@id='m3']"))["prefix"] == "+61"  # example hint
     (tmp_path / "p").mkdir()
     assert on_page(PREFIXED_MOBILE, tmp_path / "p", read("//input[@id='p']"))["prefix"] == ""
+
+
+def test_a_number_already_typed_does_not_hide_the_country_code() -> None:
+    from checkout_navigator.engine.navigator import phone_context, phone_for_field  # noqa: PLC0415
+
+    retyped = phone_context({"value": "491570156", "prefix": "+61"})
+    assert phone_for_field("0491 570 156", retyped) == "491570156"
+    assert phone_for_field("0491 570 156", phone_context({"value": "+61 ", "prefix": ""})) == "491570156"
+    assert phone_for_field("0491 570 156", phone_context({"value": "0491570156", "prefix": ""})) == "0491570156"
