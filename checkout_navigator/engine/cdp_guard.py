@@ -129,7 +129,9 @@ FINAL_PURCHASE = re.compile(
     r"|\bsubmit\s*(my\s*)?(payment|order)\b|\bconfirm\s*(and|&|\+)\s*pay\b|\bpay\s*(securely|and\s*book)\b"
     # "Buy now" is deliberately absent: on product pages it is an express route TO checkout, not a payment.
     r"|\bpurchase\s*now\b|\bpay\s*\$\s*\d|\bpay\s*(a\$|aud|usd)\s*\d|\bconfirm\s*(the\s*)?booking\b"
-    r"|\bbook\s*and\s*pay\b|\bauthori[sz]e\s*payment\b",
+    r"|\bbook\s*and\s*pay\b|\bauthori[sz]e\s*payment\b"
+    # A checkout's 'CONFIRM ORDER' places it (it was clicked on a payment page), but not 'Confirm order details'.
+    r"|\bconfirm\s*(?:my\s*|your\s*|the\s*)?order\b(?!\s*(?:details|summary|information|below)\b)",
     re.IGNORECASE,
 )
 # Fields that take payment details: never typed into.

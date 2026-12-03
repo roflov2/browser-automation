@@ -1613,6 +1613,19 @@ async def _guard_stop(stagehand: Any, page: Any, step: int, context: dict[str, A
     return None
 
 
+def _decision_end(
+    decision: NextAction, step: int, url: str, history: list[str], entry: EntryClassification
+) -> dict[str, Any] | None:
+    """The run's end when the decision is one: the model stopped short of a final-purchase button that is on the page
+    (DONE), or reported a genuine block (BLOCKED). None otherwise."""
+    if decision.purchase_next:
+        return _done("DONE", step, url, stopped_by="purchase_next", refused=decision.reason[:200], history=history,
+                     entry=entry)  # fmt: skip
+    if decision.blocked_reason:
+        return _done("BLOCKED", step, url, reason=decision.blocked_reason, history=history, entry=entry)
+    return None
+
+
 async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
     """The control loop behind `reach_checkout`."""
     hints: dict[str, Any] = context.get("hints") or {}
@@ -1658,8 +1671,8 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         await snapshot(
             page, context, f"step-{step + 1:02d}_{decision.instruction or ('stuck' if decision.stuck else 'blocked')}"
         )
-        if decision.blocked_reason:
-            return _done("BLOCKED", step, elements.url, reason=decision.blocked_reason, history=history, entry=entry)
+        if (result := _decision_end(decision, step, elements.url, history, entry)) is not None:
+            return result
         if decision.stuck:
             # Not a CAPTCHA or sign-in wall: the model just saw no way forward. Recover as for stagnation; the step
             # budget still bounds the loop, so a truly stuck run ends as MAX_STEPS_EXCEEDED.

@@ -22,7 +22,14 @@ from pydantic import BaseModel, Field
 
 from checkout_navigator.config import CHOSEN_PERSONA_FIELDS, SYSTEM_PROMPT
 from checkout_navigator.engine.archetype import ADD_TO_CART, CART_PATH, SiteArchetype, ignore_clause, is_product_page
-from checkout_navigator.engine.cdp_guard import DESCRIBE_LIMIT, Observation, safe_evaluate, with_frame_retry
+from checkout_navigator.engine.cdp_guard import (
+    DESCRIBE_LIMIT,
+    OWN_NAME,
+    Observation,
+    final_purchase_match,
+    safe_evaluate,
+    with_frame_retry,
+)
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +45,7 @@ PAYMENT_PROCESSORS = re.compile(
 PAYMENT_ACTION = re.compile(
     r"\bplace\s*(my\s*|your\s*)?order\b|\bpay\s*now\b|\bcomplete\s*(my\s*)?purchase\b|\bpay\s*with\s*card\b"
     r"|\bsubmit\s*payment\b|\bconfirm\s*(and|&)\s*pay\b|\buse\s+this\s+payment\s+method\b"
+    r"|\bconfirm\s*(?:my\s*|your\s*|the\s*)?order\b(?!\s*(?:details|summary|information|below)\b)"
     # 'Pay $42.49', but not an instalment offer on a product page ('or pay $5.31 per fortnight', 'pay $10 x 4').
     r"|\bpay\s*\$\s*[\d.,]++(?!\s*(?:/|per\b|a\s+(?:week|fortnight|month)|weekly|fortnightly|monthly|x\s*\d"
     r"|in\s+\d|over\b|for\s+\d|instal|interest|today\b))",
@@ -227,6 +235,7 @@ class NextAction:
     blocked_reason: str | None = None
     reason: str = ""
     stuck: bool = False  # the model saw no way forward, but nothing actually blocks the page: treat as stagnation
+    purchase_next: bool = False  # the model stopped because the next click would buy, and that button is on the page
     missing_label: str | None = None  # a click on a quoted label that no observed element or page control carries
 
 
@@ -1480,6 +1489,26 @@ def block_from_instruction(decision: NextActionModel, context: dict[str, Any]) -
     decision.instruction = None
 
 
+# A blocked_reason that stops because the next click would buy ("... the 'CONFIRM ORDER' button, which constitutes a
+# purchase action, and is not allowed"): with such a button on the page, that is the payment wall.
+PURCHASE_NEXT = re.compile(
+    r"\bpurchase\b|\bplac(?:e|es|ing)\s+(?:the\s+|an?\s+)?order\b|\bcomplet\w*\s+(?:the\s+)?(?:order|payment)\b"
+    r"|\bpay(?:ment)?\s+(?:action|step)\b|\bcharge\b",
+    re.IGNORECASE,
+)
+
+
+def purchase_button_on_page(observed: Observation) -> str | None:
+    """The own name of a final-purchase button among the observed elements or page controls, if there is one."""
+    names = []
+    for action in observed.actions:
+        description = str(getattr(action, "description", "") or "")
+        own = OWN_NAME.match(description)
+        names.append(own.group("name") if own else description)
+    names += [str(c.get("text") or c.get("label") or "") for c in observed.controls if isinstance(c, dict)]
+    return next((name for name in names if final_purchase_match(name, strip_negations=False)), None)
+
+
 def _blocked_outcome(decision: NextActionModel, observed: Observation, context: dict[str, Any]) -> NextAction | None:
     """What a reported block comes to: a block written as the instruction is one; a sign-in that only asks for the
     account's email is signed in instead; a genuine block (CAPTCHA, sign-in wall) ends the run; anything else is the
@@ -1491,6 +1520,9 @@ def _blocked_outcome(decision: NextActionModel, observed: Observation, context: 
         return None
     if is_real_block(decision.blocked_reason):
         return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
+    if PURCHASE_NEXT.search(decision.blocked_reason) and (button := purchase_button_on_page(observed)) is not None:
+        log.info("  blocked_reason says the next click would buy, and %r is on the page: the payment wall", button)
+        return NextAction(reason=f"{decision.blocked_reason} ({button!r} is on the page)", purchase_next=True)
     log.info("  blocked_reason %r names no CAPTCHA / sign-in wall; treating the step as stuck",
              decision.blocked_reason)  # fmt: skip
     return NextAction(stuck=True, reason=decision.blocked_reason)
