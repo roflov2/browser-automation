@@ -1279,6 +1279,15 @@ JS_SCAN = (
         if (getComputedStyle(el).cursor !== 'pointer') continue;
         seen.push([el, document, null]);
     }
+    // A header cart icon drawn as a <span aria-label="0 items currently in your cart"> with only a pointer cursor: no
+    // text, so the pass above skips it, and an added item had no way to the bag.
+    for (const el of document.querySelectorAll('[aria-label]')) {
+        if (seen.length >= 3000) break;
+        if (!/\b(?:cart|bag|basket|trolley)\b/i.test(el.getAttribute('aria-label') || '')) continue;
+        if (!vis(el) || el.matches(sel) || el.closest(sel) || el.querySelector(sel)) continue;
+        if (getComputedStyle(el).cursor !== 'pointer' && getComputedStyle(el.parentElement || el).cursor !== 'pointer') continue;
+        seen.push([el, document, null]);
+    }
     // A short action drawn as plain text with only a pointer cursor: <span class="chg-loc">Change location</span>
     // beside a cart's 'Set your location' (checkout stays disabled until a postcode is set). The innermost element
     // holding the words, found by its text, not its class.

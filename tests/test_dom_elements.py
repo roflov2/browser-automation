@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 from browser_page import needs_chrome, on_page
 from stagehand._generated.models import Action
 
@@ -524,3 +525,28 @@ def test_a_plain_text_action_with_a_pointer_cursor_is_listed(tmp_path: Path) -> 
     assert "Set your location" not in texts  # no pointer cursor
     assert "Free shipping over $50" not in texts and "Change of mind returns" not in texts
     assert any("Change location" in a.description for a in dom_actions(dom))
+
+
+CART_ICON = """<!doctype html><html><body><header><nav><a href="/">Home</a>
+<span class="mini-cart-icon" aria-label="1 items currently in your cart" style="display: inline-block; width: 24px;
+height: 17px; cursor: pointer"></span></nav></header><main><h1>Boys Boxer Shorts</h1><p>$8.00</p>
+<button>Add to bag</button></main></body></html>"""
+
+
+@needs_chrome
+def test_a_text_less_cart_icon_is_listed(tmp_path: Path) -> None:
+    """The header bag was a <span aria-label> with a pointer cursor: an added item had no way to the bag."""
+    dom = on_page(CART_ICON, tmp_path, scan_dom)
+    assert any("currently in your cart" in str(c.get("label") or c.get("text")) for c in dom["controls"])
+
+
+@pytest.mark.parametrize(
+    ("name", "first"),
+    [("1 items currently in your cart", True), ("Bag (2)", True), ("0 items currently in your cart", False),
+     ("Cart", False)],
+)  # fmt: skip
+def test_a_header_cart_holding_items_ranks_with_the_forward_buttons(name: str, first: bool) -> None:
+    filler = [_control(tag="a", text=f"Product {i} $9.95", xpath=f"/p{i}") for i in range(60)]
+    dom = {"controls": [*filler, _control(tag="span", label=name, region="nav", xpath="/cart")]}
+    selectors = [a.selector for a in dom_actions(dom)]
+    assert ("xpath=/cart" in selectors) is first
