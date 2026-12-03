@@ -138,6 +138,10 @@ def test_the_phone_is_typed_without_spaces_even_with_no_observed_target() -> Non
 
 PREFIXED_MOBILE = """<!doctype html><html><body><form><div class="phone"><span class="code">+61</span>
 <div><input id="m" type="tel" placeholder="Mobile:" maxlength="13"></div></div>
+<div class="phone2" style="display: flex; flex-direction: row-reverse"><div><input id="m2" type="tel"></div>
+<span class="code">+61</span></div>
+<div class="phone3"><div><input id="m3" type="tel" placeholder="Mobile:"></div>
+<span>e.g. +61 412XXXXXX <br> NOTE: Changing this number also updates your address.</span></div>
 <label>Postcode <input id="p"></label></form></body></html>"""
 
 
@@ -150,5 +154,9 @@ def test_a_country_code_drawn_beside_the_field_is_read(tmp_path: Path) -> None:
         return lambda page: page.evaluate(f"{JS_FIELD_VALUE}({json.dumps(xpath)})")
 
     assert on_page(PREFIXED_MOBILE, tmp_path, read("//input[@id='m']"))["prefix"] == "+61"
+    (tmp_path / "m2").mkdir()
+    assert on_page(PREFIXED_MOBILE, tmp_path / "m2", read("//input[@id='m2']"))["prefix"] == "+61"  # box after it
+    (tmp_path / "m3").mkdir()
+    assert on_page(PREFIXED_MOBILE, tmp_path / "m3", read("//input[@id='m3']"))["prefix"] == "+61"  # example hint
     (tmp_path / "p").mkdir()
     assert on_page(PREFIXED_MOBILE, tmp_path / "p", read("//input[@id='p']"))["prefix"] == ""

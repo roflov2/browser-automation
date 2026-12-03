@@ -421,13 +421,18 @@ JS_FIELD_VALUE = r"""(xpath => {
     const invalid = field.getAttribute('aria-invalid') === 'true'
         || /(^|\s)(ng-invalid|is-invalid|invalid)(\s|$)/.test(field.className || '');
     // A country code drawn beside the field ('+61' in a box before a mobile input), not in its value.
+    // Found as a container a few levels up whose only text is the code (the field's own value is not in innerText),
+    // wherever the box sits in it, before or after the input, and that holds no other field. Or the field's own hint
+    // gives its example in that form (Anaconda: no box, and 'e.g. +61 412XXXXXX' under it refused '0491570156').
     let prefix = '';
-    for (let n = field, i = 0; n && i < 3 && !prefix; n = n.parentElement, i++)
-        for (let sib = n.previousElementSibling; sib && !prefix; sib = sib.previousElementSibling) {
-            const t = (sib.innerText || '').trim();
-            if (/^\+\d{1,3}$/.test(t) && !sib.querySelector('input, select, textarea')) prefix = t;
-            if (t) break;
-        }
+    for (let n = field.parentElement, i = 0; n && i < 4 && !prefix; n = n.parentElement, i++) {
+        const t = (n.innerText || '').trim();
+        if (Array.from(n.querySelectorAll('input, select, textarea')).some(f => f !== field && f.type !== 'hidden')) break;
+        const example = t.match(/^(?:e\.?\s?g\.?|example|format)[:\s]*(\+\d{1,3})[\s-]?\d/i);
+        if (/^\+\d{1,3}$/.test(t)) prefix = t;
+        else if (example) prefix = example[1];  // a hint under the field: 'e.g. +61 412XXXXXX'
+        else if (t) break;
+    }
     return { value: String(field.value || ''), type: (field.getAttribute('type') || 'text').toLowerCase(),
              maxlength: field.maxLength > 0 ? field.maxLength : null, invalid, prefix };
 })"""
