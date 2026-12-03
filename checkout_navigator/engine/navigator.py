@@ -87,6 +87,7 @@ from checkout_navigator.engine.classifier import (
     is_cart_panel,
     persona_variables,
     popup_kind,
+    removal_refusal,
     target_matches_instruction,
     typed_field,
     typed_text,
@@ -514,6 +515,8 @@ async def do_step(
     dom = observed.dom if observed is not None else {}
     if collect := collection_refusal(instruction, decision.target, dom, context.get("archetype")):
         raise SelfExplainedRefusal(collect)
+    if keep := removal_refusal(instruction, decision.target, dom, context.get("archetype")):
+        raise SelfExplainedRefusal(keep)
     persona: dict[str, str] = context.get("persona") or {}
     if unknown := unknown_placeholders(instruction, persona):
         # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
