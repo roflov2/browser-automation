@@ -741,6 +741,34 @@ def _page_error_lines(dom: dict[str, Any], limit: int = 3) -> str:
     return "; ".join(f'"{e}"' for e in errors[:limit])
 
 
+# The page asks for a choice it does not name ('Please make a choice' on a configurator).
+CHOOSE_PROMPT = re.compile(
+    r"\b(?:make|select|choose|pick)\s+(?:a|an|your)\s+(?:choice|option|selection|configuration)\b"
+    r"|\bplease\s+(?:select|choose)\b", re.IGNORECASE
+)
+
+
+def unchosen_groups_in_order(controls: Sequence[Any], limit: int = 3) -> str:
+    """The pick-one groups with no option chosen, top to bottom: "'Storage' ('Nightfall, 1 TB SSD', ...)". Options
+    with no group name are grouped by the product card they sit in. '' when every group has its choice."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for control in controls:
+        if not isinstance(control, dict) or not _is_single_choice(control) or control.get("cross_sell"):
+            continue
+        key = str(control.get("group") or "").strip() or str(control.get("card") or "").strip()
+        if key:
+            groups.setdefault(key, []).append(control)
+    parts = []
+    for key, options in sorted(groups.items(), key=lambda kv: min(int(c.get("y") or 0) for c in kv[1])):
+        enabled = [c for c in options if _can_choose(c)]
+        if any(c.get("checked") for c in options) or len(options) < 2 or not enabled:
+            continue
+        names = _option_names(enabled)
+        more = ", ..." if len(names) > 2 else ""
+        parts.append(f"'{_shown(key, 40)}' ({', '.join(repr(_shown(n, 50)) for n in names[:2])}{more})")
+    return "; ".join(parts[:limit])
+
+
 def form_blockers(dom: dict[str, Any], address_pending: bool = False) -> list[str]:
     """What must be fixed before a submit button can work, most important first: field errors, what the page says
     (a message that belongs to no field), an unfinished address lookup, required fields still empty, and empty fields
@@ -751,6 +779,10 @@ def form_blockers(dom: dict[str, Any], address_pending: bool = False) -> list[st
         blockers.append(f"field errors: {_error_lines(gaps.errors)}")
     if page_errors := _page_error_lines(dom):
         blockers.append(f"the page says: {page_errors}")
+    if any(CHOOSE_PROMPT.search(str(e)) for e in dom.get("page_errors") or []) and (
+        missing := unchosen_groups_in_order(dom.get("controls") or [])
+    ):
+        blockers.append(f"not chosen yet: {missing}")
     if address_pending:
         blockers.append("the address lookup is not finished (pick its suggestion)")
     if gaps.empty_required:
