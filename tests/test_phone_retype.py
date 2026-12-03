@@ -140,3 +140,23 @@ def test_placeholders_and_other_numbers_are_typed(monkeypatch: pytest.MonkeyPatc
 def test_the_number_without_spaces_stays_a_placeholder_in_the_prompt() -> None:
     dom = {"controls": [{"tag": "input", "type": "tel", "label": "Mobile number", "value": "0491570156"}]}
     assert "'Mobile number' = '%phone%'" in form_state(dom, NavigatorConfig().context()["persona"])
+
+
+# Angular with updateOn 'blur': the field stays ng-invalid while it has the focus, and is checked when it loses it.
+CHECKED_ON_BLUR = page_with(
+    "<input id='m' type='tel' class='ng-invalid'>"
+    "<script>const m = document.getElementById('m'); m.addEventListener('blur', () => {"
+    " m.className = /^\\d{9}$/.test(m.value) ? 'ng-valid' : 'ng-invalid'; });</script>"
+)
+
+
+@needs_chrome
+def test_a_field_checked_on_blur_is_not_typed_again(tmp_path: Path) -> None:
+    """Anaconda's mobile took '491570156' but read invalid while focused; the retype then wrote '0491570156'."""
+
+    async def check(page: Any) -> Any:
+        await page.evaluate("(() => { const f = document.getElementById('m'); f.focus(); f.value = '491570156'; })()")
+        note = await keep_typed_text(page, FIELD, "491570156")
+        return note, await page.evaluate("document.getElementById('m').className")
+
+    assert on_page(CHECKED_ON_BLUR, tmp_path, check) == (None, "ng-valid")
