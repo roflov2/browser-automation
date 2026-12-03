@@ -1156,7 +1156,16 @@ JS_SCAN = (
         // A large frame the scan cannot read (another site's hosted checkout form filling the page): its controls
         // are not in the scan, so cdp_observe asks observe(), which reads frames, when the scan has little else.
         const fr = f.getBoundingClientRect();
-        if (!readable && vis(f) && fr.width * fr.height >= 0.2 * innerWidth * innerHeight) out.opaque_frame = true;
+        if (!readable && vis(f) && fr.width * fr.height >= 0.2 * innerWidth * innerHeight) {
+            out.opaque_frame = true;
+            // Held in a fixed box and on top where it sits: a popup drawn in another site's frame (a sign-up form over
+            // the cart dialog), whose close button the scan cannot see.
+            let fixed = null;
+            for (let n = f.parentElement; n && n !== document.body; n = n.parentElement)
+                if (getComputedStyle(n).position === 'fixed') { fixed = n; break; }
+            const top = document.elementFromPoint(fr.left + fr.width / 2, fr.top + fr.height / 2);
+            if (fixed && top && (top === f || fixed.contains(top))) out.frame_popup = true;
+        }
     }
     // A popup no selector below names (a 'PERKS $10 coupon' box fixed in a corner, a cart drawer over a dimmed
     // backdrop): found by where it sits. Its buttons are listed, and tagged in_popup among the controls.
@@ -1559,6 +1568,21 @@ async def scan_dom(page: Any) -> dict[str, Any]:
     return scanned if isinstance(scanned, dict) else {}
 
 
+FRAME_POPUP_INSTRUCTION = "Find the close (X) or 'No thanks' button of the popup shown over the page"
+
+
+async def _frame_popup_close(stagehand: Any, options: dict[str, Any]) -> list[Any]:
+    """A popup drawn in another site's frame covers the page: observe() reads frames, so it is asked for that popup's
+    close button alone, put first among the scan's elements. Empty if it finds none."""
+    log.info("  a popup in a frame covers the page; asking observe() for its close button")
+    try:
+        result = await with_frame_retry(lambda: stagehand.observe(FRAME_POPUP_INSTRUCTION, **options), "observe")
+    except BROWSER_ERRORS as error:
+        log.warning("  observe failed (%s)", str(error)[:160])
+        return []
+    return list(result.data or [])[:2]
+
+
 async def cdp_observe(
     stagehand: Any, page: Any, instruction: str = OBSERVE_INSTRUCTION, *, from_dom: bool = False, **options: Any
 ) -> Observation:
@@ -1575,6 +1599,8 @@ async def cdp_observe(
         log.info("  a large frame the scan cannot read fills the page (%d other elements); asking observe()",
                  len(actions))  # fmt: skip
         actions = []
+    if from_dom and actions and dom and dom.get("frame_popup"):
+        actions = [*(await _frame_popup_close(stagehand, options)), *actions]
     if from_dom and actions:
         log.debug("  elements from the DOM scan: %d (no observe call)", len(actions))
     else:
@@ -2013,7 +2039,8 @@ JS_CLICKABLE = (
                 const selfCover = !!(cover && own && !shell && own.contains(cover));
                 if (cover && !cover.contains(el) && !selfCover) {
                     const text = clean(cover.innerText || cover.getAttribute('aria-label') || '').slice(0, 40);
-                    reason = `covered by '${text || 'a fixed element'}'`;
+                    const framed = !text && cover.querySelector('iframe');
+                    reason = `covered by '${text || (framed ? 'a popup in a frame; close it first' : 'a fixed element')}'`;
                 }
             }
         } finally {

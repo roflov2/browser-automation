@@ -46,3 +46,34 @@ def test_observe_is_asked_when_a_frame_fills_the_page(monkeypatch: pytest.Monkey
     monkeypatch.setattr(cdp_guard, "scan_dom", fake_scan)
     observed = asyncio.run(cdp_observe(SimpleNamespace(observe=observe), FakePage(), from_dom=True))
     assert asked and [a.description for a in observed.actions] == ["First Name"]
+
+
+FRAME_POPUP = """<!doctype html><html><body><main><h1>1 items added to your basket</h1>
+<button>Continue Shopping</button><button>Go to cart</button></main>
+<div style="position: fixed; inset: 0; z-index: 10000; background: rgba(0,0,0,.6)">
+<iframe sandbox srcdoc="<h1>Sign up &amp; save</h1><button>Close</button>"
+ style="position: absolute; left: 10vw; top: 10vh; width: 70vw; height: 70vh; border: 0"></iframe></div></body></html>"""
+
+
+@needs_chrome
+def test_a_frame_held_over_the_page_is_a_frame_popup(tmp_path: Path) -> None:
+    assert on_page(FRAME_POPUP, tmp_path, scan_dom).get("frame_popup") is True
+    (tmp_path / "plain").mkdir()
+    assert not on_page(FRAMED, tmp_path / "plain", scan_dom).get("frame_popup")
+
+
+def test_a_frame_popups_close_button_comes_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sign-up form in another site's frame covered the cart dialog; its close button was not in the scan."""
+    controls = [{"tag": "button", "text": f"Button {i}", "xpath": f"/html[1]/body[1]/b[{i}]"} for i in range(10)]
+    dom = {"opaque_frame": True, "frame_popup": True, "controls": controls}
+
+    async def fake_scan(_page: Any) -> dict[str, Any]:
+        return dom
+
+    async def observe(_instruction: str, **_options: Any) -> Any:
+        return SimpleNamespace(data=[SimpleNamespace(selector="xpath=//iframe//button[1]", description="Close",
+                                                     method="click", arguments=[])])  # fmt: skip
+
+    monkeypatch.setattr(cdp_guard, "scan_dom", fake_scan)
+    observed = asyncio.run(cdp_observe(SimpleNamespace(observe=observe), FakePage(), from_dom=True))
+    assert observed.actions[0].description == "Close" and len(observed.actions) == 11
