@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -133,3 +134,21 @@ def test_the_phone_is_typed_without_spaces_even_with_no_observed_target() -> Non
     variables = {"phone": "0491 570 156"}
     asyncio.run(_fit_phone(None, None, variables))
     assert variables["phone"] == "0491570156"
+
+
+PREFIXED_MOBILE = """<!doctype html><html><body><form><div class="phone"><span class="code">+61</span>
+<div><input id="m" type="tel" placeholder="Mobile:" maxlength="13"></div></div>
+<label>Postcode <input id="p"></label></form></body></html>"""
+
+
+@needs_chrome
+def test_a_country_code_drawn_beside_the_field_is_read(tmp_path: Path) -> None:
+    """A mobile field after a '+61' box failed its pattern on '0491570156': the box's code was not seen."""
+    from checkout_navigator.engine.navigator import JS_FIELD_VALUE  # noqa: PLC0415
+
+    def read(xpath: str) -> Any:
+        return lambda page: page.evaluate(f"{JS_FIELD_VALUE}({json.dumps(xpath)})")
+
+    assert on_page(PREFIXED_MOBILE, tmp_path, read("//input[@id='m']"))["prefix"] == "+61"
+    (tmp_path / "p").mkdir()
+    assert on_page(PREFIXED_MOBILE, tmp_path / "p", read("//input[@id='p']"))["prefix"] == ""

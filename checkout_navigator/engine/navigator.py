@@ -420,8 +420,16 @@ JS_FIELD_VALUE = r"""(xpath => {
     // Invalid by the page's own form code: aria-invalid, or a framework's invalid class (ng-invalid, is-invalid).
     const invalid = field.getAttribute('aria-invalid') === 'true'
         || /(^|\s)(ng-invalid|is-invalid|invalid)(\s|$)/.test(field.className || '');
+    // A country code drawn beside the field ('+61' in a box before a mobile input), not in its value.
+    let prefix = '';
+    for (let n = field, i = 0; n && i < 3 && !prefix; n = n.parentElement, i++)
+        for (let sib = n.previousElementSibling; sib && !prefix; sib = sib.previousElementSibling) {
+            const t = (sib.innerText || '').trim();
+            if (/^\+\d{1,3}$/.test(t) && !sib.querySelector('input, select, textarea')) prefix = t;
+            if (t) break;
+        }
     return { value: String(field.value || ''), type: (field.getAttribute('type') || 'text').toLowerCase(),
-             maxlength: field.maxLength > 0 ? field.maxLength : null, invalid };
+             maxlength: field.maxLength > 0 ? field.maxLength : null, invalid, prefix };
 })"""
 JS_FOCUS_AND_SELECT = r"""(xpath => {
     let el = null;
@@ -481,7 +489,8 @@ COUNTRY_PREFIX = re.compile(r"^\s*\+\d{1,3}\s*$")
 def phone_for_field(phone: str, current: str) -> str:
     """The phone number to type into a field that already holds `current`, without spaces: a field that checks
     '10 numbers only' rejects '0491 570 156', and none rejects '0491570156'. A field that shows only a country code
-    ('+61') keeps it and takes the national number without its trunk 0 ('+61 0491...' was rejected as not a mobile)."""
+    ('+61'), in its value or in a box beside it, keeps it and takes the national number without its trunk 0 ('+61
+    0491...' was rejected as not a mobile; a field after a '+61' box failed its pattern on '0491570156')."""
     digits = re.sub(r"\s+", "", phone)
     if COUNTRY_PREFIX.match(current) and digits.startswith("0"):
         return digits[1:]
@@ -497,7 +506,8 @@ async def _fit_phone(page: Any, action: Any, variables: dict[str, str]) -> None:
     current = None
     if page is not None and action is not None:
         current = await field_value(page, str(getattr(action, "selector", "") or ""))
-    variables["phone"] = phone_for_field(variables["phone"], str((current or {}).get("value") or ""))
+    found = current or {}
+    variables["phone"] = phone_for_field(variables["phone"], str(found.get("value") or found.get("prefix") or ""))
 
 async def field_value(page: Any, selector: str) -> dict[str, Any] | None:
     xpath = selector.removeprefix("xpath=") if selector.startswith(("xpath=", "/")) else ""
