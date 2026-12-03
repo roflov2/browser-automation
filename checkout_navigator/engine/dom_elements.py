@@ -233,10 +233,19 @@ def _one_link_per_card(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [c for c in controls if not _card_key(c) or id(c) in keep]
 
 
+def _page_copy_first(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A button in a bar pinned to the screen (the scan's `pinned`) with the same name as an available button on the
+    page itself is dropped: a sticky 'Add to cart' bar's copy fades out as the page scrolls to it, and was refused as
+    greyed out while the page's own button worked, so the run went from product to product for 20 steps."""
+    on_page = {_name(c).strip().lower() for c in controls
+               if not c.get("pinned") and not c.get("unavailable") and _kind(c) == "button"}  # fmt: skip
+    return [c for c in controls if not (c.get("pinned") and _kind(c) == "button" and _name(c).strip().lower() in on_page)]
+
+
 def dom_actions(dom: dict[str, Any], limit: int = MAX_ELEMENTS) -> list[Action]:
     """The scan's controls as ranked observe()-style actions, at most `limit`, one per xpath."""
     controls = [c for c in dom.get("controls") or [] if isinstance(c, dict) and usable(c)]
-    controls = _one_link_per_card(_mark_facets(controls))
+    controls = _page_copy_first(_one_link_per_card(_mark_facets(controls)))
     ranked = sorted(enumerate(controls), key=lambda ic: (-_score(ic[1]), int(ic[1].get("y") or 0), ic[0]))
     seen: set[str] = set()
     actions = []

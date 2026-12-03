@@ -422,3 +422,26 @@ def test_an_open_dialog_inside_the_footer_after_a_full_screen_keeps_its_buttons(
     top = on_page(BAG_DRAWER_IN_FOOTER, tmp_path, check)
     assert any(d.startswith("'CHECKOUT' link") and "in the footer" not in d for d in top)
     assert any(d.startswith("'VIEW BAG' link") for d in top)
+
+
+PINNED_COPY = """<!doctype html><html><body><main><h1>Massager</h1><p>$19</p>
+<div><button id="own">ADD TO CART</button></div><div style="height: 2000px"></div>
+<div style="position: fixed; top: 0; left: 0; right: 0; background: #fff; opacity: 0.4"><span>Massager $19</span>
+<button id="pinned">ADD TO CART</button><button>Compare</button></div></main></body></html>"""
+
+
+@needs_chrome
+def test_a_pinned_bars_copy_of_a_page_button_is_left_out(tmp_path: Path) -> None:
+    """A sticky 'Add to cart' bar fades out as the page scrolls: its copy was refused as greyed out."""
+    dom = on_page(PINNED_COPY, tmp_path, scan_dom)
+    pinned = [c for c in dom["controls"] if c.get("pinned")]
+    assert {c["text"] for c in pinned} == {"ADD TO CART", "Compare"}
+    names = [a.description for a in dom_actions(dom)]
+    assert sum("ADD TO CART" in n for n in names) == 1
+    assert any("Compare" in n for n in names)  # a pinned button with no copy on the page stays
+
+
+def test_a_pinned_button_is_kept_when_the_pages_own_is_unavailable() -> None:
+    dom = {"controls": [_control(text="Add to cart", xpath="/a", unavailable="sold out"),
+                        _control(text="Add to cart", xpath="/b", pinned=True)]}  # fmt: skip
+    assert "xpath=/b" in [a.selector for a in dom_actions(dom)]
