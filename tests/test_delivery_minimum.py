@@ -35,6 +35,25 @@ def test_the_retail_line_says_raise_the_quantity() -> None:
     assert delivery_minimum_line({}, SiteArchetype.CATALOG_RETAIL) == ""
 
 
+def test_a_minimum_seen_at_checkout_is_repeated_on_the_bag_page() -> None:
+    """The minimum shows only at checkout; back in the bag, where the quantity is raised, it must still be said."""
+    from checkout_navigator.engine.cdp_guard import Observation  # noqa: PLC0415
+    from checkout_navigator.engine.classifier import _form_state_text  # noqa: PLC0415
+
+    context: dict[str, Any] = {"archetype": SiteArchetype.CATALOG_RETAIL, "persona": {}}
+    checkout = Observation(
+        url="https://shop.example/checkout", dom={"delivery_minimum": "Shop for $15 or more to qualify for delivery"}
+    )
+    bag = Observation(
+        url="https://shop.example/cart", dom={"controls": [{"tag": "button", "text": "Continue to check-out"}]}
+    )
+    assert "the page says" in _form_state_text(checkout, context)
+    line = _form_state_text(bag, context)
+    assert "checkout said 'Shop for $15 or more" in line and "raise this item's quantity" in line
+    fresh: dict[str, Any] = {"archetype": SiteArchetype.CATALOG_RETAIL, "persona": {}}
+    assert "Delivery minimum" not in _form_state_text(bag, fresh)
+
+
 def test_a_location_prompt_with_no_field_names_the_control_that_opens_one() -> None:
     """Priceline: 'Please enter your postcode to check stock availability' with only 'Change location' on the page."""
     from checkout_navigator.engine.classifier import location_way_line  # noqa: PLC0415
