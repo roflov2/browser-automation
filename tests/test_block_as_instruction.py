@@ -61,6 +61,13 @@ def test_guest_checkout_is_not() -> None:
     refuse_account_creation("Click 'Checkout'", None)
 
 
+def test_closing_a_sign_up_popup_is_not_signing_up() -> None:
+    refuse_account_creation("Click the 'Close' button in the 'Sign up to get first dibs, extra savings' popup", None)
+    refuse_account_creation("Click 'No thanks' on the 'Join now' banner", None)
+    with pytest.raises(SelfExplainedRefusal):
+        refuse_account_creation("Click 'Sign up' in the popup, then 'Close'", None)
+
+
 def _sign_in_page(*extra: dict[str, object]) -> object:
     from stagehand._generated.models import Action  # noqa: PLC0415
 
