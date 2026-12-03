@@ -489,3 +489,20 @@ def test_an_add_new_address_tile_is_listed(tmp_path: Path) -> None:
     """A checkout's delivery step showed no address form until its '+ ADD NEW ADDRESS' tile (a div) was clicked."""
     dom = on_page(ADD_TILE, tmp_path, scan_dom)
     assert "+ ADD NEW ADDRESS" in [c["text"] for c in dom["controls"]]
+
+
+HIDDEN_RADIOS = """<!doctype html><html><body><main><h1>Delivery method</h1><fieldset>
+<label><input type="radio" name="ship" style="opacity: 0; position: absolute"><span>Standard Shipping</span>
+<s>$9.99</s> <span class="badge">Free</span></label>
+<label><input type="radio" name="ship" style="opacity: 0; position: absolute"><span>Express Shipping</span>
+<span>$14.99</span></label></fieldset></main></body></html>"""
+
+
+@needs_chrome
+def test_a_radio_hidden_under_its_styled_label_is_not_greyed_out(tmp_path: Path) -> None:
+    """Shipping radios drawn by their labels (the native input at opacity 0) were both called greyed out, so the
+    model was told no delivery was available and to remove the item."""
+    dom = on_page(HIDDEN_RADIOS, tmp_path, scan_dom)
+    radios = [c for c in dom["controls"] if "Shipping" in str(c.get("option"))]
+    assert len(radios) == 2
+    assert all(not c.get("unavailable") for c in radios)
