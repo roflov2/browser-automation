@@ -454,10 +454,15 @@ def phone_for_field(phone: str, current: str) -> str:
 
 
 async def _fit_phone(page: Any, action: Any, variables: dict[str, str]) -> None:
-    """%phone% into a field that already shows a country code: the national number (`phone_for_field`)."""
-    if "phone" in variables and page is not None and action is not None:
+    """%phone% as `phone_for_field` gives it: without spaces always (a step with no observed target typed the spaced
+    persona number, which a '10 numbers only' field rejected), and after a country code the field already shows
+    as the national number."""
+    if "phone" not in variables:
+        return
+    current = None
+    if page is not None and action is not None:
         current = await field_value(page, str(getattr(action, "selector", "") or ""))
-        variables["phone"] = phone_for_field(variables["phone"], str((current or {}).get("value") or ""))
+    variables["phone"] = phone_for_field(variables["phone"], str((current or {}).get("value") or ""))
 
 async def field_value(page: Any, selector: str) -> dict[str, Any] | None:
     xpath = selector.removeprefix("xpath=") if selector.startswith(("xpath=", "/")) else ""

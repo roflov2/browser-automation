@@ -122,3 +122,14 @@ def test_a_phone_field_that_shows_a_country_code_gets_the_national_number() -> N
     assert phone_for_field("0491 570 156", "") == "0491570156"  # a '10 numbers only' check
     assert phone_for_field("0491 570 156", "0400 000 000") == "0491570156"
     assert phone_for_field("+61 491 570 156", "+61") == "+61491570156"
+
+
+def test_the_phone_is_typed_without_spaces_even_with_no_observed_target() -> None:
+    """A step with no target typed the spaced persona number; the field said '10 numbers only starting with 0'."""
+    import asyncio  # noqa: PLC0415
+
+    from checkout_navigator.engine.navigator import _fit_phone  # noqa: PLC0415
+
+    variables = {"phone": "0491 570 156"}
+    asyncio.run(_fit_phone(None, None, variables))
+    assert variables["phone"] == "0491570156"
