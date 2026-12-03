@@ -377,6 +377,9 @@ NEWSLETTER_REFUSAL = (
 )
 
 
+CALLED_CLOSE = re.compile(r"['’\"]\s+(?:close|dismiss)\s+(?:button|icon|link|control|x)\b", re.IGNORECASE)
+
+
 def refuse_account_creation(instruction: str, target: Any) -> None:
     """A click that would create an account, sign up or register is refused: checkout goes on as a guest, and a page
     that only lets a shopper on by signing in is a block to report."""
@@ -390,6 +393,8 @@ def refuse_account_creation(instruction: str, target: Any) -> None:
     # Closing a sign-up popup is not signing up: "Click the 'Close' button in the 'Sign up to get first dibs' popup"
     # was refused four times. The first quoted label, or the target's own name, is what is clicked.
     if DECLINE_WORDS.match(labels[0] if labels else "") or DECLINE_WORDS.match(target_text):
+        return
+    if CALLED_CLOSE.search(instruction):  # "the 'Sign up Now' close button": the popup's title, then what is clicked
         return
     if CLICK_VERB.search(instruction) and (CREATE_ACCOUNT.search(named) or CREATE_ACCOUNT.search(target_text)):
         raise SelfExplainedRefusal(
@@ -442,15 +447,24 @@ def on_visible_twin(action: Any, observed: Observation | None) -> Any:
     return action.model_copy(update={"selector": f"xpath={observed.twins[index]}"})
 
 
+PRODUCT_OPTION_FIELD = re.compile(r"\bsize\b|\bcolou?r\b|\bquantity\b|\bqty\b|\bvariant\b|\bstyle\b", re.IGNORECASE)
+
+
 def refuse_bad_typing(instruction: str, target: Any, observed: Observation | None, manual: bool = False) -> None:
     """A typing step must say what it types: without a placeholder or quoted text, cdp_act's observe() would make
     the text up (it typed a field's own label, 'Suburb', into it). And on a page with an address lookup, the
     suburb, state and postcode are never typed by hand (the lookup's suggestion fills them), unless the run chose
     the page's 'Enter address manually' (`manual`)."""
-    if not TYPE_VERB.search(instruction):
+    if not (verb := TYPE_VERB.search(instruction)):
         return
-    if typed_text(instruction) is None:
+    if (typed := typed_text(instruction)) is None:
         raise SelfExplainedRefusal(NO_TYPED_TEXT)
+    field_words = typed_field(instruction, target) or instruction[verb.end() :]
+    if PLACEHOLDER.search(typed) and PRODUCT_OPTION_FIELD.search(field_words):
+        raise SelfExplainedRefusal(
+            f"{typed} is a shopper detail, never a product option: choose the size, colour or quantity from its own "
+            "options instead"
+        )
     if observed is None or manual:
         return  # after 'Enter address manually' the suburb, state and postcode are typed by hand
     if (message := address_part_refusal(instruction, target, observed.dom)) is not None:
