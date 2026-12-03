@@ -53,6 +53,8 @@ PAYMENT_ACTION = re.compile(
 )
 # A payment action is a button: the payment wall's own submit. Links and text ('Learn more about paying later') are not.
 BUTTON_ROLES = ("button",)
+# One frame holding card number, expiry and CVC together (Stripe's Payment Element: 'Secure payment input frame').
+PAYMENT_INPUT_FRAME = re.compile(r"\bpayment\s+input\b", re.IGNORECASE)
 # Which kind of card field a label names, so card number + expiry + CVV count as three signals, not one each time.
 CARD_KINDS = (
     ("card_number", re.compile(r"card\s*number|card\s*no\b|cc-number|cardnumber", re.IGNORECASE)),
@@ -66,7 +68,7 @@ CARD_KINDS = (
 # payment it offers ('Add a credit or debit card', 'Add your Afterpay account', 'Add PayTo'...). Two or more kinds under
 # such a heading are one input signal; a product page's 'pay with Zip' line has no such heading.
 PAYMENT_HEADING = re.compile(
-    r"^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?payment(?:\s+(?:method|methods|details|information|"
+    r"^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?(?:secure\s+)?payment(?:\s+(?:method|methods|details|information|"
     r"options?))?\s*$",
     re.IGNORECASE,
 )
@@ -74,10 +76,13 @@ PAYMENT_OPTION_KINDS = (
     ("card", re.compile(r"(?:credit|debit)\s*(?:or\s+(?:credit|debit)\s*)?card|add\s+a\s+card|new\s+card", re.IGNORECASE)),
     ("paypal", re.compile(r"pay\s*pal", re.IGNORECASE)),
     ("afterpay", re.compile(r"after\s*pay|clearpay", re.IGNORECASE)),
-    ("zip", re.compile(r"\bzip\s*(?:pay|money|account)\b|your\s+zip\b", re.IGNORECASE)),
+    # Under a payment heading a bare 'Zip' (an option's whole label, a logo's alt) is the instalment service; a field's
+    # 'Zip code' / 'Postcode / Zip' is not.
+    ("zip", re.compile(r"\bzip\s*(?:pay|money|account)\b|your\s+zip\b|^\W*zip\b(?!\s*(?:code|/|-?\s*postal))",
+                       re.IGNORECASE)),
     ("payto", re.compile(r"\bpay\s*to\b(?!\s+(?:the|your|a)\b)", re.IGNORECASE)),
     ("wallet", re.compile(r"apple\s*pay|google\s*pay|g\s*pay\b", re.IGNORECASE)),
-    ("klarna", re.compile(r"klarna|humm\b|latitude\s*pay", re.IGNORECASE)),
+    ("klarna", re.compile(r"klarna|humm\b|latitude\b", re.IGNORECASE)),
     ("bank", re.compile(r"bank\s+(?:transfer|account)|direct\s+debit|poli\b", re.IGNORECASE)),
 )
 
@@ -91,8 +96,11 @@ def payment_options(dom: dict[str, Any]) -> set[str]:
     section = str(dom.get("payment_section") or "")  # the block under a styled payment heading (scan_dom)
     if not section and not any(PAYMENT_HEADING.search(h) for h in headings):
         return set()
-    texts = [f"{c.get('label') or ''} {c.get('text') or ''}" for c in dom.get("controls") or [] if isinstance(c, dict)]
+    # Each of a control's label, text and option on its own, so an option that is just 'Zip' reads as one.
+    texts = [str(c.get(k) or "") for c in dom.get("controls") or [] if isinstance(c, dict)
+             for k in ("label", "text", "option")]  # fmt: skip
     texts.append(section)
+    texts += [str(logo) for logo in dom.get("payment_logos") or []]  # logo-only tiles in a payment block (scan_dom)
     return {kind for kind, pattern in PAYMENT_OPTION_KINDS if any(pattern.search(t) for t in texts)}
 
 
@@ -151,6 +159,8 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
     actions: set[str] = set()
     for frame in frames:  # Stripe/Adyen/Braintree hosted-field iframes are titled after their field
         inputs |= _card_kinds(frame)
+        if PAYMENT_INPUT_FRAME.search(frame):
+            inputs.add("card_input")
     options = payment_options(observed.dom)
     if len(options) >= 2:
         inputs.add("payment_options")
