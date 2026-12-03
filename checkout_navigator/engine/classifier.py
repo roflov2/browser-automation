@@ -768,7 +768,8 @@ def form_state(
     page, or while a submit button is disabled), disabled and available submit buttons, current selections and what
     is inside an open dialog. One line per non-empty category."""
     persona = persona or {}
-    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    # A recommendation block's fields are another product's (Target's 'Often Bought Together' size dropdowns).
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict) and not c.get("cross_sell")]
     gaps = form_gaps(controls)
     empty_required, disabled_buttons = gaps.empty_required, gaps.disabled_buttons
     # The options of an open suggestion / autocomplete list (outside a dialog): something to pick, not a selection.
