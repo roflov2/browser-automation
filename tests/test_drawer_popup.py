@@ -262,3 +262,13 @@ def test_an_order_summary_stuck_beside_the_form_is_not_a_popup(tmp_path: Path) -
     """The model was told to close the 'PRODUCTS Edit ...' overlay, and its 'Back' link left the checkout."""
     dom = scan(HEADER + SUMMARY_SIDEBAR, tmp_path)
     assert dom["overlay"] is False and "popup_controls" not in dom
+
+
+# The same order summary once the page has scrolled: fixed beside the form, over an empty column.
+FIXED_SUMMARY = SUMMARY_SIDEBAR.replace("position: sticky; top: 110px", "position: fixed; top: 110px; right: 2%")
+
+
+@needs_chrome
+def test_an_order_summary_fixed_over_an_empty_column_is_not_a_popup(tmp_path: Path) -> None:
+    dom = scan(HEADER + FIXED_SUMMARY, tmp_path)
+    assert dom["overlay"] is False and "popup_controls" not in dom
