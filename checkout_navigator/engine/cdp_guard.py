@@ -1089,6 +1089,34 @@ JS_POPUP = r"""
             const long = (panel.innerText || panel.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 400);
             found.push({ text, long, controls: popupControls(panel, view), panel });
         }
+        // A cart drawer: a fixed or absolutely placed box taller than half the window, not as wide as it, with a close
+        // control, whose class
+        // says minicart / cart-container / cart-drawer or whose first heading says cart, bag or basket. One that sits
+        // inside the site's fixed <header> has the header as its outermost fixed box, which is site chrome, so the
+        // pass above never finds it (a 'SHOPPING CART' drawer's 'Proceed to Checkout' read as a header link).
+        const CART_BOX = '[class*="minicart" i], [id*="minicart" i], [class*="mini-cart" i], [class*="cart-container" i], '
+            + '[class*="cart-drawer" i], [class*="cart-flyout" i], [class*="cart-panel" i], [class*="bag-drawer" i]';
+        const CART_HEAD = /^\s*(?:your\s+|my\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)\b/i;
+        const candidates = new Set();
+        for (const el of doc.querySelectorAll(CART_BOX)) candidates.add(el);
+        for (const h of doc.querySelectorAll('h1, h2, h3, h4, [role="heading"]'))
+            if (CART_HEAD.test(h.innerText || '')) candidates.add(h);
+        for (const start of candidates) {
+            for (let n = start, i = 0; n && n.nodeType === 1 && n !== doc.body && i < 8; n = n.parentElement, i++) {
+                const s = view.getComputedStyle(n), r = n.getBoundingClientRect();
+                if (s.position !== 'fixed' && s.position !== 'absolute') continue;
+                if (r.height <= view.innerHeight / 2 || r.width >= 0.9 * view.innerWidth || shownArea(n, view) < 1) continue;
+                if (found.some(p => p.panel === n || p.panel.contains(n) || n.contains(p.panel))) break;
+                // Like any popup, it has its own close control (an x link, 'Close').
+                const closable = Array.from(n.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON))
+                    .some(isCloseControl);
+                if (!closable) break;
+                const text = (n.innerText || '').replace(/\s+/g, ' ').trim().replace(/^(?:[×✕✖]\s*)+/, '').slice(0, 60).trim();
+                const long = (n.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+                found.push({ text, long, controls: popupControls(n, view), panel: n });
+                break;
+            }
+        }
         return found;
     };
 """
