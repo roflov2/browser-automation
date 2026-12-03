@@ -159,6 +159,41 @@ async def _arrive(page: Any, hints: dict[str, Any], headless: bool = False) -> N
     await wait_for_hydration(page, float(hints.get("hydration_wait_s") or 10))
 
 
+SCROLL_PAGE = re.compile(r"^\s*scroll\s+(down|up)\b", re.IGNORECASE)
+
+
+async def _scroll_page(
+    page: Any, step: int, decision: NextAction, hints: dict[str, Any], history: list[str]
+) -> bool:
+    """'Scroll down one screen': done on the window itself. Resolved by observe(), it cost a model call and its target
+    was the page wrapper, whose header text (a sign-up link) the never-click list refused. True if it scrolled."""
+    found = SCROLL_PAGE.match(decision.instruction or "")
+    if not found:
+        return False
+    height = float(await safe_evaluate(page, "window.innerHeight", default=900) or 900)
+    delta = int(height * 0.8) * (1 if found.group(1).lower() == "down" else -1)
+    try:
+        await page.scroll(400, height / 2, 0, delta)
+    except BROWSER_ERRORS as error:
+        log.debug("Wheel scroll failed (%s); scrolling with script", error)
+        await safe_evaluate(page, f"window.scrollBy(0, {delta})")
+    await settle(page, int(hints.get("settle_ms") or 1500))
+    history.append(f"step {step}: {decision.instruction} -> ok (scrolled the page)")
+    return True
+
+
+async def _without_acting(
+    page: Any, step: int, decision: NextAction, hints: dict[str, Any], history: list[str]
+) -> bool:
+    """A step that needs no act(): a label the page does not have (nothing clicked, so the next step decides again
+    rather than scroll), or a page scroll. True if the step is done."""
+    if decision.missing_label:
+        history.append(f"step {step}: '{decision.missing_label}' is not on this page; choose from the observed "
+                       "elements")  # fmt: skip
+        return True
+    return await _scroll_page(page, step, decision, hints, history)
+
+
 async def recover_from_stagnation(page: Any, hints: dict[str, Any] | None = None) -> None:
     """Nothing changed since the last step: scroll to reveal off-screen Continue/Checkout buttons and sticky footers."""
     hints = hints or {}
@@ -1555,10 +1590,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
             await recover_from_stagnation(page, hints)
             prev_state = None
             continue
-        if decision.missing_label:
-            # Nothing was clicked, so the page is unchanged: let the next step decide again rather than scroll.
-            history.append(f"step {step}: '{decision.missing_label}' is not on this page; choose from the observed "
-                           "elements")  # fmt: skip
+        if await _without_acting(page, step, decision, hints, history):
             prev_state = None
             continue
 
