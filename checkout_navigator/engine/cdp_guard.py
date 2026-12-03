@@ -904,13 +904,19 @@ JS_POPUP = r"""
     // closeIcon. Not 'closed', 'disclose' or 'enclosure'.
     const CLOSE_ATTR = /(?:^|[\s_-])(?:[cC]lose|[dD]ismiss)(?=$|[\s_A-Z-])|[a-z](?:Close|Dismiss)(?=$|[\s_A-Z-])/;
     const CLOSE_ATTR_CONTROL = 'button, [role="button"]';
+    // A close icon that is not a button at all: a small text-less <div>/<span> whose class or id names it
+    // (<div class="widget-closeButton"><svg/></div> on a cross-sell drawer). Small, so a 'close-up' gallery is not one.
+    const CLOSE_ICON = '[class*="close" i], [class*="dismiss" i], [id*="close" i], [id*="dismiss" i]';
+    const CLOSE_ICON_MAX_PX = 64;
+    const smallIcon = el => { const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.width <= CLOSE_ICON_MAX_PX && r.height <= CLOSE_ICON_MAX_PX; };
     const isCloseControl = el => {
         const own = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
         const label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
         if (CLOSE_TEXT.test(own) || CLOSE_TEXT.test(label) || /close/i.test(el.getAttribute('aria-label') || '')) return true;
-        // An icon-only button (Myer's bag drawer: an svg x in <button data-automation="slide-panel-close-button">)
-        // has no text or label: its attributes name it.
-        if (own || label || !el.matches(CLOSE_ATTR_CONTROL)) return false;
+        // An icon-only button (an svg x in <button data-automation="slide-panel-close-button">) has no text or label:
+        // its attributes name it. So do a small icon element's (CLOSE_ICON).
+        if (own || label || !(el.matches(CLOSE_ATTR_CONTROL) || (el.matches(CLOSE_ICON) && smallIcon(el)))) return false;
         return Array.from(el.attributes).some(a =>
             (a.name === 'id' || a.name === 'class' || a.name === 'name' || a.name.startsWith('data-')) && CLOSE_ATTR.test(a.value));
     };
@@ -951,7 +957,7 @@ JS_POPUP = r"""
         for (let depth = 0; depth < 6 && shownArea(panel, view) >= 0.85 * screen; depth++) {
             const kids = Array.from(panel.children).filter(k => shownArea(k, view) > 0);
             if (!kids.length) return null;
-            const score = k => [Array.from(k.querySelectorAll('button, [role="button"], a, [aria-label]')).some(isCloseControl) ? 1 : 0,
+            const score = k => [Array.from(k.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON)).some(isCloseControl) ? 1 : 0,
                                 k.querySelectorAll(POPUP_BUTTONS).length, shownArea(k, view)];
             kids.sort((a, b) => { const x = score(a), y = score(b);
                 return (y[0] - x[0]) || (y[1] - x[1]) || (y[2] - x[2]); });
@@ -964,7 +970,7 @@ JS_POPUP = r"""
         if (s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05 || r.width < 2 || r.height < 2) return false;
         const big = r.width * r.height >= 0.15 * view.innerWidth * view.innerHeight || (r.width >= 300 && r.height >= 200);
         if (!big || isSiteChrome(box, view)) return false;
-        return Array.from(box.querySelectorAll('button, [role="button"], a, [aria-label]')).some(isCloseControl);
+        return Array.from(box.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON)).some(isCloseControl);
     };
     const popupXpath = el => {
         const parts = [];
@@ -979,7 +985,7 @@ JS_POPUP = r"""
     const popupControls = (panel, view) => {
         const clean = s => (s || '').replace(/\s+/g, ' ').trim();
         const found = [];
-        const nodes = Array.from(panel.querySelectorAll(POPUP_BUTTONS + ', [aria-label]'))
+        const nodes = Array.from(panel.querySelectorAll(POPUP_BUTTONS + ', [aria-label], ' + CLOSE_ICON))
             .filter(el => el.matches(POPUP_BUTTONS) || isCloseControl(el));
         for (const el of nodes) {
             if (found.length >= 12) break;
