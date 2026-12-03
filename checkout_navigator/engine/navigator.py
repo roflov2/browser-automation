@@ -36,6 +36,7 @@ from checkout_navigator.engine.archetype import (
 from checkout_navigator.engine.cdp_guard import (
     BROWSER_ERRORS,
     BROWSER_GONE,
+    DECLINE_WORDS,
     DESCRIBE_LIMIT,
     MANUAL_ADDRESS,
     OWN_NAME,
@@ -273,6 +274,10 @@ def refuse_account_creation(instruction: str, target: Any) -> None:
     # since '5-8' did not register as selected" was refused for 'register').
     labels = QUOTED_LABEL.findall(instruction)
     named = " | ".join(labels) if labels else instruction
+    # Closing a sign-up popup is not signing up: "Click the 'Close' button in the 'Sign up to get first dibs' popup"
+    # was refused four times. The first quoted label, or the target's own name, is what is clicked.
+    if DECLINE_WORDS.match(labels[0] if labels else "") or DECLINE_WORDS.match(target_text):
+        return
     if CLICK_VERB.search(instruction) and (CREATE_ACCOUNT.search(named) or CREATE_ACCOUNT.search(target_text)):
         raise SelfExplainedRefusal(
             "never create an account or sign up: continue as a guest; if the only way on is signing in or creating an "
