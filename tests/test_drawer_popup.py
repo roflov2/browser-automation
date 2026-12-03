@@ -149,7 +149,7 @@ X_ICON = '<svg width="24" height="24" viewBox="0 0 24 24"><path d="M5 5L19 19M19
 
 
 def bag_drawer(close_attrs: str) -> str:
-    """Myer's empty-bag drawer: a fixed panel whose x is an svg in a button with no text, aria-label or title."""
+    """An empty-bag drawer: a fixed panel whose x is an svg in a button with no text, aria-label or title."""
     return (
         '<div style="position: fixed; top: 0; right: 0; width: 500px; height: 100vh; background: #fff; z-index: 1006">'
         f'<div style="position: relative"><h2>Your Bag is empty</h2><button type="submit" {close_attrs}'
@@ -221,3 +221,26 @@ def test_a_drawer_still_updating_is_waited_for(tmp_path: Path) -> None:
         return [str(c.get("text")) for c in (await scan_dom(page))["controls"]]
 
     assert "CHECKOUT NOW" in on_page(UPDATING_DRAWER, tmp_path, check)
+
+
+def cross_sell_drawer(close: str) -> str:
+    """A bottom cross-sell drawer after 'Add to basket' whose x is a text-less <div> with an svg: no button, no role."""
+    return (
+        '<div style="position: fixed; bottom: 0; left: 0; width: 100%; height: 320px; background: #fff; z-index: 50">'
+        f'<div>Often Bought Together</div><a href="/p/1">Running Shorts $20</a><button>Add both to basket</button>{close}</div>'
+    )
+
+
+@needs_chrome
+def test_a_text_less_div_named_close_is_the_drawers_close_control(tmp_path: Path) -> None:
+    icon = f'<div class="widget-closeButton" style="position: absolute; top: 8px; right: 8px; width: 16px">{X_ICON}</div>'
+    dom = scan(HEADER + cross_sell_drawer(icon), tmp_path)
+    assert dom["overlay"] is True
+    assert "Close" in {c["label"] for c in dom["popup_controls"]}
+
+
+@needs_chrome
+def test_a_large_block_named_close_is_not_a_close_control(tmp_path: Path) -> None:
+    gallery = '<div class="close-up-gallery" style="width: 400px; height: 200px"><img alt="" width="400" height="200"></div>'
+    dom = scan(HEADER + cross_sell_drawer(gallery), tmp_path)
+    assert "Close" not in {c["label"] for c in dom.get("popup_controls") or []}
