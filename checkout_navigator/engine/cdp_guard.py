@@ -898,7 +898,10 @@ JS_CHOICE = r"""
     const isSingleChoice = el => isChoice(el)
         && !(el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'checkbox')
         && el.getAttribute('role') !== 'checkbox';
-    const isChecked = el => !!(el.checked || el.getAttribute('aria-checked') === 'true'
+    // A native radio or checkbox knows its own state: Priceline hard-codes aria-checked="true" on all three
+    // unchosen delivery radios, so the model was told Standard Delivery was already selected.
+    const isChecked = el => (el.tagName === 'INPUT' && /^(radio|checkbox)$/i.test(el.type)) ? el.checked
+        : !!(el.checked || el.getAttribute('aria-checked') === 'true'
         || el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true'
         || ['checked', 'on'].includes(el.getAttribute('data-state') || ''));
     const choiceOf = el => {
@@ -2519,6 +2522,26 @@ async def brake_check(page: Any, action: Any, instruction: str | None, never_cli
             )
 
 
+# A native dropdown set by the automation is never focused, so a form that checks its fields when they lose focus
+# (Angular's updateOn 'blur') does not take the choice: Priceline's State read 'Australian Capital Territory', stayed
+# ng-untouched, and 'Continue to payment' stayed disabled. Focus it and move on, as a person does.
+JS_TOUCH_SELECT = r"""(xpath => {
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return false; }
+    if (!el || el.tagName !== 'SELECT') return false;
+    el.focus({ preventScroll: true });
+    el.blur();
+    return true;
+})"""
+
+
+async def _touch_select(page: Any, action: Any, outcome: ActOutcome) -> None:
+    """After a dropdown choice, focus and leave the select (`JS_TOUCH_SELECT`)."""
+    if outcome.success and str(getattr(action, "method", "") or "") == "selectOptionFromDropdown":
+        await safe_evaluate(page, f"{JS_TOUCH_SELECT}({json.dumps(_xpath(outcome.selector))})", default=False)
+
+
 async def _dropdown_check(page: Any, action: Any, description: str) -> None:
     """ActionRefused if a native dropdown choice names an option that is disabled, sold out or greyed out."""
     xpath = _xpath(str(getattr(action, "selector", "") or ""))
@@ -2662,6 +2685,7 @@ async def cdp_act(
             outcome = _outcome(result, action)
     else:
         outcome = _outcome(result, action)
+    await _touch_select(page, action, outcome)
     if settle_after:
         await settle(page, int(hints.get("settle_ms") or 1500))
     after_choice = None
