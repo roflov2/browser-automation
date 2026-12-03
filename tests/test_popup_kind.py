@@ -62,6 +62,13 @@ def test_an_empty_cart_page() -> None:
     assert not cart_is_empty({"headings": ["Your cart (1)"]}, "https://shop.example/cart")
 
 
+def test_a_checkout_with_an_empty_collection_group_is_not_an_empty_cart() -> None:
+    """Anaconda's delivery step: 'CLICK AND COLLECT 0 items' beside 'HOME DELIVERY 1 item'."""
+    headings = ["WELCOME", "ORDER SUMMARY", "CLICK AND COLLECT 0 items", "HOME DELIVERY 1 item"]
+    assert not cart_is_empty({"headings": headings}, "https://shop.example/en-au/checkout/spc")
+    assert cart_is_empty({"headings": ["Your bag", "0 items"]}, "https://shop.example/cart")
+
+
 EMPTY_DRAWER = """<!doctype html><html><body style="margin:0">
   <main><h1>Bath Towel</h1><button>Add to Bag</button></main>
   <div style="position:fixed; top:0; right:0; width:420px; height:100vh; background:#fff; z-index:50">

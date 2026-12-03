@@ -850,12 +850,20 @@ def popup_kind(dom: dict[str, Any]) -> str:
     return "obstacle"
 
 
+SOME_ITEMS = re.compile(r"\b(?:total\s+)?[1-9]\d*\s+items?\b", re.IGNORECASE)
+
+
 def cart_is_empty(dom: dict[str, Any], url: str = "") -> bool:
     """The open cart panel, or the cart page itself (its headings), says the cart is empty."""
     if popup_kind(dom) == "empty":
         return True
     path = urlsplit(url or str(dom.get("url") or "")).path
-    return bool(CART_PATH.search(path)) and any(EMPTY_CART.search(str(h)) for h in dom.get("headings") or [])
+    headings = [str(h) for h in dom.get("headings") or []]
+    # A count of items anywhere says the cart holds them: Anaconda's checkout shows 'CLICK AND COLLECT 0 items'
+    # beside 'HOME DELIVERY 1 item', and the run was sent back to the product page from the delivery step.
+    if any(SOME_ITEMS.search(h) for h in headings):
+        return False
+    return bool(CART_PATH.search(path)) and any(EMPTY_CART.search(h) for h in headings)
 
 
 def overlay_line(dom: dict[str, Any], cart_panel: bool = False) -> str:
