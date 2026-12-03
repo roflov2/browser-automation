@@ -1279,6 +1279,22 @@ JS_SCAN = (
         if (getComputedStyle(el).cursor !== 'pointer') continue;
         seen.push([el, document, null]);
     }
+    // A short action drawn as plain text with only a pointer cursor: <span class="chg-loc">Change location</span>
+    // beside a cart's 'Set your location' (checkout stays disabled until a postcode is set). The innermost element
+    // holding the words, found by its text, not its class.
+    const POINTER_ACTION = /^(?:change|set|select|choose|enter|edit|update|add)\b[\w\s&'/-]{0,30}$/i;
+    if (document.body) {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const picks = new Set();
+        for (let node = walker.nextNode(), n = 0; node && n < 20000 && seen.length < 3000; node = walker.nextNode(), n++) {
+            const el = node.parentElement, t = clean(node.nodeValue);
+            if (!el || !POINTER_ACTION.test(t) || picks.has(el) || clean(el.innerText || '') !== t) continue;
+            if (el.matches(sel) || el.closest(sel) || el.querySelector(sel) || !vis(el)) continue;
+            if (getComputedStyle(el).cursor !== 'pointer') continue;
+            picks.add(el);
+            seen.push([el, document, null]);
+        }
+    }
     let picked = seen;
     if (seen.length > 200) {
         // What is on screen or in an open dialog / popup first (Officeworks' shopping-method slide-out comes last in

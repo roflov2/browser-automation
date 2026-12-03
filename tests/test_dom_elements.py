@@ -506,3 +506,21 @@ def test_a_radio_hidden_under_its_styled_label_is_not_greyed_out(tmp_path: Path)
     radios = [c for c in dom["controls"] if "Shipping" in str(c.get("option"))]
     assert len(radios) == 2
     assert all(not c.get("unavailable") for c in radios)
+
+
+SET_LOCATION = """<!doctype html><html><body><main><h1>My cart</h1><p>Shampoo 400mL $12.00</p>
+<p>Your set location *</p><p>to <span>Set your location</span></p>
+<span class="chg-loc" style="cursor: pointer">Change location</span>
+<span style="cursor: pointer">Free shipping over $50</span><span>Change of mind returns</span>
+<p>Please enter your postcode to check stock availability</p><button disabled>Checkout</button></main></body></html>"""
+
+
+@needs_chrome
+def test_a_plain_text_action_with_a_pointer_cursor_is_listed(tmp_path: Path) -> None:
+    """'Change location' was a <span> with only a pointer cursor; the cart's checkout waited for it."""
+    dom = on_page(SET_LOCATION, tmp_path, scan_dom)
+    texts = [c.get("text") for c in dom["controls"]]
+    assert "Change location" in texts
+    assert "Set your location" not in texts  # no pointer cursor
+    assert "Free shipping over $50" not in texts and "Change of mind returns" not in texts
+    assert any("Change location" in a.description for a in dom_actions(dom))
