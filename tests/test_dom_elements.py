@@ -550,3 +550,13 @@ def test_a_header_cart_holding_items_ranks_with_the_forward_buttons(name: str, f
     dom = {"controls": [*filler, _control(tag="span", label=name, region="nav", xpath="/cart")]}
     selectors = [a.selector for a in dom_actions(dom)]
     assert ("xpath=/cart" in selectors) is first
+
+
+def test_the_header_cart_ranks_forward_once_the_page_says_added() -> None:
+    """The bag icon's label still read '0 items currently in your cart' (its badge showed 3) after '✓ 1 Added to bag'."""
+    filler = [_control(tag="a", text=f"Product {i} $9.95", xpath=f"/p{i}") for i in range(60)]
+    cart = _control(tag="span", label="0 items currently in your cart", region="nav", xpath="/cart")
+    before = {"controls": [*filler, cart, _control(text="Add to bag", xpath="/add")]}
+    after = {"controls": [*filler, cart, _control(text="✓ 1 Added to bag", xpath="/add")]}
+    assert "xpath=/cart" not in [a.selector for a in dom_actions(before)]
+    assert "xpath=/cart" in [a.selector for a in dom_actions(after)][:5]

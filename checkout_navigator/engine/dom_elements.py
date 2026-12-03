@@ -35,6 +35,11 @@ FULL_CART = re.compile(
     r"\b[1-9]\d*\s+items?\b.*\b(?:cart|bag|basket|trolley)\b|\b(?:cart|bag|basket|trolley)\b\W{0,3}\(?\s*[1-9]\d*\s*\)?\s*$",
     re.IGNORECASE,
 )
+# The page says an item went in ('✓ 1 Added to bag'): the header cart is then the way on even when its own label still
+# reads '0 items currently in your cart' (a badge showed 3; the label never updated).
+ADDED_TO_CART = re.compile(r"\badded\s+to\s+(?:your\s+)?(?:cart|bag|basket|trolley)\b", re.IGNORECASE)
+CART_NAME = re.compile(r"\b(?:cart|bag|basket|trolley)\b", re.IGNORECASE)
+ADD_TO = re.compile(r"\badd(?:ed)?\s+to\b", re.IGNORECASE)
 DISMISS = re.compile(r"accept|agree|allow|got\s+it|\bok\b|close|dismiss|no\s+thanks|not\s+now|maybe\s+later|reject",
                      re.IGNORECASE)  # fmt: skip
 PRICE = re.compile(r"\$\s?\d")
@@ -174,7 +179,7 @@ def _score(control: dict[str, Any]) -> int:
     if in_open_dialog(control):
         # The open dialog comes first: its accept / close / checkout button, or its fields, before the page under it.
         score = max(score, 95) if FORWARD.search(name) or DISMISS.search(name) else score + 20
-    if FULL_CART.search(name):
+    if FULL_CART.search(name) or control.get("cart_after_add"):
         return max(score, 85) + (3 if control.get("in_view") else 0)
     region_penalty = {"nav": 30, "footer": 60}.get(str(control.get("region") or ""), 0)
     return score - region_penalty + (3 if control.get("in_view") else 0) - (5 if control.get("in_carousel") else 0)
@@ -250,10 +255,22 @@ def _page_copy_first(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [c for c in controls if not (c.get("pinned") and _kind(c) == "button" and _name(c).strip().lower() in on_page)]
 
 
+def _mark_cart_after_add(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Once a control says an item was added to the cart, the header's cart / bag controls are marked
+    `cart_after_add` (ranked as a way forward)."""
+    if not any(ADDED_TO_CART.search(_name(c)) for c in controls):
+        return controls
+    return [
+        {**c, "cart_after_add": True}
+        if c.get("region") == "nav" and CART_NAME.search(_name(c)) and not ADD_TO.search(_name(c)) else c
+        for c in controls
+    ]
+
+
 def dom_actions(dom: dict[str, Any], limit: int = MAX_ELEMENTS) -> list[Action]:
     """The scan's controls as ranked observe()-style actions, at most `limit`, one per xpath."""
     controls = [c for c in dom.get("controls") or [] if isinstance(c, dict) and usable(c)]
-    controls = _page_copy_first(_one_link_per_card(_mark_facets(controls)))
+    controls = _mark_cart_after_add(_page_copy_first(_one_link_per_card(_mark_facets(controls))))
     ranked = sorted(enumerate(controls), key=lambda ic: (-_score(ic[1]), int(ic[1].get("y") or 0), ic[0]))
     seen: set[str] = set()
     actions = []
