@@ -753,6 +753,10 @@ def _clicks_a_link(decision: NextAction | None, before: Observation) -> bool:
                for c in links)  # fmt: skip
 
 
+NO_VISIBLE_EFFECT = "no visible effect (same page)"
+IN_FRAME_NOTE = "ok (inside a frame the page scan cannot read: look at the elements again to see what changed)"
+
+
 def _outcome_note(
     done: bool, before: Observation, after: dict[str, Any], url_after: str, decision: NextAction | None = None
 ) -> str:
@@ -775,7 +779,7 @@ def _outcome_note(
         # A carousel rotating on its own changes the page, so a changed DOM is no proof the click did anything.
         return DID_NOT_OPEN
     if compute_dom_hash(Observation(dom=after, url=url_after)) == compute_dom_hash(before):
-        return "no visible effect (same page)"
+        return NO_VISIBLE_EFFECT
     return "ok"
 
 
@@ -956,6 +960,10 @@ async def _step_note(
     if unchosen := str(context.pop("unchosen", "") or ""):
         # The DOM hash changes when the clicked option only gains focus: that is not 'ok'.
         return UNCHOSEN_NOTE.format(name=unchosen)
+    if note == NO_VISIBLE_EFFECT and "/iframe[" in selector and before.dom.get("opaque_frame"):
+        # The page cannot see into the frame it acted in: the same page hash says nothing (a checkout form in another
+        # site's frame took every field, and each read as 'no visible effect').
+        return IN_FRAME_NOTE
     if note == DID_NOT_OPEN:
         hints, headless = context.get("hints") or {}, bool(context.get("headless"))
         note = await _open_link_directly(page, selector, before.url, hints, headless) or note
@@ -1060,7 +1068,10 @@ async def _recover(
     observed: Observation | None = None,
 ) -> bool:
     """The page did not change since the last step. True: scrolled to recover, observe again. False: capped, so the
-    model is told and decides from the observation it already has (scrolling again would only buy another observe)."""
+    model is told and decides from the observation it already has (scrolling again would only buy another observe).
+    After a step inside a frame the scan cannot read, an unchanged page proves nothing: no recovery."""
+    if history and history[-1].endswith(IN_FRAME_NOTE):
+        return False
     if not stagnation.should_scroll(url):
         note_stagnation(history, f"step {step}: {stagnation.message(observed, context)}")
         return False
