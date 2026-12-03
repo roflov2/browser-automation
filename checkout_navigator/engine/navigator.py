@@ -382,8 +382,11 @@ JS_FIELD_VALUE = r"""(xpath => {
     if (!el || el.nodeType !== 1) return null;
     const field = el.matches('input, textarea') ? el : el.querySelector('input, textarea');
     if (!field) return null;
+    // Invalid by the page's own form code: aria-invalid, or a framework's invalid class (ng-invalid, is-invalid).
+    const invalid = field.getAttribute('aria-invalid') === 'true'
+        || /(^|\s)(ng-invalid|is-invalid|invalid)(\s|$)/.test(field.className || '');
     return { value: String(field.value || ''), type: (field.getAttribute('type') || 'text').toLowerCase(),
-             maxlength: field.maxLength > 0 ? field.maxLength : null };
+             maxlength: field.maxLength > 0 ? field.maxLength : null, invalid };
 })"""
 JS_FOCUS_AND_SELECT = r"""(xpath => {
     let el = null;
@@ -477,15 +480,31 @@ async def _retype(page: Any, selector: str, text: str) -> tuple[bool, dict[str, 
     return True, await field_value(page, selector)
 
 
-async def keep_typed_text(page: Any, selector: str, typed: str) -> str | None:
+async def _retype_if_invalid(page: Any, selector: str, typed: str, found: dict[str, Any]) -> str | None:
+    """A field that shows the text but that the page's form code still marks invalid was filled without the key
+    events its framework listens to (a checkout's First Name, Last Name and Mobile all held their values and stayed
+    'invalid' through 30 steps). Typed once more key by key. A note for the history, None if it was valid."""
+    if not found.get("invalid"):
+        return None
+    log.info("  The field shows the text but the page marks it invalid; typing it again key by key")
+    focused, again = await _retype(page, selector, typed)
+    if focused and again is not None and not again.get("invalid"):
+        return "the page did not take the pasted text, so it was typed again key by key"
+    return None  # still invalid: the value itself is what the page rejects; its error message says why
+
+
+async def keep_typed_text(page: Any, selector: str, typed: str, lookup: bool = False) -> str | None:
     """After a typing step: if the field kept only part of the text (Myer's Address Finder held '1'), select it and
     type the text again key by key, then check once more. A text with separators that is still cut off (a phone
     number in a field of 10 characters) is typed once more without them (`retype_texts`). Returns a note for the
     step's history, None when the field kept the text the first time (or cannot be read). The note never shows the
     typed value."""
     found = await field_value(page, selector)
-    if found is None or found.get("type") in UNCHECKED_TYPES or not lost_typed_text(str(found["value"]), typed):
+    if found is None or found.get("type") in UNCHECKED_TYPES:
         return None
+    if not lost_typed_text(str(found["value"]), typed):
+        # An address lookup field is invalid until a suggestion is picked: retyping it only reopens the list.
+        return None if lookup else await _retype_if_invalid(page, selector, typed, found)
     maxlength = found.get("maxlength") if isinstance(found.get("maxlength"), int) else None
     texts = retype_texts(typed, maxlength)
     log.info("  The field kept %d of %d characters; typing it again key by key%s",
@@ -570,7 +589,8 @@ async def do_step(
     if outcome.success and TYPE_VERB.search(instruction) and page is not None and outcome.selector:
         if typing_address:
             context["typed_field"] = outcome.selector
-        if note := await keep_typed_text(page, outcome.selector, typed_value(instruction, persona)):
+        typed = typed_value(instruction, persona)
+        if note := await keep_typed_text(page, outcome.selector, typed, lookup=typing_address):
             context.setdefault("step_notes", []).append(note)
     return outcome.success
 
