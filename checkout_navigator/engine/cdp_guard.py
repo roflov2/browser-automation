@@ -1283,6 +1283,14 @@ JS_SCAN = (
                 : el.closest('footer, [role="contentinfo"]') ? 'footer'
                 : el.closest('header, nav, [role="navigation"], [role="banner"], [role="menubar"]') ? 'nav' : '';
             if (chrome) control.region = chrome;
+            // A copy of a page button in a bar pinned to the screen (a sticky 'Add to cart' bar that shows only once
+            // the page's own button scrolls away): dom_elements keeps the page's own button instead.
+            if (!chrome && !control.in_dialog && !control.in_popup && doc === document && tag !== 'a') {
+                for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+                    const pos = getComputedStyle(n).position;
+                    if (pos === 'fixed' || pos === 'sticky') { control.pinned = true; break; }
+                }
+            }
             const box = (proxy || el).getBoundingClientRect();
             control.y = Math.round(box.top + (doc.defaultView || window).scrollY);
             const view = doc.defaultView || window;
