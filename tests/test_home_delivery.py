@@ -194,3 +194,10 @@ def test_the_item_is_not_removed_while_home_delivery_is_offered() -> None:
     shut = {"controls": [{"tag": "input", "type": "radio", "label": "Delivery Unavailable", "unavailable": "disabled"},
                          {"tag": "input", "type": "radio", "label": "Click and Collect"}]}  # fmt: skip
     assert removal_refusal("Click the 'Remove' button", None, shut, RETAIL) is None
+    told = {
+        **cart,
+        "page_errors": [
+            "Some items are not available for delivery. Please remove them below or select Click & Collect."
+        ],
+    }
+    assert removal_refusal("Click the 'REMOVE' button", None, told, RETAIL) is None  # the page asks for it
