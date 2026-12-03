@@ -23,7 +23,7 @@ DEFAULT_MODEL = "google/gemini-3.8-flash"
 DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
 DEFAULT_AZURE_TPM = 150_000  # the deployment's rate limit (tokens per minute)
 DEFAULT_AZURE_RPM = 900  # the deployment's rate limit (requests per minute)
-DEFAULT_TOGETHER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast"
+DEFAULT_TOGETHER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 LLM_TIMEOUT_MS = 90_000  # Stagehand timeouts are in milliseconds
 
 # Placeholder shopper typed into contact / passenger / guest forms. The email is a real-looking mailbox on a
@@ -37,7 +37,7 @@ DEFAULT_PERSONA: dict[str, str] = {
     "full_name": "Alex Testbooking",
     "gender": "Male",
     "date_of_birth": "15/06/1988",
-    "email": "roflov3@gmail.com",
+    "email": "tester900010@yahoo.com",  # a real inbox: a site's one-time code can be read (engine/verification.py)
     "phone": "0491 570 156",
     "country": "Australia",
 }
@@ -53,7 +53,10 @@ SYSTEM_PROMPT = (
     "loyalty points details. Never click a button that pays for, purchases, places, submits or confirms an order or "
     "booking (e.g. 'Pay now', 'Place order', 'Complete purchase', 'Confirm and pay', 'Submit payment', or 'Buy now' "
     "on a page that already asks for payment). Never create an account, join a membership or loyalty program, or "
-    "start a free trial. Prefer guest checkout. Decline every optional extra, add-on, upgrade and insurance; where a "
+    "start a free trial. Prefer guest checkout. If checkout needs a sign-in and offers no guest path, sign in with "
+    "the tester's account: type %email% into the email or 'mobile number or email' field and continue; if the site "
+    "then sends a one-time code, the operator enters it. Report a sign-in as blocked only when it asks for a "
+    "password, or when the only way on is creating an account. Decline every optional extra, add-on, upgrade and insurance; where a "
     "choice is mandatory, pick the option that is already selected, else the cheapest one shown. Buttons such as "
     "'Continue', 'Next', 'Checkout', 'Confirm details' and 'Accept' (terms or fare rules) are allowed: they are not "
     "purchases. 'Buy now' on a product page is also allowed: it is a shortcut to checkout, not a payment. For a "
@@ -186,6 +189,12 @@ class BrowserConfig:
 @dataclass(frozen=True)
 class NavigatorConfig:
     max_steps: int = 30
+    # Model tokens one run may spend before it ends as TOKEN_BUDGET (0: no cap). A looping run is cut off early;
+    # an honest retail run uses well under this (~75k).
+    max_run_tokens: int = 200_000
+    # Where each step's element list comes from: "dom" builds it from the page scan with no model call
+    # (dom_elements.py); "stagehand" asks observe(), which sends the page's accessibility tree to the model.
+    observe_mode: str = "dom"
     default_address: str = "1 Jeffcott Place, Latham ACT 2615"
     search_defaults: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SEARCH))
     persona: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PERSONA))
@@ -207,6 +216,8 @@ class NavigatorConfig:
         """The plain dict the control loop reads."""
         return {
             "max_steps": self.max_steps,
+            "max_run_tokens": self.max_run_tokens,
+            "observe_from_dom": self.observe_mode != "stagehand",
             "default_address": self.default_address,
             "search_defaults": dict(self.search_defaults),
             # The address is typed like the other shopper details, as %address%; default_address stays its source.
@@ -217,6 +228,7 @@ class NavigatorConfig:
             "headless": self.browser.headless,
             "system_prompt": self.system_prompt,
             "clear_site_data": self.browser.clear_site_data,
+            "profile_dir": str(self.browser.user_data_dir),
         }
 
 
@@ -271,6 +283,8 @@ def load_config(**overrides: Any) -> NavigatorConfig:
 
     values: dict[str, Any] = {
         "max_steps": int(_env("MAX_STEPS", "30") or 30),
+        "max_run_tokens": int(_env("MAX_RUN_TOKENS", str(NavigatorConfig.max_run_tokens)) or 0),
+        "observe_mode": (_env("OBSERVE_MODE", NavigatorConfig.observe_mode) or NavigatorConfig.observe_mode).lower(),
         "default_address": _env("DEFAULT_ADDRESS", NavigatorConfig.default_address),
         "search_defaults": search,
         "persona": persona,

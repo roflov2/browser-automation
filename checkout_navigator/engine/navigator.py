@@ -27,7 +27,6 @@ from urllib.parse import urlparse
 
 from stagehand import Action
 
-from checkout_navigator.config import SYSTEM_PROMPT
 from checkout_navigator.engine.archetype import (
     EntryClassification,
     SiteArchetype,
@@ -37,8 +36,10 @@ from checkout_navigator.engine.archetype import (
 from checkout_navigator.engine.cdp_guard import (
     BROWSER_ERRORS,
     BROWSER_GONE,
+    DECLINE_WORDS,
     DESCRIBE_LIMIT,
     MANUAL_ADDRESS,
+    OWN_NAME,
     ActionRefused,
     BrowserGone,
     CheckoutReachedInterrupt,
@@ -59,13 +60,17 @@ from checkout_navigator.engine.cdp_guard import (
     safe_evaluate,
     scan_dom,
     settle,
+    shadow_aware,
     wait_for_hydration,
+    wait_for_panel,
+    wait_out_bot_check,
     wait_out_microsoft_login,
     wait_out_queue,
 )
 from checkout_navigator.engine.classifier import (
     CART_PANEL_BUTTON,
     CLICK_VERB,
+    CREATE_ACCOUNT,
     NO_TYPED_TEXT,
     PLACEHOLDER,
     QUOTED_LABEL,
@@ -83,13 +88,16 @@ from checkout_navigator.engine.classifier import (
     is_cart_panel,
     persona_variables,
     popup_kind,
+    removal_refusal,
     target_matches_instruction,
     typed_field,
     typed_text,
     unknown_placeholder_message,
     unknown_placeholders,
 )
+from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import StageTracker, is_aside, page_stage
+from checkout_navigator.engine.verification import code_requested, remembered, wait_for_code
 
 log = logging.getLogger(__name__)
 
@@ -141,13 +149,49 @@ async def clear_microsoft_login(page: Any, hints: dict[str, Any], headless: bool
 
 
 async def _arrive(page: Any, hints: dict[str, Any], headless: bool = False) -> None:
-    """After a navigation: get past any Microsoft (Azure) sign-in, load, sit out any virtual queue, and give the SPA
-    time to hydrate."""
+    """After a navigation: get past any Microsoft (Azure) sign-in, load, sit out any virtual queue or bot check, and give
+    the SPA time to hydrate."""
     await clear_microsoft_login(page, hints, headless)
     await settle(page, int(hints.get("settle_ms") or 1500))
     if not await wait_out_queue(page, float(hints.get("queue_wait_s") or 300)):
         raise LoginWallBlocked("still in the virtual waiting room after the queue limit")
+    await wait_out_bot_check(page, headless)
     await wait_for_hydration(page, float(hints.get("hydration_wait_s") or 10))
+
+
+SCROLL_PAGE = re.compile(r"^\s*scroll\s+(down|up)\b", re.IGNORECASE)
+
+
+async def _scroll_page(
+    page: Any, step: int, decision: NextAction, hints: dict[str, Any], history: list[str]
+) -> bool:
+    """'Scroll down one screen': done on the window itself. Resolved by observe(), it cost a model call and its target
+    was the page wrapper, whose header text (a sign-up link) the never-click list refused. True if it scrolled."""
+    found = SCROLL_PAGE.match(decision.instruction or "")
+    if not found:
+        return False
+    height = float(await safe_evaluate(page, "window.innerHeight", default=900) or 900)
+    delta = int(height * 0.8) * (1 if found.group(1).lower() == "down" else -1)
+    try:
+        await page.scroll(400, height / 2, 0, delta)
+    except BROWSER_ERRORS as error:
+        log.debug("Wheel scroll failed (%s); scrolling with script", error)
+        await safe_evaluate(page, f"window.scrollBy(0, {delta})")
+    await settle(page, int(hints.get("settle_ms") or 1500))
+    history.append(f"step {step}: {decision.instruction} -> ok (scrolled the page)")
+    return True
+
+
+async def _without_acting(
+    page: Any, step: int, decision: NextAction, hints: dict[str, Any], history: list[str]
+) -> bool:
+    """A step that needs no act(): a label the page does not have (nothing clicked, so the next step decides again
+    rather than scroll), or a page scroll. True if the step is done."""
+    if decision.missing_label:
+        history.append(f"step {step}: '{decision.missing_label}' is not on this page; choose from the observed "
+                       "elements")  # fmt: skip
+        return True
+    return await _scroll_page(page, step, decision, hints, history)
 
 
 async def recover_from_stagnation(page: Any, hints: dict[str, Any] | None = None) -> None:
@@ -194,6 +238,24 @@ def typing_action(instruction: str, target: Any) -> Any:
 CLOSES = re.compile(r"^\W*(?:close|dismiss)\b|\bclose\b|\bdismiss\b|[×✕✖]", re.IGNORECASE)
 
 
+SELECT_VERB = re.compile(r"^\s*(?:select|choose|pick)\b", re.IGNORECASE)
+
+
+def select_action(instruction: str, target: Any) -> Any:
+    """A native dropdown from the DOM-built element list (dom_elements.py) carries no option: set the one the
+    instruction quotes first ("Select 'ACT' from the 'State' dropdown"). The target unchanged when it is not such a
+    dropdown or already has its option; None when it is one but the instruction names no option to pick (cdp_act then
+    resolves the element from the instruction)."""
+    if target is None or str(getattr(target, "method", "") or "") != "selectOptionFromDropdown":
+        return target
+    if getattr(target, "arguments", None):
+        return target
+    labels = QUOTED_LABEL.findall(instruction)
+    if not SELECT_VERB.search(instruction) or not labels:
+        return None
+    return target.model_copy(update={"arguments": [labels[0]]}) if hasattr(target, "model_copy") else target
+
+
 def _closes_something(instruction: str, target: Any) -> bool:
     description = str(getattr(target, "description", "") or "") if target is not None else ""
     if not (CLICK_VERB.search(instruction) or re.match(r"^\W*(?:close|dismiss)\b", instruction, re.IGNORECASE)):
@@ -208,8 +270,12 @@ def cart_panel_checkout(observed: Observation | None) -> str | None:
     clickable check did not flag (so it is not under the popup). None if there is none."""
     if observed is None:
         return None
+    # A panel button the clickable check flagged (a sign-up popup's backdrop over the cart panel's 'Go to cart') is
+    # not one to use: closing that popup was refused for it, and clicking it was refused as covered, a deadlock.
+    covered = {str(getattr(observed.actions[i], "selector", "") or "").removeprefix("xpath=")
+               for i in observed.blocked if i < len(observed.actions)}  # fmt: skip
     for control in observed.controls:
-        if not isinstance(control, dict) or control.get("disabled"):
+        if not isinstance(control, dict) or control.get("disabled") or str(control.get("xpath") or "") in covered:
             continue
         if not (control.get("in_dialog") or control.get("in_popup")):
             continue
@@ -235,6 +301,27 @@ def refuse_closing_cart_panel(instruction: str, target: Any, observed: Observati
         return  # an empty bag's 'View bag' leads nowhere: closing it is fine
     if (label := cart_panel_checkout(observed)) is not None:
         raise SelfExplainedRefusal(f"the cart panel has a '{label}' button: click that instead of closing the panel")
+
+
+def refuse_account_creation(instruction: str, target: Any) -> None:
+    """A click that would create an account, sign up or register is refused: checkout goes on as a guest, and a page
+    that only lets a shopper on by signing in is a block to report."""
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    if own := OWN_NAME.match(target_text):
+        target_text = own.group("name")
+    # What is clicked, not why: the quoted labels when the instruction names any (Best & Less: "Click size '13-3',
+    # since '5-8' did not register as selected" was refused for 'register').
+    labels = QUOTED_LABEL.findall(instruction)
+    named = " | ".join(labels) if labels else instruction
+    # Closing a sign-up popup is not signing up: "Click the 'Close' button in the 'Sign up to get first dibs' popup"
+    # was refused four times. The first quoted label, or the target's own name, is what is clicked.
+    if DECLINE_WORDS.match(labels[0] if labels else "") or DECLINE_WORDS.match(target_text):
+        return
+    if CLICK_VERB.search(instruction) and (CREATE_ACCOUNT.search(named) or CREATE_ACCOUNT.search(target_text)):
+        raise SelfExplainedRefusal(
+            "never create an account or sign up: continue as a guest; if the only way on is signing in or creating an "
+            "account, report it as blocked (blocked_reason)"
+        )
 
 
 def popup_target(instruction: str, observed: Observation | None) -> Action | None:
@@ -330,9 +417,33 @@ JS_FIELD_VALUE = r"""(xpath => {
     if (!el || el.nodeType !== 1) return null;
     const field = el.matches('input, textarea') ? el : el.querySelector('input, textarea');
     if (!field) return null;
+    // Invalid by the page's own form code: aria-invalid, or a framework's invalid class (ng-invalid, is-invalid).
+    const invalid = field.getAttribute('aria-invalid') === 'true'
+        || /(^|\s)(ng-invalid|is-invalid|invalid)(\s|$)/.test(field.className || '');
+    // A country code drawn beside the field ('+61' in a box before a mobile input), not in its value.
+    // Found as a container a few levels up whose only text is the code (the field's own value is not in innerText),
+    // wherever the box sits in it, before or after the input, and that holds no other field. Or the field's own hint
+    // gives its example in that form (Anaconda: no box, and 'e.g. +61 412XXXXXX' under it refused '0491570156').
+    let prefix = '';
+    for (let n = field.parentElement, i = 0; n && i < 4 && !prefix; n = n.parentElement, i++) {
+        const t = (n.innerText || '').trim();
+        if (Array.from(n.querySelectorAll('input, select, textarea')).some(f => f !== field && f.type !== 'hidden')) break;
+        const example = t.match(/^(?:e\.?\s?g\.?|example|format)[:\s]*(\+\d{1,3})[\s-]?\d/i);
+        if (/^\+\d{1,3}$/.test(t)) prefix = t;
+        else if (example) prefix = example[1];  // a hint under the field: 'e.g. +61 412XXXXXX'
+        else if (t) break;
+    }
     return { value: String(field.value || ''), type: (field.getAttribute('type') || 'text').toLowerCase(),
-             maxlength: field.maxLength > 0 ? field.maxLength : null };
+             maxlength: field.maxLength > 0 ? field.maxLength : null, invalid, prefix };
 })"""
+# Take the focus off a field the way a person moving on does, so a form that checks fields on blur checks it.
+JS_BLUR = r"""(xpath => {
+    const el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    if (!el || document.activeElement !== el) return false;
+    el.blur();
+    return true;
+})"""
+BLUR_SETTLE_S = 0.3
 JS_FOCUS_AND_SELECT = r"""(xpath => {
     let el = null;
     try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
@@ -385,6 +496,39 @@ def typed_value(instruction: str, persona: dict[str, str]) -> str:
     return text
 
 
+COUNTRY_PREFIX = re.compile(r"^\s*\+\d{1,3}\s*$")
+
+
+def phone_for_field(phone: str, current: str) -> str:
+    """The phone number to type into a field that already holds `current`, without spaces: a field that checks
+    '10 numbers only' rejects '0491 570 156', and none rejects '0491570156'. A field that shows only a country code
+    ('+61'), in its value or in a box beside it, keeps it and takes the national number without its trunk 0 ('+61
+    0491...' was rejected as not a mobile; a field after a '+61' box failed its pattern on '0491570156')."""
+    digits = re.sub(r"\s+", "", phone)
+    if COUNTRY_PREFIX.match(current) and digits.startswith("0"):
+        return digits[1:]
+    return digits
+
+
+async def _fit_phone(page: Any, action: Any, variables: dict[str, str]) -> None:
+    """%phone% as `phone_for_field` gives it: without spaces always (a step with no observed target typed the spaced
+    persona number, which a '10 numbers only' field rejected), and after a country code the field already shows
+    as the national number."""
+    if "phone" not in variables:
+        return
+    current = None
+    if page is not None and action is not None:
+        current = await field_value(page, str(getattr(action, "selector", "") or ""))
+    variables["phone"] = phone_for_field(variables["phone"], phone_context(current or {}))
+
+
+def phone_context(found: dict[str, Any]) -> str:
+    """What the phone field shows before the number: its value when that is a country code ('+61 '), else the code
+    drawn beside it or given in its hint. A national number already typed there does not hide the code (Anaconda:
+    retyping over '491570156' wrote '0491570156', which the '+61' field refused)."""
+    value, prefix = str(found.get("value") or ""), str(found.get("prefix") or "")
+    return value if COUNTRY_PREFIX.match(value) or not prefix else prefix
+
 async def field_value(page: Any, selector: str) -> dict[str, Any] | None:
     xpath = selector.removeprefix("xpath=") if selector.startswith(("xpath=", "/")) else ""
     if not xpath:
@@ -406,15 +550,38 @@ async def _retype(page: Any, selector: str, text: str) -> tuple[bool, dict[str, 
     return True, await field_value(page, selector)
 
 
-async def keep_typed_text(page: Any, selector: str, typed: str) -> str | None:
+async def _retype_if_invalid(page: Any, selector: str, typed: str, found: dict[str, Any]) -> str | None:
+    """A field that shows the text but that the page's form code still marks invalid was filled without the key
+    events its framework listens to (a checkout's First Name, Last Name and Mobile all held their values and stayed
+    'invalid' through 30 steps). Typed once more key by key. A note for the history, None if it was valid."""
+    if not found.get("invalid"):
+        return None
+    # A form that checks a field when it loses focus (Angular's updateOn 'blur') marks it invalid until then: the
+    # scan read Anaconda's accepted '491570156' as invalid, and the model typed the number again.
+    if await safe_evaluate(page, f"{JS_BLUR}({json.dumps(selector.removeprefix('xpath='))})", default=False):
+        await asyncio.sleep(BLUR_SETTLE_S)
+        again = await field_value(page, selector)
+        if again is not None and not again.get("invalid"):
+            return None
+    log.info("  The field shows the text but the page marks it invalid; typing it again key by key")
+    focused, again = await _retype(page, selector, typed)
+    if focused and again is not None and not again.get("invalid"):
+        return "the page did not take the pasted text, so it was typed again key by key"
+    return None  # still invalid: the value itself is what the page rejects; its error message says why
+
+
+async def keep_typed_text(page: Any, selector: str, typed: str, lookup: bool = False) -> str | None:
     """After a typing step: if the field kept only part of the text (Myer's Address Finder held '1'), select it and
     type the text again key by key, then check once more. A text with separators that is still cut off (a phone
     number in a field of 10 characters) is typed once more without them (`retype_texts`). Returns a note for the
     step's history, None when the field kept the text the first time (or cannot be read). The note never shows the
     typed value."""
     found = await field_value(page, selector)
-    if found is None or found.get("type") in UNCHECKED_TYPES or not lost_typed_text(str(found["value"]), typed):
+    if found is None or found.get("type") in UNCHECKED_TYPES:
         return None
+    if not lost_typed_text(str(found["value"]), typed):
+        # An address lookup field is invalid until a suggestion is picked: retyping it only reopens the list.
+        return None if lookup else await _retype_if_invalid(page, selector, typed, found)
     maxlength = found.get("maxlength") if isinstance(found.get("maxlength"), int) else None
     texts = retype_texts(typed, maxlength)
     log.info("  The field kept %d of %d characters; typing it again key by key%s",
@@ -449,9 +616,13 @@ async def do_step(
     decision was made from (its DOM scan and clickable checks feed the refusals below)."""
     instruction = decision.instruction or "Click the primary button that continues to the next step"
     refuse_closing_cart_panel(instruction, decision.target, observed)
+    refuse_account_creation(instruction, decision.target)
     dom = observed.dom if observed is not None else {}
-    if collect := collection_refusal(instruction, decision.target, dom, context.get("archetype")):
-        raise SelfExplainedRefusal(collect)
+    archetype = context.get("archetype")
+    if refusal := collection_refusal(instruction, decision.target, dom, archetype) or removal_refusal(
+        instruction, decision.target, dom, archetype
+    ):
+        raise SelfExplainedRefusal(refusal)
     persona: dict[str, str] = context.get("persona") or {}
     if unknown := unknown_placeholders(instruction, persona):
         # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
@@ -461,20 +632,26 @@ async def do_step(
     instruction = canonical_placeholders(instruction, persona)  # %EMAIL% -> %email%: Stagehand matches exact case
     variables = persona_variables(instruction, persona)
     action = decision.target
+    await _fit_phone(page, action, variables)
     if TYPE_VERB.search(instruction):
         # An observed element's arguments are whatever the generic observe() guessed, not the text this instruction
         # types: set them from the instruction, or (when that cannot be done) let cdp_act resolve the element afresh.
         action = typing_action(instruction, decision.target)
     elif variables:
         action = None
+    elif str(getattr(action, "method", "") or "") == "selectOptionFromDropdown":
+        action = select_action(instruction, action)
     elif action is None or _flagged(action, observed):
         # A panel button the observe() list did not include, or one it pointed at wrongly: on Myer 'Click the
         # 'Close' button' named a hidden 'Similar products' panel's x, off-screen, while the bag drawer's x was open.
         action = popup_target(instruction, observed) or action
     action = on_visible_twin(action, observed)
-    typing_address = (typed_text(instruction) or "").lower() == TYPED_ADDRESS and bool(TYPE_VERB.search(instruction))
-    if typing_address and page is not None:
-        await mark_visible(page)  # the address lookup's suggestions are what appears after this
+    typed = (typed_text(instruction) or "").lower() if TYPE_VERB.search(instruction) else ""
+    typing_address = typed == TYPED_ADDRESS
+    if (typing_address or typed in LOCALITY_PLACEHOLDERS) and page is not None:
+        # A lookup's suggestions are what appears after this (Fantastic Furniture's suburb rows are plain divs that
+        # only the 'appeared near the field' route finds).
+        await mark_visible(page)
     try:
         outcome = await cdp_act(
             stagehand, page, instruction,
@@ -489,7 +666,8 @@ async def do_step(
     if outcome.success and TYPE_VERB.search(instruction) and page is not None and outcome.selector:
         if typing_address:
             context["typed_field"] = outcome.selector
-        if note := await keep_typed_text(page, outcome.selector, typed_value(instruction, persona)):
+        typed = typed_value(instruction, persona)
+        if note := await keep_typed_text(page, outcome.selector, typed, lookup=typing_address):
             context.setdefault("step_notes", []).append(note)
     return outcome.success
 
@@ -528,6 +706,9 @@ JS_LINK_HREF = r"""(xpath => {
     if (!el || el.nodeType !== 1) return '';
     const own = el.closest('a[href]');
     if (own) return own.href;
+    // A button is not a link: IKEA's postcode 'Save' sits beside the dialog's only link, its cookie policy, and the
+    // run was sent there twice. Only a card's title or picture borrows the card's link.
+    if (el.closest('button, [role="button"], input[type="submit"], input[type="button"]')) return '';
     for (let box = el, i = 0; box && box !== document.body && i < 4; box = box.parentElement, i++) {
         const links = Array.from(box.querySelectorAll('a[href]')).filter(a => /^https?:/.test(a.href));
         const pages = new Set(links.map(a => a.origin + a.pathname));  // '?ref=price' is the same page
@@ -545,10 +726,17 @@ def same_site(url: str, other: str) -> bool:
     return bool(a and b) and (a == b or a.endswith(f".{b}") or b.endswith(f".{a}"))
 
 
+# A link whose address loads a piece of the current page (a flyout, modal or ajax partial): opened on its own it is a
+# blank fragment (a 'Checkout' link to Checkout-Login?flyout=true opens a sign-in flyout in place).
+IN_PAGE_PANEL = re.compile(r"[?&](?:flyout|modal|popup|overlay|ajax|partial|fragment|format=(?:ajax|json))\b",
+                           re.IGNORECASE)  # fmt: skip
+
+
 def link_to_open(href: str, current: str) -> str | None:
     """`href` when it is worth opening directly: an http(s) page of this site other than the current one (a hash on
-    the same page does not count), and not a purchase action. None otherwise."""
-    if not href.startswith(("http://", "https://")) or not same_site(href, current):
+    the same page does not count), not a piece of a page (`IN_PAGE_PANEL`), and not a purchase action. None
+    otherwise."""
+    if not href.startswith(("http://", "https://")) or not same_site(href, current) or IN_PAGE_PANEL.search(href):
         return None
     if href.split("#", maxsplit=1)[0].rstrip("/") == current.split("#", maxsplit=1)[0].rstrip("/"):
         return None
@@ -595,6 +783,10 @@ def _clicks_a_link(decision: NextAction | None, before: Observation) -> bool:
                for c in links)  # fmt: skip
 
 
+NO_VISIBLE_EFFECT = "no visible effect (same page)"
+IN_FRAME_NOTE = "ok (inside a frame the page scan cannot read: look at the elements again to see what changed)"
+
+
 def _outcome_note(
     done: bool, before: Observation, after: dict[str, Any], url_after: str, decision: NextAction | None = None
 ) -> str:
@@ -617,7 +809,7 @@ def _outcome_note(
         # A carousel rotating on its own changes the page, so a changed DOM is no proof the click did anything.
         return DID_NOT_OPEN
     if compute_dom_hash(Observation(dom=after, url=url_after)) == compute_dom_hash(before):
-        return "no visible effect (same page)"
+        return NO_VISIBLE_EFFECT
     return "ok"
 
 
@@ -723,10 +915,7 @@ async def _step_zero(stagehand: Any, page: Any, start_url: str, context: dict[st
     log.info("  Cart at the start: %s", f"{badge[0]} (header shows {badge[1]!r})" if badge else "no item count shown")
     url = await _url(page) or start_url
     timeout = int(context.get("llm_timeout_ms") or 90_000)
-    entry = await classify_landing(
-        stagehand, page, url, context.get("hints") or {}, timeout,
-        llm=context.get("llm"), system=str(context.get("system_prompt") or SYSTEM_PROMPT),
-    )  # fmt: skip
+    entry = await classify_landing(stagehand, page, url, context.get("hints") or {}, timeout, llm=context.get("llm"))
     context["archetype"] = entry.archetype
     context["strategy"] = entry.strategy
     return entry
@@ -801,6 +990,10 @@ async def _step_note(
     if unchosen := str(context.pop("unchosen", "") or ""):
         # The DOM hash changes when the clicked option only gains focus: that is not 'ok'.
         return UNCHOSEN_NOTE.format(name=unchosen)
+    if note == NO_VISIBLE_EFFECT and "/iframe[" in selector and before.dom.get("opaque_frame"):
+        # The page cannot see into the frame it acted in: the same page hash says nothing (a checkout form in another
+        # site's frame took every field, and each read as 'no visible effect').
+        return IN_FRAME_NOTE
     if note == DID_NOT_OPEN:
         hints, headless = context.get("hints") or {}, bool(context.get("headless"))
         note = await _open_link_directly(page, selector, before.url, hints, headless) or note
@@ -818,7 +1011,10 @@ def browser_closed(
 
 async def _open_start_page(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> None:
     """Navigate to the start URL, first clearing the site's data (unless turned off) so an earlier run's cart is gone."""
-    if context.get("clear_site_data"):
+    if context.get("clear_site_data") and remembered(context.get("profile_dir"), start_url):
+        log.info("  Keeping this site's cookies: a one-time code was entered for it before (%s)",
+                 Path(str(context.get("profile_dir"))) / "verified_sites.json")  # fmt: skip
+    elif context.get("clear_site_data"):
         await clear_site_data(stagehand, start_url)
     await page.goto(start_url)
 
@@ -877,7 +1073,7 @@ def first_unflagged(observed: Observation | None, limit: int = 80) -> str | None
         if index in observed.blocked or index in observed.unavailable:
             continue
         description = " ".join(str(getattr(action, "description", "") or "").split())
-        if description:
+        if description and not CREATE_ACCOUNT.search(description):  # never suggest creating an account
             return description if len(description) <= limit else f"{description[: limit - 1]}…"
     return None
 
@@ -902,7 +1098,10 @@ async def _recover(
     observed: Observation | None = None,
 ) -> bool:
     """The page did not change since the last step. True: scrolled to recover, observe again. False: capped, so the
-    model is told and decides from the observation it already has (scrolling again would only buy another observe)."""
+    model is told and decides from the observation it already has (scrolling again would only buy another observe).
+    After a step inside a frame the scan cannot read, an unchanged page proves nothing: no recovery."""
+    if history and history[-1].endswith(IN_FRAME_NOTE):
+        return False
     if not stagnation.should_scroll(url):
         note_stagnation(history, f"step {step}: {stagnation.message(observed, context)}")
         return False
@@ -918,7 +1117,11 @@ ADDRESS_TOKEN = re.compile(r"[A-Za-z0-9/'-]+")
 SUGGESTION_WAIT_S = 4.0  # lookups debounce their requests; the street word in a row is what ends the wait
 SUGGESTION_POLL_S = 0.25
 KEYBOARD_SETTLE_MS = 800
-NO_SUGGESTION = "No address suggestion appeared; check the address field and the 'Is this address correct?' prompt"
+NO_SUGGESTION = (
+    "No address suggestion appeared: this field is not a working lookup. Put only %street_address% in it, then fill "
+    "the postcode, suburb / city and state fields by hand (a suburb or state dropdown: choose the shopper's), and "
+    "confirm the address"
+)
 KEYBOARD_PICK = "no clickable address suggestion was found, so the first one was picked with ArrowDown + Enter"
 MANUAL_NEXT = (
     "No address suggestion appeared; the page offers '{text}': it is clicked next, then fill the address fields "
@@ -1033,8 +1236,65 @@ async def _after_typing_address(
         follow.manual = found["manual"]
         history.append(f"step {step}: {MANUAL_NEXT.format(text=found['manual'].get('text') or 'Enter address manually')}")
         return
+    if selector and street and await _lookup_by_keys(page, selector, street, context):
+        follow.street, follow.field_selector = street, selector
+        history.append(f"step {step}: {KEYED_LOOKUP}")
+        return
+    context["address_pending"] = False  # no suggestion will come: the parts are typed by hand, not picked
     history.append(f"step {step}: {NO_SUGGESTION}")
 
+
+KEYED_LOOKUP = (
+    "the pasted address showed no suggestion, so its street was typed again key by key and suggestions appeared: "
+    "click the one that matches the address"
+)
+
+
+async def _lookup_by_keys(page: Any, selector: str, street: str, context: dict[str, Any]) -> bool:
+    """A lookup that searches on key presses shows nothing for pasted text (a checkout's 'Start typing your address'
+    stayed 'Please enter a valid address' for 15 steps). Type the street part once more, key by key, and wait for a
+    suggestion again. True if one appeared."""
+    persona = context.get("persona") or {}
+    text = str(persona.get("street_address") or str(persona.get("address") or "").split(",")[0]).strip()
+    if not text:
+        return False
+    log.info("  No suggestion for the pasted address; typing its street again key by key")
+    focused, _ = await _retype(page, selector, text)
+    if not focused:
+        return False
+    found = await wait_for_suggestion(page, street, _field_xpath(selector))
+    return bool(found.get("suggestions"))
+
+
+LOCALITY_PLACEHOLDERS = ("%postcode%", "%suburb%")
+LOCALITY_WAIT_S = 2.5  # a plain postcode field shows no list: wait less than for an address lookup
+
+
+async def _after_typing_locality(
+    page: Any, step: int, decision: NextAction, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> None:
+    """After a step typed %postcode% or %suburb%: if a suburb lookup lists the tester's suburb ('LATHAM ACT 2615'
+    under a 'Suburb search' field), line it up for the next step, as for an address. Big W's delivery dialog: the
+    list is plain rows the element list does not show, and 'Save' with the postcode typed but nothing picked kept
+    the dialog open."""
+    typed = (typed_text(decision.instruction) or "").lower() if TYPE_VERB.search(decision.instruction or "") else ""
+    if typed not in LOCALITY_PLACEHOLDERS or not history or not history[-1].startswith(f"step {step}:"):
+        return
+    if "-> ok" not in history[-1] or context.get("address_manual"):
+        return
+    persona = context.get("persona") or {}
+    selector = _field_xpath(str(context.get("acted_selector") or ""))
+    deadline = time.monotonic() + LOCALITY_WAIT_S
+    while True:
+        for word in filter(None, (str(persona.get("suburb") or ""), str(persona.get("postcode") or ""))):
+            found = await address_controls(page, word, field_xpath=selector)
+            if found["suggestions"]:
+                follow.street, follow.field_selector = word, str(context.get("acted_selector") or "")
+                log.info("  Locality suggestion found (%s): %r", found.get("route"), found["suggestions"][0].get("text"))
+                return
+        if time.monotonic() >= deadline:
+            return
+        await asyncio.sleep(SUGGESTION_POLL_S)
 
 def _address_item(
     found: dict[str, Any], follow: AddressFollowUp, street: str, url: str, manual_entry: bool = False
@@ -1085,7 +1345,25 @@ async def _address_step(
         if label == "manual address link":
             context["address_manual"] = True
             history.append(f"step {step}: {MANUAL_DONE}")
+        elif label == "address suggestion" and not context.get("address_manual"):
+            await _await_confirmation(page, follow)
     return True, result
+
+
+CONFIRM_APPEARS_S = 4.0  # Bunnings shows 'Confirm Address' a moment after the suggestion is picked
+
+
+async def _await_confirmation(page: Any, follow: AddressFollowUp) -> None:
+    """After a suggestion was picked: wait briefly for the lookup's 'Confirm Address' / 'Use this address' button, so
+    the next step's follow-up clicks it. Without the wait the model was asked first and clicked 'Continue to
+    checkout', which dropped the picked address (Bunnings)."""
+    deadline = time.monotonic() + CONFIRM_APPEARS_S
+    while time.monotonic() < deadline:
+        found = await address_controls(page, "", field_xpath=_field_xpath(follow.field_selector))
+        if found.get("confirm"):
+            log.info("  Address confirmation offered: %r", str(found["confirm"].get("text") or "")[:60])
+            return
+        await asyncio.sleep(0.5)
 
 
 def chose_manual_entry(decision: NextAction | None, history_line: str) -> bool:
@@ -1113,6 +1391,16 @@ BACK_TO_PRODUCT = (
     "the cart says it is empty, so the add to cart did not work: went back to the product page. Choose every option "
     "it still needs (size, colour...), then add it to the cart again"
 )
+REMOVED_PRODUCT = (
+    "the cart is empty because the item was removed (it could not be delivered): do not add {product} again; go back "
+    "to the product list or search, open a DIFFERENT product and add that one to the cart"
+)
+REMOVED_RECENTLY = re.compile(r"^step \d+: .*\b(?:remove|delete)\b.*-> ok", re.IGNORECASE)
+
+
+def _removed_on_purpose(history: list[str]) -> bool:
+    """The run itself removed the bag item in one of its last few steps (an item that could not be delivered)."""
+    return any(REMOVED_RECENTLY.search(line) for line in history[-3:])
 
 
 async def _back_to_product(
@@ -1120,14 +1408,21 @@ async def _back_to_product(
 ) -> bool:
     """After an add to cart that did not take (Myer opened "Your Bag is empty" and the run tried to close it): go back
     to the last product page, at most twice per product, instead of closing the panel or checking out an empty bag.
-    True if it went back (this step's action). On the product page itself the panel is left to the model, which the
+    True if it went back (this step's action). When the run itself just removed the item (it could not be delivered),
+    it does not go back: the model is told to pick a different product. On the product page itself the panel is left to the model, which the
     decision prompt tells what happened."""
     tracker: StageTracker | None = context.get("stages")
     product = tracker.product_url if tracker is not None else ""
     if not product:
         return False
     url = await _url(page)
-    if url == product or not cart_is_empty(await scan_dom(page), url) or not follow.allow("back_to_product", product):
+    if url == product or not cart_is_empty(await scan_dom(page), url):
+        return False
+    if _removed_on_purpose(history):
+        if follow.allow("removed_product", product):
+            history.append(f"step {step}: {REMOVED_PRODUCT.format(product=product)}")
+        return False
+    if not follow.allow("back_to_product", product):
         return False
     log.info("Step %d: the cart is empty; back to the product page %s", step + 1, product)
     await page.goto(product)
@@ -1178,7 +1473,16 @@ async def _before_decision(
     """What a step does before observing: get past a late Microsoft sign-in bounce; go back to the product page after
     an add to cart that did not take, or to the checkout after a click that opened a terms / privacy / help page;
     else click a pending address suggestion or a 'Yes, use this address' confirmation as this step. Returns (acted,
-    terminal result or None)."""
+    terminal result or None). First of all, the run guard may end the run (broken model plumbing, token budget)."""
+    if (stop := await _guard_stop(stagehand, page, step, context, entry, history)) is not None:
+        return False, stop
+    if (code := await _code_step(page, step, context, entry, history)) is not None:
+        return code
+    try:  # a bot check that came up without a navigation (a click that swapped the page in place)
+        await wait_out_bot_check(page, bool(context.get("headless")))
+    except LoginWallBlocked as blocked:
+        await snapshot(page, context, f"step-{step + 1:02d}_blocked")
+        return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
     if is_microsoft_login(url := await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
         try:
             await clear_microsoft_login(page, context.get("hints") or {}, bool(context.get("headless")))
@@ -1197,6 +1501,22 @@ async def _before_decision(
     except BrowserGone as gone:
         return False, browser_closed(step, gone, url, history, entry)
     return await _address_step(stagehand, page, step, context, entry, follow, history)
+
+
+async def _code_step(
+    page: Any, step: int, context: dict[str, Any], entry: EntryClassification, history: list[str]
+) -> tuple[bool, dict[str, Any] | None] | None:
+    """A page asking for a one-time code (verification.py): the operator enters it (headed) and the step is spent
+    waiting, or the run ends BLOCKED. None when the page asks for no code."""
+    if not (prompt := await code_requested(page)):
+        return None
+    try:
+        await wait_for_code(page, prompt, context, str(context.get("start_url") or await _url(page)))
+    except LoginWallBlocked as blocked:
+        await snapshot(page, context, f"step-{step + 1:02d}_blocked")
+        return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
+    history.append(f"step {step}: the site asked for a one-time code; the operator entered it")
+    return True, None
 
 
 async def _start(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any] | None:
@@ -1237,6 +1557,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     also leaves final.html (and final.jpg) beside the screenshots; one that ends with a closed browser says how it
     closed (`close_cause`)."""
     tracker = context.setdefault("stages", StageTracker())
+    context["start_url"] = start_url
     result = await _walk(stagehand, page, start_url, context)
     if result.get("status") == "DONE":
         tracker.see("payment_gate")
@@ -1257,10 +1578,13 @@ async def _observe(
     stagehand: Any, page: Any, entry: EntryClassification, context: dict[str, Any], timeout: int
 ) -> Observation:
     """Observe the page with the archetype's instruction, and note where the run is in the funnel."""
+    await wait_for_panel(page)  # a cart drawer still 'Updating cart' has no Checkout button yet
     # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
     page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
     instruction = observe_instruction(entry.archetype, page_scan)
-    elements = await cdp_observe(stagehand, page, instruction=instruction, timeout=timeout)
+    elements = await cdp_observe(
+        stagehand, page, instruction=instruction, from_dom=bool(context.get("observe_from_dom")), timeout=timeout
+    )
     tracker: StageTracker = context["stages"]
     tracker.see(page_stage(elements.dom, elements.url), elements.url)
     profile = entry.profile
@@ -1271,6 +1595,22 @@ async def _observe(
     if context.get("address_pending") and elements.url != context.get("address_pending_url"):
         context["address_pending"] = False  # a new page: the lookup was finished, or is not this page's
     return elements
+
+
+async def _guard_stop(stagehand: Any, page: Any, step: int, context: dict[str, Any], entry: EntryClassification,
+                      history: list[str]) -> dict[str, Any] | None:  # fmt: skip
+    """The run guard's verdict before a step (run_guard.py): ERROR when the model plumbing is broken (judged on the
+    decisions so far), TOKEN_BUDGET once the run has spent MAX_RUN_TOKENS, else None."""
+    guard: RunGuard = context.setdefault("guard", RunGuard(max_tokens=int(context.get("max_run_tokens") or 0)))
+    llm = context.get("llm")
+    if (broken := guard.plumbing_failure(llm)) is not None:
+        log.error("  Model plumbing looks broken (%s); stopping", broken)
+        return _done("ERROR", step, await _url(page), error=f"model plumbing: {broken}", history=history, entry=entry)
+    if (spent := await guard.over_budget(stagehand, llm)) is not None:
+        log.warning("  Token budget spent: %s of %s tokens; stopping", f"{spent:,}", f"{guard.max_tokens:,}")
+        reason = f"{spent:,} tokens spent (cap {guard.max_tokens:,}, MAX_RUN_TOKENS)"
+        return _done("TOKEN_BUDGET", step, await _url(page), reason=reason, history=history, entry=entry)
+    return None
 
 
 async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
@@ -1314,6 +1654,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         # 2. If no, what must we do to get there?
         decision = await determine_next_step(stagehand, elements, history, context)
         log.info("Step %d: %s | %s", step + 1, decision.instruction or "", decision.reason)
+        context["guard"].note_decision(decision.instruction, decision.reason)
         await snapshot(
             page, context, f"step-{step + 1:02d}_{decision.instruction or ('stuck' if decision.stuck else 'blocked')}"
         )
@@ -1326,10 +1667,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
             await recover_from_stagnation(page, hints)
             prev_state = None
             continue
-        if decision.missing_label:
-            # Nothing was clicked, so the page is unchanged: let the next step decide again rather than scroll.
-            history.append(f"step {step}: '{decision.missing_label}' is not on this page; choose from the observed "
-                           "elements")  # fmt: skip
+        if await _without_acting(page, step, decision, hints, history):
             prev_state = None
             continue
 
@@ -1338,6 +1676,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
             return result
         stagnation.record(history[-1] if history else "")
         await _after_typing_address(page, step, decision, context, follow, history)
+        await _after_typing_locality(page, step, decision, context, follow, history)
         _after_manual_click(step, decision, context, history)
 
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
@@ -1346,3 +1685,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
     if await is_at_checkout(page, final):
         return _done("DONE", int(context["max_steps"]), final.url, history=history, entry=entry)
     return _done("MAX_STEPS_EXCEEDED", int(context["max_steps"]), final.url, history=history, entry=entry)
+
+
+for _name in [n for n, v in list(globals().items()) if n.startswith("JS_") and isinstance(v, str)]:
+    globals()[_name] = shadow_aware(globals()[_name])  # xpath lookups that reach into shadow roots

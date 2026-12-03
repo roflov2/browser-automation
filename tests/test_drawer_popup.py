@@ -149,7 +149,7 @@ X_ICON = '<svg width="24" height="24" viewBox="0 0 24 24"><path d="M5 5L19 19M19
 
 
 def bag_drawer(close_attrs: str) -> str:
-    """Myer's empty-bag drawer: a fixed panel whose x is an svg in a button with no text, aria-label or title."""
+    """An empty-bag drawer: a fixed panel whose x is an svg in a button with no text, aria-label or title."""
     return (
         '<div style="position: fixed; top: 0; right: 0; width: 500px; height: 100vh; background: #fff; z-index: 1006">'
         f'<div style="position: relative"><h2>Your Bag is empty</h2><button type="submit" {close_attrs}'
@@ -201,3 +201,88 @@ def test_a_flagged_close_target_goes_to_the_popups_own_close(monkeypatch: pytest
     clear = Observation(actions=[hidden_x], dom=dom)
     assert asyncio.run(navigator.do_step(None, None, decision, NavigatorConfig().context(), clear))
     assert acted[-1] is hidden_x
+
+
+UPDATING_DRAWER = """<!doctype html><html><body><main><h1>Massager</h1><button>ADD TO CART</button></main>
+<div role="dialog" aria-modal="true" style="position:fixed;top:0;right:0;width:400px;height:100%;background:#fff">
+<h2>My Cart</h2><p id="s">Updating cart</p><div id="foot"></div></div>
+<script>setTimeout(() => { document.getElementById('s').remove();
+  document.getElementById('foot').innerHTML = '<button>CHECKOUT NOW</button>'; }, 1000);</script></body></html>"""
+
+
+@needs_chrome
+def test_a_drawer_still_updating_is_waited_for(tmp_path: Path) -> None:
+    """The Good Guys: the cart drawer was read while 'Updating cart', before its 'CHECKOUT NOW' existed, and the
+    model closed it as a dead end."""
+    from checkout_navigator.engine.cdp_guard import wait_for_panel  # noqa: PLC0415
+
+    async def check(page: Any) -> list[str]:
+        await wait_for_panel(page)
+        return [str(c.get("text")) for c in (await scan_dom(page))["controls"]]
+
+    assert "CHECKOUT NOW" in on_page(UPDATING_DRAWER, tmp_path, check)
+
+
+def cross_sell_drawer(close: str) -> str:
+    """A bottom cross-sell drawer after 'Add to basket' whose x is a text-less <div> with an svg: no button, no role."""
+    return (
+        '<div style="position: fixed; bottom: 0; left: 0; width: 100%; height: 320px; background: #fff; z-index: 50">'
+        f'<div>Often Bought Together</div><a href="/p/1">Running Shorts $20</a><button>Add both to basket</button>{close}</div>'
+    )
+
+
+@needs_chrome
+def test_a_text_less_div_named_close_is_the_drawers_close_control(tmp_path: Path) -> None:
+    icon = f'<div class="widget-closeButton" style="position: absolute; top: 8px; right: 8px; width: 16px">{X_ICON}</div>'
+    dom = scan(HEADER + cross_sell_drawer(icon), tmp_path)
+    assert dom["overlay"] is True
+    assert "Close" in {c["label"] for c in dom["popup_controls"]}
+
+
+@needs_chrome
+def test_a_large_block_named_close_is_not_a_close_control(tmp_path: Path) -> None:
+    gallery = '<div class="close-up-gallery" style="width: 400px; height: 200px"><img alt="" width="400" height="200"></div>'
+    dom = scan(HEADER + cross_sell_drawer(gallery), tmp_path)
+    assert "Close" not in {c["label"] for c in dom.get("popup_controls") or []}
+
+
+# A checkout's order summary stuck beside the form as it scrolls, with a small collapse icon named "close".
+SUMMARY_SIDEBAR = (
+    '<div style="display: flex; gap: 20px"><form style="width: 60%"><h2>Contact Details</h2>'
+    + '<label>Address <input placeholder="Start typing your address"></label>' * 6
+    + '</form><aside style="position: sticky; top: 110px; width: 35%; height: 600px; z-index: 10; background: #fff">'
+    '<h3>PRODUCTS</h3><a href="/cart">Edit</a><p>Wireless Singing Fish QTY: 1 $39.99</p>'
+    '<span class="toggle-close" style="display: inline-block; width: 16px; height: 16px"></span>'
+    "<h3>SUMMARY</h3><p>Subtotal $39.99</p><p>Total $50.98</p></aside></div>"
+)
+
+
+@needs_chrome
+def test_an_order_summary_stuck_beside_the_form_is_not_a_popup(tmp_path: Path) -> None:
+    """The model was told to close the 'PRODUCTS Edit ...' overlay, and its 'Back' link left the checkout."""
+    dom = scan(HEADER + SUMMARY_SIDEBAR, tmp_path)
+    assert dom["overlay"] is False and "popup_controls" not in dom
+
+
+# The same order summary once the page has scrolled: fixed beside the form, over an empty column.
+FIXED_SUMMARY = SUMMARY_SIDEBAR.replace("position: sticky; top: 110px", "position: fixed; top: 110px; right: 2%")
+
+
+@needs_chrome
+def test_an_order_summary_fixed_over_an_empty_column_is_not_a_popup(tmp_path: Path) -> None:
+    dom = scan(HEADER + FIXED_SUMMARY, tmp_path)
+    assert dom["overlay"] is False and "popup_controls" not in dom
+
+
+# The summary scrolled up under a fixed header whose 'Back' link and logo sit over the card's top (BCF).
+BACK_HEADER = (
+    '<header style="position: fixed; top: 0; left: 0; width: 100%; height: 100px; background: #123; z-index: 50">'
+    '<a href="/cart">Back</a><img alt="logo" style="width: 120px; height: 80px"></header>'
+)
+SCROLLED_SUMMARY = SUMMARY_SIDEBAR.replace("position: sticky; top: 110px", "position: fixed; top: -60px; right: 2%")
+
+
+@needs_chrome
+def test_an_order_summary_scrolled_under_a_fixed_header_is_not_a_popup(tmp_path: Path) -> None:
+    dom = scan(BACK_HEADER + '<div style="height: 100px"></div>' + SCROLLED_SUMMARY, tmp_path)
+    assert dom["overlay"] is False and "popup_controls" not in dom

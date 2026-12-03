@@ -62,6 +62,13 @@ def test_an_empty_cart_page() -> None:
     assert not cart_is_empty({"headings": ["Your cart (1)"]}, "https://shop.example/cart")
 
 
+def test_a_checkout_with_an_empty_collection_group_is_not_an_empty_cart() -> None:
+    """Anaconda's delivery step: 'CLICK AND COLLECT 0 items' beside 'HOME DELIVERY 1 item'."""
+    headings = ["WELCOME", "ORDER SUMMARY", "CLICK AND COLLECT 0 items", "HOME DELIVERY 1 item"]
+    assert not cart_is_empty({"headings": headings}, "https://shop.example/en-au/checkout/spc")
+    assert cart_is_empty({"headings": ["Your bag", "0 items"]}, "https://shop.example/cart")
+
+
 EMPTY_DRAWER = """<!doctype html><html><body style="margin:0">
   <main><h1>Bath Towel</h1><button>Add to Bag</button></main>
   <div style="position:fixed; top:0; right:0; width:420px; height:100vh; background:#fff; z-index:50">
@@ -133,3 +140,23 @@ def test_a_close_click_on_an_empty_bag_drawer_goes_ahead() -> None:
     decision = NextAction(instruction="Click the 'Close' button")
     observed = Observation(dom=popup("Your Bag is empty", "Close", "View bag"))
     refuse_closing_cart_panel(decision.instruction or "", decision.target, observed)
+
+
+def test_a_bag_emptied_on_purpose_asks_for_a_different_product(monkeypatch: Any) -> None:
+    """The run removed an item that could not be delivered; going back to it re-added the same item."""
+    page = Page("https://shop.example/bag")
+
+    async def fake_scan(_page: Any) -> dict[str, Any]:
+        return popup("Your Bag is empty", "Close")
+
+    async def arrived(*_args: Any) -> None:
+        return None
+
+    monkeypatch.setattr(navigator, "scan_dom", fake_scan)
+    monkeypatch.setattr(navigator, "_arrive", arrived)
+    context = NavigatorConfig().context()
+    context["stages"] = StageTracker(product_url="https://shop.example/p/towel")
+    history = ["step 8: Click the 'REMOVE' button for the towel, it cannot be delivered -> ok"]
+    went = asyncio.run(navigator._back_to_product(page, 9, context, AddressFollowUp(), history))
+    assert not went and page.visited == []
+    assert "DIFFERENT product" in history[-1] and "https://shop.example/p/towel" in history[-1]

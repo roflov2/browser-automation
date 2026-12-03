@@ -37,9 +37,14 @@ PAYMENT_PROCESSORS = re.compile(
 )
 PAYMENT_ACTION = re.compile(
     r"\bplace\s*(my\s*|your\s*)?order\b|\bpay\s*now\b|\bcomplete\s*(my\s*)?purchase\b|\bpay\s*with\s*card\b"
-    r"|\bsubmit\s*payment\b|\bconfirm\s*(and|&)\s*pay\b|\bpay\s*\$\s*\d",
+    r"|\bsubmit\s*payment\b|\bconfirm\s*(and|&)\s*pay\b|\buse\s+this\s+payment\s+method\b"
+    # 'Pay $42.49', but not an instalment offer on a product page ('or pay $5.31 per fortnight', 'pay $10 x 4').
+    r"|\bpay\s*\$\s*[\d.,]++(?!\s*(?:/|per\b|a\s+(?:week|fortnight|month)|weekly|fortnightly|monthly|x\s*\d"
+    r"|in\s+\d|over\b|for\s+\d|instal|interest|today\b))",
     re.IGNORECASE,
 )
+# A payment action is a button: the payment wall's own submit. Links and text ('Learn more about paying later') are not.
+BUTTON_ROLES = ("button",)
 # Which kind of card field a label names, so card number + expiry + CVV count as three signals, not one each time.
 CARD_KINDS = (
     ("card_number", re.compile(r"card\s*number|card\s*no\b|cc-number|cardnumber", re.IGNORECASE)),
@@ -47,6 +52,40 @@ CARD_KINDS = (
     ("cvv", re.compile(r"\bcvv\b|\bcvc\b|\bcsc\b|cc-csc|security\s*code", re.IGNORECASE)),
     ("billing_postcode", re.compile(r"billing\s*(post\s*code|postal|zip)", re.IGNORECASE)),
 )
+
+
+# A payment-method chooser: a heading that is just 'Payment method' / 'Payment' / 'Payment details', and the kinds of
+# payment it offers ('Add a credit or debit card', 'Add your Afterpay account', 'Add PayTo'...). Two or more kinds under
+# such a heading are one input signal; a product page's 'pay with Zip' line has no such heading.
+PAYMENT_HEADING = re.compile(
+    r"^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?payment(?:\s+(?:method|methods|details|information|"
+    r"options?))?\s*$",
+    re.IGNORECASE,
+)
+PAYMENT_OPTION_KINDS = (
+    ("card", re.compile(r"(?:credit|debit)\s*(?:or\s+(?:credit|debit)\s*)?card|add\s+a\s+card|new\s+card", re.IGNORECASE)),
+    ("paypal", re.compile(r"pay\s*pal", re.IGNORECASE)),
+    ("afterpay", re.compile(r"after\s*pay|clearpay", re.IGNORECASE)),
+    ("zip", re.compile(r"\bzip\s*(?:pay|money|account)\b|your\s+zip\b", re.IGNORECASE)),
+    ("payto", re.compile(r"\bpay\s*to\b(?!\s+(?:the|your|a)\b)", re.IGNORECASE)),
+    ("wallet", re.compile(r"apple\s*pay|google\s*pay|g\s*pay\b", re.IGNORECASE)),
+    ("klarna", re.compile(r"klarna|humm\b|latitude\s*pay", re.IGNORECASE)),
+    ("bank", re.compile(r"bank\s+(?:transfer|account)|direct\s+debit|poli\b", re.IGNORECASE)),
+)
+
+
+PAYMENT_KINDS_FOR_WALL = 3
+
+
+def payment_options(dom: dict[str, Any]) -> set[str]:
+    """The kinds of payment a payment-method chooser offers, or an empty set on a page with no such heading."""
+    headings = [str(h) for h in dom.get("headings") or []]
+    section = str(dom.get("payment_section") or "")  # the block under a styled payment heading (scan_dom)
+    if not section and not any(PAYMENT_HEADING.search(h) for h in headings):
+        return set()
+    texts = [f"{c.get('label') or ''} {c.get('text') or ''}" for c in dom.get("controls") or [] if isinstance(c, dict)]
+    texts.append(section)
+    return {kind for kind, pattern in PAYMENT_OPTION_KINDS if any(pattern.search(t) for t in texts)}
 
 
 @dataclass(frozen=True)
@@ -88,6 +127,12 @@ def _card_kinds(text: str) -> set[str]:
     return {name for name, pattern in CARD_KINDS if pattern.search(text)}
 
 
+def _is_payment_button(control: dict[str, Any]) -> bool:
+    """A button or submit input: what a payment wall's 'Place order' / 'Pay now' is (not a link, not text)."""
+    return (control.get("tag") == "button" or control.get("role") in BUTTON_ROLES
+            or str(control.get("type") or "").lower() in ("submit", "button"))  # fmt: skip
+
+
 def checkout_signals(frames: Sequence[str], observed: Observation, url: str = "") -> CheckoutSignals:
     """Pure function over the page's frames, DOM scan and observed elements."""
     processors = {m.group(0).lower() for f in frames if (m := PAYMENT_PROCESSORS.search(f))}
@@ -98,18 +143,35 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
     actions: set[str] = set()
     for frame in frames:  # Stripe/Adyen/Braintree hosted-field iframes are titled after their field
         inputs |= _card_kinds(frame)
+    options = payment_options(observed.dom)
+    if len(options) >= 2:
+        inputs.add("payment_options")
+    unfinished = any(
+        isinstance(c, dict) and c.get("required") and c.get("tag") in ("input", "select", "textarea")
+        and not str(c.get("value") or "").strip()
+        for c in observed.dom.get("controls") or []
+    )
+    if len(options) >= PAYMENT_KINDS_FOR_WALL and not unfinished:
+        # Under a payment heading, three kinds of payment are the payment step on their own: a checkout listed Apple
+        # Pay, cards, PayPal, Afterpay and Zip with no 'Pay' button until one is picked, and the run went on 8 steps.
+        # Not while a required field is empty: a one-page checkout shows its payment choices beside the address form.
+        inputs.add("payment_choices")
     for control in observed.controls:
         label = f"{control.get('label', '')} {control.get('text', '')}"
-        if control.get("tag") in ("input", "select", "textarea") or control.get("role") == "combobox":
+        submit = str(control.get("type") or "").lower() in ("submit", "button", "image")
+        if (control.get("tag") in ("input", "select", "textarea") and not submit) or control.get("role") == "combobox":
             inputs |= _card_kinds(label)
-        elif (m := PAYMENT_ACTION.search(label)) is not None:
+        elif _is_payment_button(control) and (m := PAYMENT_ACTION.search(label)) is not None:
             actions.add(" ".join(m.group(0).lower().split()))
     for action in observed.actions:
         description = str(getattr(action, "description", "") or "")
         method = str(getattr(action, "method", "") or "")
         if method in ("fill", "type"):
             inputs |= _card_kinds(description)
-        elif (m := PAYMENT_ACTION.search(description)) is not None:
+        elif (
+            "link" not in description.split("(", maxsplit=1)[0]
+            and (m := PAYMENT_ACTION.search(description)) is not None
+        ):
             actions.add(" ".join(m.group(0).lower().split()))
     return CheckoutSignals(tuple(sorted(processors)), tuple(sorted(inputs)), tuple(sorted(actions)))
 
@@ -142,8 +204,9 @@ class NextActionModel(BaseModel):
         description="The [index] of the observed element to act on. It MUST be the same element your instruction "
         "names; if no listed element is exactly that one, null. The element at this index is the one acted on",
     )
+    # Required (though nullable): with it optional, DeepSeek left it out of every answer in an A/B test on real
+    # decision prompts, and each answer then needed a second call; required, it was never left out.
     instruction: str | None = Field(
-        default=None,
         description="ONE atomic action in imperative form naming the exact element, e.g. \"Click the 'Accept "
         "cookies' button\", \"Type %email% into the 'Email' field\", \"Type 'Sydney' into the 'Destination' "
         "field\", \"Select 'Mr' in the 'Title' dropdown\" or \"Click 'Add to cart'\". Never a payment, place-order "
@@ -165,6 +228,23 @@ class NextAction:
     reason: str = ""
     stuck: bool = False  # the model saw no way forward, but nothing actually blocks the page: treat as stagnation
     missing_label: str | None = None  # a click on a quoted label that no observed element or page control carries
+
+
+# An instruction that is really the model reporting a block or giving up ("report_blocked", "Report blocked: ...",
+# "STOP - the page cannot be advanced", "No permitted action exists"): DeepSeek writes these into `instruction` instead
+# of `blocked_reason`, and acting on them only clicks nothing for the rest of the run.
+BLOCK_AS_INSTRUCTION = re.compile(
+    r"^\W*(?:report[^.]{0,60}?block(?:ed|er)?\b|blocked\b|stop\b"
+    r"|no\s+(?:further|permitted|possible|valid|other)\s+(?:action|step)s?\b"
+    r"|cannot\s+(?:proceed|continue|advance)|the\s+flow\s+is\s+blocked)",
+    re.IGNORECASE,
+)
+# Creating an account, joining or signing up is never a way to checkout (config.SYSTEM_PROMPT says so; this enforces it).
+CREATE_ACCOUNT = re.compile(
+    r"create\s+(?:an?\s+|your\s+|my\s+)?account|\bsign\s*up\b|\bregister\b|\bjoin\s+(?:now|free|us|today)\b"
+    r"|open\s+an\s+account",
+    re.IGNORECASE,
+)
 
 
 # What a genuine block (CAPTCHA, bot check, access wall, mandatory sign-in, waiting room) says. A blocked_reason
@@ -453,7 +533,7 @@ SUBMIT_TEXT = re.compile(r"\b(?:search|find|continue|next|submit|go)\b", re.IGNO
 # Inputs that are not part of the form being filled in (site search, newsletter, codes), or must never be typed.
 NOT_FORM_FIELD = re.compile(
     r"search|newsletter|subscribe|promo|coupon|voucher|gift\s*card|discount|referral|card\s*number|cvv|cvc|expir"
-    r"|security\s*code|quantity|\bqty\b",
+    r"|security\s*code|quantity|\bqty\b|\bchat\b|ask\s+(?:me|us)|question|feedback",
     re.IGNORECASE,
 )
 # Disabled buttons that say nothing about a form: carousel and scroller arrows.
@@ -602,6 +682,7 @@ def form_gaps(controls: Sequence[dict[str, Any]]) -> FormGaps:
     empty_required = [
         c for c in controls
         if c.get("required") and not c.get("disabled")
+        and not NOT_FORM_FIELD.search(f"{c.get('label') or ''} {c.get('text') or ''}")  # a chat box, a coupon code
         and ((_is_choice(c) and not c.get("checked"))
              or (not _is_choice(c) and (c.get("tag") in FIELD_TAGS or c.get("role") == "combobox")
                  and not str(c.get("value") or "").strip()))
@@ -687,7 +768,8 @@ def form_state(
     page, or while a submit button is disabled), disabled and available submit buttons, current selections and what
     is inside an open dialog. One line per non-empty category."""
     persona = persona or {}
-    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    # A recommendation block's fields are another product's (Target's 'Often Bought Together' size dropdowns).
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict) and not c.get("cross_sell")]
     gaps = form_gaps(controls)
     empty_required, disabled_buttons = gaps.empty_required, gaps.disabled_buttons
     # The options of an open suggestion / autocomplete list (outside a dialog): something to pick, not a selection.
@@ -769,12 +851,20 @@ def popup_kind(dom: dict[str, Any]) -> str:
     return "obstacle"
 
 
+SOME_ITEMS = re.compile(r"\b(?:total\s+)?[1-9]\d*\s+items?\b", re.IGNORECASE)
+
+
 def cart_is_empty(dom: dict[str, Any], url: str = "") -> bool:
     """The open cart panel, or the cart page itself (its headings), says the cart is empty."""
     if popup_kind(dom) == "empty":
         return True
     path = urlsplit(url or str(dom.get("url") or "")).path
-    return bool(CART_PATH.search(path)) and any(EMPTY_CART.search(str(h)) for h in dom.get("headings") or [])
+    headings = [str(h) for h in dom.get("headings") or []]
+    # A count of items anywhere says the cart holds them: Anaconda's checkout shows 'CLICK AND COLLECT 0 items'
+    # beside 'HOME DELIVERY 1 item', and the run was sent back to the product page from the delivery step.
+    if any(SOME_ITEMS.search(h) for h in headings):
+        return False
+    return bool(CART_PATH.search(path)) and any(EMPTY_CART.search(h) for h in headings)
 
 
 def overlay_line(dom: dict[str, Any], cart_panel: bool = False) -> str:
@@ -826,11 +916,21 @@ def popup_buttons(dom: dict[str, Any]) -> list[str]:
     return names
 
 
+MIN_COVER_TEXT = 20  # a cover with less text, over a single element, is a sticky link or icon, not a popup
+
+
 def _covered_text(observed: Observation) -> str | None:
-    """What covers the observed elements flagged 'covered by ...' (the first one's text), None if none is."""
+    """What covers the observed elements flagged 'covered by ...' (the first popup's text), None if none is. A cover
+    with a few words over one element only is not a popup: a fixed 'Back' link over an order summary's 'Edit' was
+    reported as 'A popup covers the page ('Back')', and the model pressed Back to the cart three times."""
+    covers: dict[str, int] = {}
     for _, reason in sorted(observed.blocked.items()):
         if (found := COVERED_BY.match(reason)) is not None:
-            return found.group(1)
+            covers[found.group(1)] = covers.get(found.group(1), 0) + 1
+    found_popup = bool(observed.dom.get("popup_controls"))  # the scan found a popup with its own buttons
+    for text, count in covers.items():
+        if found_popup or count > 1 or len(text) > MIN_COVER_TEXT:
+            return text
     return None
 
 
@@ -887,8 +987,18 @@ def panel_line(observed: Observation) -> str:
 def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
     """The form state, with the delivery-method line on a retail checkout that offers home delivery and collection."""
     state = form_state(observed.dom, context.get("persona") or {}, observed.url, bool(context.get("address_pending")))
-    if line := delivery_method_line(observed.dom, context.get("archetype")):
-        return line if state == NOTHING_FOUND else f"{state}\n{line}"
+    # The delivery method is chosen in the bag or at checkout: on a product page its widget ('Delivery options',
+    # 'Click & Collect not selected') is not a step before 'Add to cart' (City Beach: the model left the product for a
+    # store selector it could not leave).
+    on_product = is_product_page(observed.dom, observed.url)
+    if observed.dom.get("delivery_minimum"):  # remembered for the bag page, which may not show it
+        context["delivery_minimum"] = str(observed.dom["delivery_minimum"])
+    lines = [line for line in ("" if on_product else delivery_method_line(observed.dom, context.get("archetype")),
+                               delivery_minimum_line(observed.dom, context.get("archetype"),
+                                                     str(context.get("delivery_minimum") or "")),
+                               location_way_line(observed.dom)) if line]  # fmt: skip
+    if lines:
+        return "\n".join(lines if state == NOTHING_FOUND else [state, *lines])
     return state
 
 
@@ -1031,13 +1141,21 @@ def address_part_refusal(instruction: str, target: Any, dom: dict[str, Any]) -> 
     typed = (typed_text(instruction) or "").lower()
     if typed == "%address%":
         return None
-    if typed.strip("%") in ADDRESS_PART_KEYS and (lookup := address_lookup(dom)) is not None:
+    lookup = address_lookup(dom)
+    if lookup is None or lookup_gave_no_parts(lookup):
+        return None
+    if typed.strip("%") in ADDRESS_PART_KEYS:
         return address_part_message(lookup)
     field = typed_field(instruction, target)
     if not ADDRESS_FIELD_PART.search(field) or ADDRESS_WORD.search(field):
         return None
-    lookup = address_lookup(dom)
-    return address_part_message(lookup) if lookup is not None else None
+    return address_part_message(lookup)
+
+
+def lookup_gave_no_parts(lookup: dict[str, Any]) -> bool:
+    """The address lookup already holds a value, yet the page still has a postcode, suburb or state to fill: no
+    suggestion filled them (none appeared, or the field only looks like a lookup), so they are typed by hand."""
+    return bool(str(lookup.get("value") or "").strip())
 
 
 # ---------------------------------------------------------------------------
@@ -1143,11 +1261,47 @@ def _checked_option(dom: dict[str, Any], names: Sequence[str]) -> bool:
     )
 
 
+UNAVAILABLE_WORDING = re.compile(r"\bunavailable\b|not\s+available|out\s+of\s+stock", re.IGNORECASE)
+
+
+def _delivery_unavailable(dom: dict[str, Any]) -> str:
+    """The name of a home-delivery choice the page shows as unavailable (disabled, or 'Unavailable' under it) when no
+    other home-delivery choice is open, '' otherwise (Mecca: 'Delivery Unavailable' beside 'Click and Collect' for a
+    store-only product; 'Express shipping' unavailable beside 'Standard delivery' is just a choice)."""
+    shut = []
+    for control in dom.get("controls") or []:
+        if not isinstance(control, dict) or not (_is_choice(control) or control.get("choice")):
+            continue
+        name = _option_label(control)
+        text = f"{name} {control.get('text') or ''} {control.get('unavailable') or ''}"
+        worded = UNAVAILABLE_WORDING.search(text)
+        # The method already chosen is not shut: Supercheap renders the chosen 'Express Shipping' as a disabled radio,
+        # and the model, told the item was collect-only, removed it three times.
+        if control.get("checked") and not worded:
+            continue
+        if (
+            HOME_DELIVERY.search(name)
+            and not COLLECTION.search(name)
+            and (control.get("disabled") or control.get("unavailable") or worded)
+        ):
+            shut.append(name)
+    # Only beside an open collection choice: a checkout's greyed-out step tab ('2. DELIVERY OPTIONS', not reached yet,
+    # Sephora) is not a delivery method the bag cannot have.
+    delivery, collect = delivery_options(dom)
+    return shut[0] if shut and collect and not [d for d in delivery if d not in shut] else ""
+
+
 def delivery_method_line(dom: dict[str, Any], archetype: Any) -> str:
     """The form state's delivery-method line on a retail page that offers both home delivery and collection; ''
-    otherwise. "If it is not selected yet": Myer's tabs show which one is chosen only by their style."""
+    otherwise. "If it is not selected yet": Myer's tabs show which one is chosen only by their style. When home
+    delivery is shown but unavailable for this bag, the way on is a different product, as for one out of stock."""
     if archetype not in RETAIL_ARCHETYPES:
         return ""
+    if unavailable := _delivery_unavailable(dom):
+        return (
+            f"- Delivery method: '{unavailable}' is unavailable for this bag (the item is collect-only). Remove the "
+            "item, go back and choose a different product that can be delivered; never collect"
+        )
     delivery, collect = delivery_options(dom)
     if not delivery or not collect:
         return ""
@@ -1161,6 +1315,55 @@ def delivery_method_line(dom: dict[str, Any], archetype: Any) -> str:
     return f"- Delivery method: choose '{delivery[0]}' (home delivery) if it is not selected yet; never '{collect[0]}'"
 
 
+def delivery_minimum_line(dom: dict[str, Any], archetype: Any, remembered: str = "") -> str:
+    """On a retail page whose order is under the site's delivery minimum (the scan's `delivery_minimum`), the way
+    on: more of the same item, not collection (a $6.99 item under a $15 minimum left only click and collect, which
+    the retail profile never picks, and the run looped on 'Show delivery options'). The minimum is usually shown only
+    at checkout, so on the bag page, where the quantity is changed, the one seen earlier (`remembered`) is repeated: the
+    model went back to the bag twice and pressed 'Continue to check-out' again with the quantity unchanged."""
+    if archetype not in RETAIL_ARCHETYPES:
+        return ""
+    if said := str(dom.get("delivery_minimum") or ""):
+        return (
+            f"- Delivery minimum: the page says '{said}'. Raise the quantity of the item in the bag (its '+' button or "
+            "quantity field, in the bag or on this page) until the order qualifies for home delivery; never switch to "
+            "collection"
+        )
+    if remembered:
+        return (
+            f"- Delivery minimum: checkout said '{remembered}'. If the bag's total is still under that amount, raise this "
+            "item's quantity here (its '+' button or quantity field) until it qualifies before continuing to checkout"
+        )
+    return ""
+
+
+# A page message asking for a postcode / location, and the control that opens the place to give it.
+ASKS_LOCATION = re.compile(r"post\s*code|suburb|your\s+location|delivery\s+location|delivery\s+address", re.IGNORECASE)
+LOCATION_FIELD = re.compile(r"post\s*code|suburb|location", re.IGNORECASE)
+OPENS_LOCATION = re.compile(
+    r"^(?:change|set|enter|add|update|edit)\s+(?:your\s+|my\s+|the\s+)?(?:delivery\s+)?(?:location|postcode|suburb)\b"
+    r"|^deliver(?:y)?\s+to\b|^check\s+(?:postcode|stock|delivery)",
+    re.IGNORECASE,
+)
+
+
+def location_way_line(dom: dict[str, Any]) -> str:
+    """When the page asks for a postcode or location and shows no field for it, the control that opens one
+    (Priceline's cart: 'Please enter your postcode to check stock availability', reached by 'Change location'; the
+    model scrolled for a postcode field for 20 steps). '' otherwise."""
+    if not any(ASKS_LOCATION.search(str(m)) for m in dom.get("page_errors") or []):
+        return ""
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    fields = [c for c in controls if c.get("tag") in ("input", "select", "textarea")]
+    if any(LOCATION_FIELD.search(str(c.get("label") or "")) for c in fields):
+        return ""
+    opener = next((c for c in controls if c.get("tag") not in ("input", "select", "textarea")
+                   and OPENS_LOCATION.search(_control_name(c))), None)  # fmt: skip
+    if opener is None:
+        return ""
+    return f"- Location: the page asks for it and shows no field; click '{_control_name(opener)}' to open one"
+
+
 def collection_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:
     """The refusal for a step that chooses click and collect, store pickup or a collection point on a retail order;
     None off retail, or when the step chooses no such thing."""
@@ -1172,6 +1375,50 @@ def collection_refusal(instruction: str, target: Any, dom: dict[str, Any], arche
     return (
         f"home delivery only: '{picked}' is click and collect / store pickup. Choose {choose} instead (Delivery, "
         "Home delivery, Ship to my address, Standard delivery) and never pick a store"
+    )
+
+
+# A step that takes the item out of the bag ('Click the Remove button for ...', 'Delete item').
+REMOVE_ITEM = re.compile(r"\b(?:remove|delete)\b", re.IGNORECASE)
+# A delivery tab or method shown as a plain link or button ('Delivery', 'Home delivery', 'Standard Shipping').
+DELIVERY_TAB = re.compile(r"^\s*(?:home\s+)?deliver(?:y|\s+to\s+(?:me|my\s+address))\s*$"
+                          r"|^\s*(?:standard|express|regular|economy)\s+(?:shipping|delivery)\s*$", re.IGNORECASE)  # fmt: skip
+
+
+# The page's own message that an item in the bag cannot be delivered ('Some items are not available for delivery.
+# Please remove them below or select Click & Collect'): removing it is the way on.
+NOT_DELIVERABLE = re.compile(
+    r"not\s+(?:available|eligible)\s+for\s+(?:home\s+)?delivery|(?:cannot|can'?t)\s+be\s+(?:delivered|shipped)"
+    r"|unavailable\s+for\s+(?:home\s+)?delivery|collect(?:ion)?[\s-]+only\b",
+    re.IGNORECASE,
+)
+
+
+def _says_not_deliverable(dom: dict[str, Any]) -> bool:
+    texts = [*(dom.get("page_errors") or []), str(dom.get("overlay_text") or "")]
+    return any(NOT_DELIVERABLE.search(str(t)) for t in texts)
+
+
+def removal_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:
+    """The refusal for taking the item out of the bag on a retail order while home delivery is still offered for it.
+    The model read a delivery tab that reset the page as 'this item is collect-only', removed it, added another, and
+    looped remove / re-add to the step limit. A bag whose delivery the page shows as unavailable
+    (`_delivery_unavailable`), or that the page says cannot be delivered (`NOT_DELIVERABLE`), may still swap its
+    item. None off retail or for any other step."""
+    target_text = str(getattr(target, "description", "") or "")
+    if archetype not in RETAIL_ARCHETYPES or not REMOVE_ITEM.search(f"{instruction} {target_text}"):
+        return None
+    if _delivery_unavailable(dom) or _says_not_deliverable(dom):
+        return None
+    delivery, _ = delivery_options(dom)
+    tabs = [_control_name(c) for c in dom.get("controls") or [] if isinstance(c, dict) and not c.get("disabled")
+            and not c.get("unavailable") and DELIVERY_TAB.match(_control_name(c))]  # fmt: skip
+    offered = list(dict.fromkeys([*delivery, *tabs]))
+    if not offered:
+        return None
+    return (
+        f"keep the item: home delivery is offered for this bag ('{offered[0]}'). Choose it (then the delivery method "
+        "under it, and the postcode if asked) instead of removing the item; never remove the only item from the bag"
     )
 
 
@@ -1193,6 +1440,60 @@ def missing_click_label(instruction: str, observed: Observation) -> str | None:
     if any(target_matches_instruction(instruction, name) for name in names):
         return None
     return str(labels[0])
+
+
+# A sign-in that asks only for the account's email or phone: the tester's account is signed in with %email% (a code the
+# site then sends is entered by the operator, verification.py). With a password field it stays a block.
+SIGN_IN_ID_FIELD = re.compile(r"e-?mail|mobile\s+(?:number\s+)?or\s+e-?mail|phone\s+or\s+e-?mail|username|user\s*id",
+                              re.IGNORECASE)  # fmt: skip
+SIGN_IN_BLOCK = re.compile(r"sign[\s-]?in|log[\s-]?in|account", re.IGNORECASE)
+
+
+def sign_in_with_email(decision: NextActionModel, observed: Observation) -> NextAction | None:
+    """For a blocked_reason that is a sign-in on a page with an empty email / 'mobile number or email' field and no
+    password field: type %email% into that field instead of ending the run. None otherwise."""
+    if not decision.blocked_reason or not SIGN_IN_BLOCK.search(decision.blocked_reason):
+        return None
+    controls = [c for c in observed.controls if isinstance(c, dict)]
+    if any(str(c.get("type") or "").lower() == "password" for c in controls):
+        return None
+    for action in observed.actions:
+        description = str(getattr(action, "description", "") or "")
+        if str(getattr(action, "method", "") or "") in ("fill", "type") and SIGN_IN_ID_FIELD.search(description) \
+                and "value '" not in description and not CREATE_ACCOUNT.search(description):
+            name = description.split("'")[1] if description.count("'") >= 2 else "email"
+            log.info("  Sign-in by email, not a block: typing %%email%% into %r", name)
+            return NextAction(instruction=f"Type %email% into the '{name}' field", target=action,
+                              reason=f"sign in with the tester's account ({decision.reason})")  # fmt: skip
+    return None
+
+
+def block_from_instruction(decision: NextActionModel, context: dict[str, Any]) -> None:
+    """An instruction that reports a block or gives up (BLOCK_AS_INSTRUCTION) becomes the decision's blocked_reason,
+    so a real block ends the run and anything else counts as stuck, instead of 'clicking' it until the budget runs out."""
+    if not decision.instruction or not BLOCK_AS_INSTRUCTION.search(decision.instruction):
+        return
+    log.info("  %r reports a block, not an action", decision.instruction[:120])
+    if (guard := context.get("guard")) is not None:
+        guard.note_violation("block_as_instruction")
+    decision.blocked_reason = f"{decision.instruction} {decision.reason}".strip()
+    decision.instruction = None
+
+
+def _blocked_outcome(decision: NextActionModel, observed: Observation, context: dict[str, Any]) -> NextAction | None:
+    """What a reported block comes to: a block written as the instruction is one; a sign-in that only asks for the
+    account's email is signed in instead; a genuine block (CAPTCHA, sign-in wall) ends the run; anything else is the
+    model being stuck. None when nothing is reported blocked."""
+    block_from_instruction(decision, context)
+    if (signing_in := sign_in_with_email(decision, observed)) is not None:
+        return signing_in
+    if not decision.blocked_reason:
+        return None
+    if is_real_block(decision.blocked_reason):
+        return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
+    log.info("  blocked_reason %r names no CAPTCHA / sign-in wall; treating the step as stuck",
+             decision.blocked_reason)  # fmt: skip
+    return NextAction(stuck=True, reason=decision.blocked_reason)
 
 
 async def determine_next_step(
@@ -1221,6 +1522,20 @@ async def determine_next_step(
             decision = await asyncio.wait_for(
                 llm.structured(system, prompt, NextActionModel, "next_action"), timeout_ms / 1000
             )
+            if not decision.instruction and not decision.blocked_reason:
+                # Without strict mode some models (DeepSeek on Together) drop `instruction` and put the action in
+                # `reason` only ("I'll type a search term"); a click guessed from target_index would then loop.
+                log.info("  the decision left out its instruction (%r); asking once more", decision.reason[:160])
+                if (guard := context.get("guard")) is not None:
+                    guard.note_violation("missing_instruction")
+                again = (
+                    f"{prompt}\n\nYour previous answer left `instruction` out: {decision.model_dump_json()}. Answer "
+                    "again with `instruction` set to the ONE atomic action your reason describes, e.g. \"Type "
+                    "'socks' into the 'Search' field\" for a text field. Null only when blocked."
+                )
+                decision = await asyncio.wait_for(
+                    llm.structured(system, again, NextActionModel, "next_action"), timeout_ms / 1000
+                )
         else:
             result = await with_frame_retry(
                 lambda: stagehand.extract(prompt, NextActionModel, timeout=timeout_ms), "decide next step"
@@ -1231,12 +1546,8 @@ async def determine_next_step(
                     type(error).__name__, str(error)[:160])  # fmt: skip
         return _fallback(observed_elements, f"decision failed: {error}")
 
-    if decision.blocked_reason:
-        if is_real_block(decision.blocked_reason):
-            return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
-        log.info("  blocked_reason %r names no CAPTCHA / sign-in wall; treating the step as stuck",
-                 decision.blocked_reason)  # fmt: skip
-        return NextAction(stuck=True, reason=decision.blocked_reason)
+    if (blocked := _blocked_outcome(decision, observed_elements, context)) is not None:
+        return blocked
     target = None
     index = decision.target_index
     if index is not None and 0 <= index < len(observed_elements.actions):

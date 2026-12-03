@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 from stagehand import LLMGenerateCallback, Stagehand, local_browser
 
 from checkout_navigator.config import SITE_HINTS_PATH, NavigatorConfig
+from checkout_navigator.engine.dom_elements import dom_actions
 
 log = logging.getLogger(__name__)
 
@@ -144,9 +145,13 @@ NEGATED_CLAUSE = re.compile(
 )
 # A label that declines something ("No thanks, I don't want points") is not what the never-click list targets.
 DECLINE_WORDS = re.compile(
-    r"^\s*(no\b|no,|no thanks|not now|decline|skip|remove|without|continue without|maybe later|i don'?t)",
+    r"^\s*(no\b|no,|no thanks|not now|decline|skip|remove|without|continue without|maybe later|remind me later"
+    r"|close\b|dismiss\b|i don'?t)",
     re.IGNORECASE,
 )
+# An element list entry names the control first and then its surroundings: "'Remind me later' button for 'New
+# marketing subscribers get $10 off...' (in the open dialog)". Only the control's own words are its action.
+OWN_NAME = re.compile(r"^'(?P<name>.+?)' (?:[a-z]+ ){0,2}?(?:[a-z]+)(?= for '| \(|$)")
 TYPING_METHODS = frozenset({"fill", "type", "press", "selectOptionFromDropdown"})
 
 
@@ -160,6 +165,10 @@ def final_purchase_match(text: str | None, *, strip_negations: bool = True) -> s
 
 
 def never_click_match(text: str | None, pattern: re.Pattern[str] | None) -> str | None:
+    """The never-click phrase in `text`, judged on the control's own name when `text` is an element list entry
+    (Target: 'Remind me later' was refused for the 'subscribers' in the popup it sits in). None for a decline."""
+    if text and (own := OWN_NAME.match(text)):
+        text = own.group("name")
     if not text or pattern is None or DECLINE_WORDS.search(text):
         return None
     found = pattern.search(text)
@@ -579,6 +588,30 @@ async def wait_for_hydration(page: Any, seconds: float = 10) -> bool:
     return await wait_until(page, JS_RENDERED, int(seconds * 1000))
 
 
+# An open dialog or drawer still filling in ('My Cart Updating cart...', 'Loading...', 'Adding to bag'): what it ends with
+# (The Good Guys' 'CHECKOUT NOW') is not there yet. Only a dialog / popup's first words count, not the whole page.
+JS_PANEL_BUSY = r"""() => {
+    const BUSY = /\b(?:updating|loading|adding to (?:your )?(?:cart|bag|basket|trolley)|please wait)\b/i;
+    const panels = document.querySelectorAll('[role="dialog"], [aria-modal="true"], [aria-busy="true"], '
+        + '[class*="drawer" i], [class*="minicart" i], [class*="mini-cart" i], [class*="flyout" i]');
+    return Array.from(panels).some(el => {
+        const r = el.getBoundingClientRect();
+        if (r.width < 50 || r.height < 50 || r.bottom < 0 || r.top > innerHeight) return false;
+        if (el.getAttribute('aria-busy') === 'true') return true;
+        return BUSY.test((el.innerText || '').replace(/\s+/g, ' ').slice(0, 120));
+    });
+}"""
+PANEL_BUSY_WAIT_MS = 6000
+
+
+async def wait_for_panel(page: Any, timeout_ms: int = PANEL_BUSY_WAIT_MS) -> None:
+    """Up to `timeout_ms` for an open dialog or drawer that says it is updating / loading to finish."""
+    if page is not None and await safe_evaluate(page, f"({JS_PANEL_BUSY})()", default=False):
+        log.info("  A dialog / drawer is still updating; waiting for it")
+        await wait_until(page, f"() => !({JS_PANEL_BUSY})()", timeout_ms)
+        await settle(page, 800)
+
+
 async def wait_out_queue(page: Any, seconds: float = 300) -> bool:
     """Sit in a virtual waiting room until it lets us through. True if we are (now) out of any queue."""
     if not await safe_evaluate(page, f"({JS_IN_QUEUE})()", default=False):
@@ -589,6 +622,68 @@ async def wait_out_queue(page: Any, seconds: float = 300) -> bool:
         await asyncio.sleep(10)
         if not await safe_evaluate(page, f"({JS_IN_QUEUE})()", default=True):
             await settle(page, 3000)
+            return True
+    return False
+
+
+# A bot-check interstitial ('Just a moment... We're checking your browser', 'Verification Required: slide to secure
+# your access', 'Press & hold'): a short page that stands in for the one asked for. The self-clearing kind reloads on
+# its own after a few seconds; the interactive kind needs a person. Only a short page counts: a store page that mentions
+# 'security check' in its footer is not one.
+JS_BOT_CHECK = r"""() => {
+    // An image challenge shown over the page ('Select all squares with bicycles' in a reCAPTCHA / hCaptcha frame):
+    // its words are in a cross-origin frame, so the frame itself is what is read. The challenge frame sits hidden off
+    // screen until it is shown; only a visible one on screen counts.
+    const CHALLENGE = 'iframe[title*="challenge" i], iframe[src*="recaptcha"][src*="bframe"], iframe[src*="hcaptcha"][src*="challenge"]';
+    for (const f of document.querySelectorAll(CHALLENGE)) {
+        const r = f.getBoundingClientRect(), s = getComputedStyle(f);
+        let shown = s.visibility !== 'hidden' && s.display !== 'none';
+        for (let n = f.parentElement; shown && n && n !== document.body; n = n.parentElement) {
+            const ps = getComputedStyle(n);
+            if (ps.visibility === 'hidden' || ps.display === 'none' || parseFloat(ps.opacity || '1') < 0.05) shown = false;
+        }
+        if (shown && r.width >= 200 && r.height >= 200 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth)
+            return `image challenge over the page (${f.getAttribute('title') || 'captcha'})`;
+    }
+    const t = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim();
+    if (t.length > 1500) return '';
+    const m = t.match(/just a moment|checking (?:your|the) browser|verif(?:y|ying) (?:that )?you are (?:a )?human|are you a robot|please wait while we (?:check|verify)|ddos protection|browser check|pardon (?:our|the) interruption|press (?:&|and) hold|verification required|slide (?:right )?to (?:verify|secure)|security check(?:point)?\b|access to this page has been denied/i);
+    return m ? t.slice(Math.max(0, m.index - 40), m.index + 120) : '';
+}"""
+BOT_CHECK_WAIT_S = 30.0  # a self-clearing check is gone well within this
+BOT_CHECK_OPERATOR_S = 300.0  # then, in a headed run, the operator may solve an interactive one
+
+
+async def bot_check(page: Any) -> str:
+    """The bot-check page's words, or '' when the page is not one."""
+    found = await safe_evaluate(page, f"({JS_BOT_CHECK})()", default="")
+    return found if isinstance(found, str) else ""
+
+
+async def wait_out_bot_check(page: Any, headless: bool, seconds: float = BOT_CHECK_WAIT_S,
+                             operator_seconds: float = BOT_CHECK_OPERATOR_S) -> None:  # fmt: skip
+    """Wait for a bot check to clear: `seconds` on its own, then (headed) `operator_seconds` more for the operator to
+    solve it in the browser window. Raises LoginWallBlocked if it is still there."""
+    if not (words := await bot_check(page)):
+        return
+    log.info("  Bot check (%r); waiting up to %ds for it to clear", words[:80], int(seconds))
+    if await _bot_check_cleared(page, seconds):
+        return
+    if headless:
+        raise LoginWallBlocked(f"bot check that did not clear on its own: {words[:100]}")
+    log.warning("  The bot check is still showing. Solve it in the browser window (%d s): %s",
+                int(operator_seconds), words[:100])  # fmt: skip
+    if not await _bot_check_cleared(page, operator_seconds):
+        raise LoginWallBlocked(f"bot check not solved in time: {words[:100]}")
+
+
+async def _bot_check_cleared(page: Any, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2)
+        if not await bot_check(page):
+            await settle(page, 3000)
+            log.info("  Bot check cleared")
             return True
     return False
 
@@ -636,11 +731,32 @@ async def _current_url(page: Any) -> str | None:
         return None
 
 
+# Text cut to a length in the page (`.slice(0, 100)`) can split an emoji and leave half of it, a lone UTF-16
+# surrogate, which the reply's JSON cannot carry (Spotlight: "Invalid JSON: lone leading surrogate", and Step 0 died).
+# The expression is run once more with every string in its result made well-formed.
+WELL_FORMED = (
+    "(async () => {{ const fix = x => typeof x === 'string' ? (x.toWellFormed ? x.toWellFormed() : x) "
+    ": Array.isArray(x) ? x.map(fix) : (x && typeof x === 'object') "
+    "? Object.fromEntries(Object.entries(x).map(([k, y]) => [k, fix(y)])) : x; "
+    "return fix(await ({expression})); }})()"
+)
+
+
+def _bad_json(error: Exception) -> bool:
+    return "Invalid JSON" in str(error) or "surrogate" in str(error)
+
+
 async def safe_evaluate(page: Any, expression: str, default: Any = None) -> Any:
     """page.evaluate that returns `default` when the page navigated away mid-script."""
     for attempt in range(MAX_HICCUP_RETRIES + 1):
         try:
-            value = await page.evaluate(expression)
+            try:
+                value = await page.evaluate(expression)
+            except Exception as error:
+                if not _bad_json(error):
+                    raise
+                log.debug("evaluate returned text JSON cannot carry (%s); making its strings well-formed", error)
+                value = await page.evaluate(WELL_FORMED.format(expression=expression))
         except BROWSER_ERRORS as error:
             if is_transient(error) and attempt < MAX_HICCUP_RETRIES:
                 await asyncio.sleep(HICCUP_PAUSE_S / 2)
@@ -676,7 +792,22 @@ async def with_frame_retry(call: Callable[[], Awaitable[T]], what: str) -> T:
 # diagonal line many swatches draw across themselves with a thin rotated ::before/::after. A native <select>'s own
 # options are checked one by one (`dropdownOptions`): disabled (or in a disabled <optgroup>), sold-out wording in the
 # text, label or title, or an unavailable class; the 'Select a size' placeholder is not an option.
-JS_UNAVAILABLE = r"""
+# A transparent click target laid over its own styled label (an <input type="submit"> at opacity 0.01 on top of a
+# "Add to cart" span): it is what gets clicked, so its own near-zero opacity does not make it hidden or greyed out.
+JS_OVERLAY_TARGET = r"""
+    // Transparent on purpose, drawn over or under a styled widget: a native button or select laid over a custom one,
+    // and a radio or checkbox hidden under its styled label (opacity 0), which is not greyed out.
+    const OVERLAY_TARGET = 'input[type="submit"], input[type="button"], input[type="image"], button, select, '
+        + 'input[type="radio"], input[type="checkbox"]';
+    const ownOpacity = (n, s) => {
+        const o = parseFloat(s.opacity || '1');
+        return o < 0.05 && n.matches && n.matches(OVERLAY_TARGET) ? 1 : o;
+    };
+"""
+
+JS_UNAVAILABLE = (
+    JS_OVERLAY_TARGET
+    + r"""
     const SOLD_OUT = /\b(sold\s*out|out\s*of\s*stock|unavailable|not\s*available|no\s*stock|notify\s*me|email\s*me\s*when)\b/i;
     const UNAVAILABLE_CLASS = /(^|[\s_-])(disabled|unavailable|not-?available|sold-?out|soldout|out-?of-?stock|oos|crossed(-?out)?|strike(-?through)?|struck)($|[\s_-])/i;
     const optionReason = o => {
@@ -708,7 +839,7 @@ JS_UNAVAILABLE = r"""
         const cls = n => typeof n.className === 'string' ? n.className : (n.getAttribute('class') || '');
         if (nodes.some(n => UNAVAILABLE_CLASS.test(cls(n)))) return 'greyed out';
         let opacity = 1;
-        for (let n = el, i = 0; n && n.nodeType === 1 && i < 4; n = n.parentElement, i++) opacity *= parseFloat(view.getComputedStyle(n).opacity || '1');
+        for (let n = el, i = 0; n && n.nodeType === 1 && i < 4; n = n.parentElement, i++) opacity *= ownOpacity(n, view.getComputedStyle(n));
         if (opacity < 0.55) return 'greyed out';
         if (view.getComputedStyle(el).cursor === 'not-allowed') return 'greyed out';
         const struck = n => /line-through/.test(view.getComputedStyle(n).textDecorationLine || '');
@@ -730,6 +861,7 @@ JS_UNAVAILABLE = r"""
         return '';
     };
 """
+)
 
 # Popups that no class, id or role names, found by geometry (used by JS_SCAN; `findPopups(doc)` returns, for each,
 # its text, its buttons and the panel element). The viewport is sampled on a grid with elementFromPoint; the
@@ -766,7 +898,10 @@ JS_CHOICE = r"""
     const isSingleChoice = el => isChoice(el)
         && !(el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'checkbox')
         && el.getAttribute('role') !== 'checkbox';
-    const isChecked = el => !!(el.checked || el.getAttribute('aria-checked') === 'true'
+    // A native radio or checkbox knows its own state: Priceline hard-codes aria-checked="true" on all three
+    // unchosen delivery radios, so the model was told Standard Delivery was already selected.
+    const isChecked = el => (el.tagName === 'INPUT' && /^(radio|checkbox)$/i.test(el.type)) ? el.checked
+        : !!(el.checked || el.getAttribute('aria-checked') === 'true'
         || el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true'
         || ['checked', 'on'].includes(el.getAttribute('data-state') || ''));
     const choiceOf = el => {
@@ -789,13 +924,19 @@ JS_POPUP = r"""
     // closeIcon. Not 'closed', 'disclose' or 'enclosure'.
     const CLOSE_ATTR = /(?:^|[\s_-])(?:[cC]lose|[dD]ismiss)(?=$|[\s_A-Z-])|[a-z](?:Close|Dismiss)(?=$|[\s_A-Z-])/;
     const CLOSE_ATTR_CONTROL = 'button, [role="button"]';
+    // A close icon that is not a button at all: a small text-less <div>/<span> whose class or id names it
+    // (<div class="widget-closeButton"><svg/></div> on a cross-sell drawer). Small, so a 'close-up' gallery is not one.
+    const CLOSE_ICON = '[class*="close" i], [class*="dismiss" i], [id*="close" i], [id*="dismiss" i]';
+    const CLOSE_ICON_MAX_PX = 64;
+    const smallIcon = el => { const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.width <= CLOSE_ICON_MAX_PX && r.height <= CLOSE_ICON_MAX_PX; };
     const isCloseControl = el => {
         const own = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
         const label = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
         if (CLOSE_TEXT.test(own) || CLOSE_TEXT.test(label) || /close/i.test(el.getAttribute('aria-label') || '')) return true;
-        // An icon-only button (Myer's bag drawer: an svg x in <button data-automation="slide-panel-close-button">)
-        // has no text or label: its attributes name it.
-        if (own || label || !el.matches(CLOSE_ATTR_CONTROL)) return false;
+        // An icon-only button (an svg x in <button data-automation="slide-panel-close-button">) has no text or label:
+        // its attributes name it. So do a small icon element's (CLOSE_ICON).
+        if (own || label || !(el.matches(CLOSE_ATTR_CONTROL) || (el.matches(CLOSE_ICON) && smallIcon(el)))) return false;
         return Array.from(el.attributes).some(a =>
             (a.name === 'id' || a.name === 'class' || a.name === 'name' || a.name.startsWith('data-')) && CLOSE_ATTR.test(a.value));
     };
@@ -815,7 +956,10 @@ JS_POPUP = r"""
         let found = null;  // the outermost: a drawer fixed inside a fixed backdrop wrapper counts as the wrapper
         for (let n = hit; n && n.nodeType === 1 && n !== n.ownerDocument.body; n = n.parentElement) {
             const s = view.getComputedStyle(n);
-            if (s.position === 'fixed' || (s.position === 'sticky' && (parseInt(s.zIndex, 10) || 0) >= 10)) found = n;
+            // A sticky box narrower than half the window is a sidebar in the page's flow (an order summary beside
+            // the checkout form), not something laid over the page.
+            const sidebar = s.position === 'sticky' && n.getBoundingClientRect().width < view.innerWidth / 2;
+            if (s.position === 'fixed' || (s.position === 'sticky' && !sidebar && (parseInt(s.zIndex, 10) || 0) >= 10)) found = n;
         }
         return found;
     };
@@ -836,7 +980,7 @@ JS_POPUP = r"""
         for (let depth = 0; depth < 6 && shownArea(panel, view) >= 0.85 * screen; depth++) {
             const kids = Array.from(panel.children).filter(k => shownArea(k, view) > 0);
             if (!kids.length) return null;
-            const score = k => [Array.from(k.querySelectorAll('button, [role="button"], a, [aria-label]')).some(isCloseControl) ? 1 : 0,
+            const score = k => [Array.from(k.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON)).some(isCloseControl) ? 1 : 0,
                                 k.querySelectorAll(POPUP_BUTTONS).length, shownArea(k, view)];
             kids.sort((a, b) => { const x = score(a), y = score(b);
                 return (y[0] - x[0]) || (y[1] - x[1]) || (y[2] - x[2]); });
@@ -844,12 +988,38 @@ JS_POPUP = r"""
         }
         return shownArea(panel, view) < 0.85 * screen ? panel : null;
     };
+    // A popup lies over the page's content. An order summary fixed beside the checkout form lies over an empty column
+    // (it was read as an overlay, and the model left the checkout by the header's 'Back' to close it). Sampled on a
+    // grid: under the box, the first element that is not the box's own nor one of its ancestors is content when it
+    // holds text of its own, or is a control or a picture; a wrapper's empty space is not.
+    const coversContent = (box, view) => {
+        const doc = box.ownerDocument, r = box.getBoundingClientRect();
+        const left = Math.max(r.left, 0), right = Math.min(r.right, view.innerWidth);
+        const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, view.innerHeight);
+        if (right <= left || bottom <= top) return false;
+        const ownText = el => Array.from(el.childNodes).some(n => n.nodeType === 3 && n.nodeValue.trim());
+        for (let i = 1; i < 5; i++) for (let j = 1; j < 5; j++) {
+            const x = left + (right - left) * i / 5, y = top + (bottom - top) * j / 5;
+            // Only where the box is on top: a fixed header over the card's scrolled-up top is not under it.
+            const stack = doc.elementsFromPoint(x, y);
+            const own = stack.findIndex(e => box.contains(e) || e === box);
+            if (own < 0 || stack.slice(0, own).some(e => !e.contains(box))) continue;
+            const under = stack.slice(own).find(e => !box.contains(e) && !e.contains(box));
+            if (!under || under === doc.documentElement || under === doc.body) continue;
+            if (ownText(under) || under.matches('input, select, textarea, button, a, img, svg, video, canvas, iframe')) return true;
+        }
+        return false;
+    };
     const isPopup = (box, view) => {
         const r = box.getBoundingClientRect(), s = view.getComputedStyle(box);
         if (s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05 || r.width < 2 || r.height < 2) return false;
         const big = r.width * r.height >= 0.15 * view.innerWidth * view.innerHeight || (r.width >= 300 && r.height >= 200);
         if (!big || isSiteChrome(box, view)) return false;
-        return Array.from(box.querySelectorAll('button, [role="button"], a, [aria-label]')).some(isCloseControl);
+        // A card in the layout's own column (narrow, off the window's side edges) over nothing: a sidebar, also
+        // when scrolled up under a fixed header. A drawer is pinned to a side edge, and counts even over an empty page.
+        const inColumn = r.width < view.innerWidth / 2 && r.left > 4 && r.right < view.innerWidth - 4;
+        if (inColumn && !coversContent(box, view)) return false;
+        return Array.from(box.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON)).some(isCloseControl);
     };
     const popupXpath = el => {
         const parts = [];
@@ -864,7 +1034,7 @@ JS_POPUP = r"""
     const popupControls = (panel, view) => {
         const clean = s => (s || '').replace(/\s+/g, ' ').trim();
         const found = [];
-        const nodes = Array.from(panel.querySelectorAll(POPUP_BUTTONS + ', [aria-label]'))
+        const nodes = Array.from(panel.querySelectorAll(POPUP_BUTTONS + ', [aria-label], ' + CLOSE_ICON))
             .filter(el => el.matches(POPUP_BUTTONS) || isCloseControl(el));
         for (const el of nodes) {
             if (found.length >= 12) break;
@@ -912,7 +1082,7 @@ JS_SCAN = (
     + JS_POPUP
     + r"""
     const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
-        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05; };
+        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && ownOpacity(el, s) > 0.05; };
     const labelOf = (el, doc) => {
         const parts = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'),
                        el.getAttribute('autocomplete'), el.getAttribute('title')];
@@ -976,7 +1146,10 @@ JS_SCAN = (
         if (!/^(INPUT|SELECT|TEXTAREA)$/.test(tag) && el.getAttribute('role') !== 'combobox') return '';
         if (/^(submit|button|hidden|image|reset)$/i.test(el.getAttribute('type') || '')) return '';
         let invalid = el.getAttribute('aria-invalid') === 'true';
-        try { invalid = invalid || el.matches(':user-invalid'); } catch (e) {}
+        // The browser's own check only where the page uses it: a form marked novalidate checks fields in its own
+        // code, and Anaconda's empty pattern="" made every typed name ':user-invalid' while the form held it valid.
+        const native = !(el.form && el.form.noValidate);
+        try { invalid = invalid || (native && el.matches(':user-invalid')); } catch (e) {}
         const own = clean(labelOf(el, doc)).toLowerCase();
         const ok = t => t && t.toLowerCase() !== own && !own.startsWith(t.toLowerCase());
         const byIds = attr => (el.getAttribute(attr) || '').split(/\s+/).filter(Boolean).map(id => doc.getElementById(id));
@@ -1000,7 +1173,7 @@ JS_SCAN = (
         }
         return invalid ? 'invalid' : '';
     };
-    const sel = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
+    const sel = 'button, a[href], a:not([href])[class*="btn" i], a:not([href])[class*="button" i], a:not([href])[onclick], a:not([href])[tabindex], [role="button"], [role="link"], [role="tab"], [role="option"], [role="radio"], '
         + '[role="checkbox"], [role="combobox"], input:not([type="hidden"]), select, textarea';
     // Auto-rotating carousels change the page on their own; their controls, headings and text are kept out of the
     // stagnation hash (in_carousel, headings_stable, text_len_stable). CAROUSEL and inCarousel: JS_CAROUSEL.
@@ -1010,19 +1183,208 @@ JS_SCAN = (
     for (const f of document.querySelectorAll('iframe, frame')) {
         out.iframes.push({ src: f.src || f.getAttribute('src') || '', name: f.name || '', title: f.title || '',
                            visible: vis(f) });
-        try { if (f.contentDocument && f.contentDocument.body) docs.push(f.contentDocument); } catch (e) {}
+        let readable = false;
+        try { if (f.contentDocument && f.contentDocument.body) { docs.push(f.contentDocument); readable = true; } } catch (e) {}
+        // A large frame the scan cannot read (another site's hosted checkout form filling the page): its controls
+        // are not in the scan, so cdp_observe asks observe(), which reads frames, when the scan has little else.
+        const fr = f.getBoundingClientRect();
+        if (!readable && vis(f) && fr.width * fr.height >= 0.2 * innerWidth * innerHeight) {
+            out.opaque_frame = true;
+            // Held in a fixed box and on top where it sits: a popup drawn in another site's frame (a sign-up form over
+            // the cart dialog), whose close button the scan cannot see.
+            let fixed = null;
+            for (let n = f.parentElement; n && n !== document.body; n = n.parentElement)
+                if (getComputedStyle(n).position === 'fixed') { fixed = n; break; }
+            const top = document.elementFromPoint(fr.left + fr.width / 2, fr.top + fr.height / 2);
+            if (fixed && top && (top === f || fixed.contains(top))) out.frame_popup = true;
+        }
     }
     // A popup no selector below names (a 'PERKS $10 coupon' box fixed in a corner, a cart drawer over a dimmed
     // backdrop): found by where it sits. Its buttons are listed, and tagged in_popup among the controls.
     const popups = findPopups(document);
     const inPopup = el => popups.some(p => p.panel.contains(el));
+    // Header, nav and footer controls (a rendered mega-menu has hundreds) are capped, so the 200 controls always reach
+    // the page body: its products, form and buttons.
+    const CHROME_SEL = 'header, nav, footer, [role="navigation"], [role="banner"], [role="menubar"], [role="contentinfo"]';
+    let chromeCount = 0;
+    // A generic button or link inside a product card ('Add to Cart', 'Compare', 'Quick view') is named by its card:
+    // the nearest ancestor (a few levels up) that shows a price, by its first heading or link text.
+    const PRICE_RE = /\$\s?\d/;
+    const letters = t => (t.match(/[a-z]/gi) || []).length;
+    const cardOf = el => {
+        // The largest box around the control that holds no other visible control like it (past that: the grid).
+        const own = clean(el.innerText || '');
+        let card = null;
+        let node = el.parentElement;
+        for (let i = 0; i < 8 && node && node !== document.body; i++, node = node.parentElement) {
+            const same = Array.from(node.querySelectorAll(el.tagName))
+                .some(n => n !== el && vis(n) && clean(n.innerText || '') === own);
+            // One product shows one price, or two (was / now); three or more: several products. Unit prices
+            // ('$5.26 / 100 g') and reference prices ('RRP: $9.99') are the same product's, and a price split for
+            // styling ('$5 . 00') is one price: compared by whole dollars.
+            const priced = (node.innerText || '').replace(/\$\s?[\d.,\s]+\/\s*\d*\s*[a-z]+/gi, ' ')
+                .replace(/\b(?:rrp|typical|was|save|from)\b[:\s]*(?:null\s*)?\$\s?[\d.,]+/gi, ' ');
+            const prices = new Set((priced.match(/\$\s?[\d,]+/g) || []).map(p => p.replace(/[$,\s]/g, '')));
+            if ((own && same) || prices.size >= 3) break;
+            card = node;
+        }
+        const text = card ? card.innerText || '' : '';
+        if (!PRICE_RE.test(text) || text.length > 1500) return null;
+        // Its name: a heading or title first, else the name or link text with the most letters (not a badge such as
+        // 'Red Hot Deal', not 'FREE delivery Mon, 7 Dec').
+        const texts = q => Array.from(card.querySelectorAll(q)).filter(n => n !== el)
+            .map(n => clean(n.innerText || '')).filter(t => letters(t) >= 3 && t.length <= 120)
+            .sort((a, b) => letters(b) - letters(a));
+        const name = texts('h1, h2, h3, h4, [class*="title" i]')[0] || texts('[class*="name" i], a[href]')[0] || '';
+        const price = (text.match(/\$\s?[\d,]+(?:\.\d{2})?/) || [''])[0];
+        const label = letters(name) ? `${name.slice(0, 60)}${price && !name.includes(price) ? ' ' + price : ''}` : price;
+        return { label, xpath: popupXpath(card) };
+    };
+    // Controls inside open shadow roots (a search app's results drawn by a web component): querySelectorAll does not
+    // reach them and their xpath cannot be acted on, so they are only counted; dom_elements asks observe() instead
+    // when a page has enough of them.
+    // Controls inside open shadow roots (a size picker or buy box drawn by a web component): listed like the others,
+    // with a shadow-hop xpath ('/html[1]/body[1]/hp-product[1]//div[1]/button[1]': '//' enters the host's shadow
+    // root), the form Stagehand resolves and SHADOW_XPATH below resolves for the page scripts.
+    const shadowFound = [];
+    const walkShadows = root => {
+        for (const host of root.querySelectorAll('*')) {
+            if (!host.shadowRoot) continue;
+            for (const el of host.shadowRoot.querySelectorAll(sel)) if (vis(el)) shadowFound.push(el);
+            walkShadows(host.shadowRoot);
+            if (shadowFound.length >= 300) return;
+        }
+    };
+    try { walkShadows(document); } catch (e) {}
+    const hopXpath = el => {
+        const segs = [];
+        for (let n = el; n; ) {
+            const parts = [];
+            for (let cur = n; cur && cur.nodeType === 1; cur = cur.parentElement) {
+                let i = 1;
+                for (let sib = cur.previousElementSibling; sib; sib = sib.previousElementSibling) if (sib.tagName === cur.tagName) i++;
+                parts.unshift(`${cur.tagName.toLowerCase()}[${i}]`);
+            }
+            segs.unshift(parts.join('/'));
+            const root = n.getRootNode();
+            n = root && root.host ? root.host : null;
+        }
+        return '/' + segs.join('//');
+    };
+    const inShadow = el => el.getRootNode() !== el.ownerDocument;
+    out.shadow_controls = 0;  // all listed; kept for callers that fall back to observe() on unlisted ones
+    // Anchors with no href count when they are buttons in all but markup ('<a class="btn" id="kleber-use-suggestion">Yes,
+    // use this address</a>' in David Jones' Australia Post popup): a btn / button class, an onclick or a tabindex.
+    // Which visible controls to describe, at most 200. A page with more (a marketplace product page under hundreds of
+    // recommendation links) keeps its buttons and fields first, up to 120, and fills the rest with links, so the
+    // product's own buy box is not cut off by the carousels before it. Page order is kept.
+    const isLink = el => el.tagName === 'A' || el.getAttribute('role') === 'link';
+    // A radio or checkbox hidden for screen readers only ('sr-only': 1x1, clipped) inside a visible <label> card
+    // (Bunnings' Delivery / Click & Collect shopping method): the label is what a shopper clicks, and clicking it
+    // checks the input. Listed by the label's text, box and xpath, with the input's checked state.
+    const cardLabel = (el, doc) => {
+        if (el.tagName !== 'INPUT' || !/^(radio|checkbox)$/i.test(el.type || '')) return null;
+        let label = el.closest('label');
+        if (!label && el.id) { try { label = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); } catch (e) {} }
+        return label && vis(label) && clean(label.innerText || '') ? label : null;
+    };
+    // A recommendation block beside the product ('Often Bought Together' with its own 'Select Size' dropdowns, Target):
+    // its options are other products', never this product's. Found as the nearest section, a few levels up, that
+    // opens with a heading in that wording; '' when there is none.
+    const CROSS_SELL = /^\s*(?:often|frequently)\s+bought\s+together|^\s*(?:you\s+(?:may|might)\s+also\s+(?:like|love)|complete\s+the\s+look|customers\s+(?:also|who)\s+(?:bought|viewed)|pairs?\s+(?:well\s+)?with|recommended\s+for\s+you|similar\s+(?:items|products)|related\s+products|shop\s+the\s+look)\b/i;
+    const crossSell = el => {
+        for (let n = el.parentElement, i = 0; n && n !== n.ownerDocument.body && i < 8; n = n.parentElement, i++) {
+            const head = n.querySelector('h1, h2, h3, h4, h5, [role="heading"], [class*="title" i], [class*="heading" i]');
+            if (head && !head.contains(el) && CROSS_SELL.test(head.innerText || '')) return clean(head.innerText).slice(0, 40);
+        }
+        return '';
+    };
+    const inOpenPanel = el => !!el.closest('[role="dialog"], [aria-modal="true"]') || inPopup(el);
+    const seen = [];
     for (const doc of docs) {
         for (const el of doc.querySelectorAll(sel)) {
-            if (out.controls.length >= 200) break;
-            if (!vis(el)) continue;
+            if (seen.length >= 3000) break;
+            const proxy = vis(el) ? null : cardLabel(el, doc);
+            if (!vis(el) && !proxy) continue;
+            // A dialog rendered inside the footer or header (Showpo's bag drawer sits in a <footer> of 400 links) is
+            // not page chrome: its controls are neither capped nor ranked as chrome.
+            if (el.closest(CHROME_SEL) && !inOpenPanel(el)) { if (chromeCount >= 60) continue; chromeCount++; }
+            seen.push([el, doc, proxy]);
+        }
+    }
+    for (const el of shadowFound) if (seen.length < 3000) seen.push([el, document, null]);
+    // A tab or option drawn as a plain element with only a pointer cursor: <div class="tab"> ('Click & Collect |
+    // Standard Delivery | Fast Delivery' over a cart whose checkout waits for one of them), <li class="size-item">
+    // ('4 | 6 | 8' on a product that says 'Please select a size'), an add-new tile. No tag, role, tabindex or onclick names it, so the
+    // selector above misses it. Short text, a pointer cursor, and no control inside or around it.
+    const POINTER_CHOICE = '[class~="tab" i], [class*="-tab" i], [class*="tab-" i], [class*="_tab" i], '
+        + '[class*="size-item" i], [class*="size-option" i], [class*="swatch" i], [class*="variant-item" i], '
+        + '[class*="variant-option" i], li[class*="size" i], '
+        // A selectable tile ('+ ADD NEW ADDRESS' in <div class="box-container add-new-address"> on a checkout's
+        // delivery step that showed no address form until it was clicked).
+        + '[class*="selectable" i], [class*="add-new" i], [class*="add-address" i], [data-test*="add" i], '
+        + '[data-testid*="add" i]';
+    for (const el of document.querySelectorAll(POINTER_CHOICE)) {
+        if (seen.length >= 3000) break;
+        const t = clean(el.innerText || '');
+        if (!t || t.length > 40 || !vis(el) || el.matches(sel) || el.closest(sel) || el.querySelector(sel)) continue;
+        if (getComputedStyle(el).cursor !== 'pointer') continue;
+        seen.push([el, document, null]);
+    }
+    // A header cart icon drawn as a <span aria-label="0 items currently in your cart"> with only a pointer cursor: no
+    // text, so the pass above skips it, and an added item had no way to the bag.
+    for (const el of document.querySelectorAll('[aria-label]')) {
+        if (seen.length >= 3000) break;
+        if (!/\b(?:cart|bag|basket|trolley)\b/i.test(el.getAttribute('aria-label') || '')) continue;
+        if (!vis(el) || el.matches(sel) || el.closest(sel) || el.querySelector(sel)) continue;
+        if (getComputedStyle(el).cursor !== 'pointer' && getComputedStyle(el.parentElement || el).cursor !== 'pointer') continue;
+        seen.push([el, document, null]);
+    }
+    // A short action drawn as plain text with only a pointer cursor: <span class="chg-loc">Change location</span>
+    // beside a cart's 'Set your location' (checkout stays disabled until a postcode is set). The innermost element
+    // holding the words, found by its text, not its class.
+    const POINTER_ACTION = /^(?:change|set|select|choose|enter|edit|update|add)\b[\w\s&'/-]{0,30}$/i;
+    if (document.body) {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const picks = new Set();
+        for (let node = walker.nextNode(), n = 0; node && n < 20000 && seen.length < 3000; node = walker.nextNode(), n++) {
+            const el = node.parentElement, t = clean(node.nodeValue);
+            if (!el || !POINTER_ACTION.test(t) || picks.has(el) || clean(el.innerText || '') !== t) continue;
+            if (el.matches(sel) || el.closest(sel) || el.querySelector(sel) || !vis(el)) continue;
+            if (getComputedStyle(el).cursor !== 'pointer') continue;
+            picks.add(el);
+            seen.push([el, document, null]);
+        }
+    }
+    let picked = seen;
+    if (seen.length > 200) {
+        // What is on screen or in an open dialog / popup first (Officeworks' shopping-method slide-out comes last in
+        // the page, after hundreds of carousel buttons: its 'Continue' was cut), then the rule above for the rest.
+        const onScreen = ([el, doc, proxy]) => {
+            if (doc !== document) return false;
+            const r = (proxy || el).getBoundingClientRect();
+            return r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+        };
+        // An open dialog's controls before the rest of the screen: Showpo's bag drawer comes last in the page, and
+        // the product page's own on-screen controls had taken all 120 places before its 'Checkout'.
+        const panel = seen.filter(([el, doc]) => doc === document && inOpenPanel(el));
+        const panelSet = new Set(panel);
+        const first = [...panel, ...seen.filter(pair => !panelSet.has(pair) && onScreen(pair))].slice(0, 120);
+        const firstSet = new Set(first);
+        const rest = seen.filter(pair => !firstSet.has(pair)), room = 200 - first.length;
+        const others = rest.filter(([el]) => !isLink(el)), links = rest.filter(([el]) => isLink(el));
+        const nOthers = Math.min(others.length, Math.max(Math.min(120, room), room - links.length));
+        const keep = new Set([...first, ...others.slice(0, nOthers), ...links.slice(0, Math.max(0, room - nOthers))]);
+        picked = seen.filter(pair => keep.has(pair));
+    }
+    for (const [el, doc, proxy] of picked) {
+        {
             const tag = el.tagName.toLowerCase();
-            const text = clean(el.innerText || el.value || '').slice(0, 100);
-            const control = { tag, role: el.getAttribute('role') || '', type: el.getAttribute('type') || '',
+            const text = clean(proxy ? proxy.innerText : (el.innerText || el.value || '')).slice(0, 100);
+            // An input's type as the browser treats it: Priceline's type="name" is a text field (the attribute
+            // made the listing call First name and Last name buttons, and the model clicked them to no effect).
+            const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : (el.getAttribute('type') || '');
+            const control = { tag, role: el.getAttribute('role') || '', type,
                 text: tag === 'input' || tag === 'textarea' ? '' : text, label: labelOf(el, doc),
                 value: tag === 'input' || tag === 'select' || tag === 'textarea' ? clean(String(el.value || '')).slice(0, 60) : '',
                 checked: isChecked(el),
@@ -1033,7 +1395,34 @@ JS_SCAN = (
                 popup: el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-controls'),
                 // Visible but removed from the accessibility tree (a closed modal can leave this behind), so
                 // observe(), which reads that tree, cannot see it.
-                a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]'), in_carousel: inCarousel(el) };
+                a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]'), in_carousel: inCarousel(el),
+                cross_sell: crossSell(el) };
+            // Where it is, so the element list built from this scan (dom_elements.py) can act on it and rank it:
+            // its xpath (main document only: a frame's xpath cannot be acted on from the page), the page chrome it
+            // sits in, and its position.
+            if (doc === document) control.xpath = inShadow(el) ? hopXpath(el) : popupXpath(proxy || el);
+            if (tag === 'a') control.href = (el.getAttribute('href') || '').slice(0, 200);
+            if (proxy) control.text = text;  // the card's words: the input itself has none
+            const chrome = inOpenPanel(el) ? ''
+                : el.closest('footer, [role="contentinfo"]') ? 'footer'
+                : el.closest('header, nav, [role="navigation"], [role="banner"], [role="menubar"]') ? 'nav' : '';
+            if (chrome) control.region = chrome;
+            // A copy of a page button in a bar pinned to the screen (a sticky 'Add to cart' bar that shows only once
+            // the page's own button scrolls away): dom_elements keeps the page's own button instead.
+            if (!chrome && !control.in_dialog && !control.in_popup && doc === document && tag !== 'a') {
+                for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+                    const pos = getComputedStyle(n).position;
+                    if (pos === 'fixed' || pos === 'sticky') { control.pinned = true; break; }
+                }
+            }
+            const box = (proxy || el).getBoundingClientRect();
+            control.y = Math.round(box.top + (doc.defaultView || window).scrollY);
+            const view = doc.defaultView || window;
+            control.in_view = box.bottom > 0 && box.top < view.innerHeight && box.right > 0 && box.left < view.innerWidth;
+            if (!chrome && doc === document && (text.length <= 25 || tag === 'a') && tag !== 'input' && tag !== 'select') {
+                const card = cardOf(el);
+                if (card && card.label && card.label !== text) { control.card = card.label; control.card_id = card.xpath; }
+            }
             if (tag === 'select') {
                 const opts = dropdownOptions(el), bad = opts.filter(o => o.reason);
                 if (bad.length) {
@@ -1050,6 +1439,27 @@ JS_SCAN = (
             if (control.a11y_hidden) out.a11y_hidden_count++;
             out.controls.push(control);
         }
+    }
+    // An address finder drawn by a web component whose input sits in a closed shadow root (<gmp-place-autocomplete>
+    // under 'Your set location *' on a cart that would not check out without a postcode): no input reaches the scan,
+    // so the host is listed as the lookup field, and typing into it clicks it and types on the keyboard (cdp_act).
+    for (const host of document.querySelectorAll('*')) {
+        const tag = host.tagName.toLowerCase();
+        if (!tag.includes('-') || !/autocomplete|address|postcode|location/.test(tag) || host.shadowRoot) continue;
+        if (host.querySelector('input, textarea') || !vis(host) || host.closest('[aria-hidden="true"]')) continue;
+        // The innermost component: a site's own wrapper elements around it are not fields.
+        if (Array.from(host.querySelectorAll('*')).some(d => d.tagName.includes('-'))) continue;
+        const box = host.getBoundingClientRect();
+        if (box.width < 60 || box.height < 16 || box.height > 120) continue;
+        let label = clean(host.getAttribute('placeholder') || host.getAttribute('aria-label') || '');
+        for (let n = host, i = 0; !label && n && i < 4; n = n.parentElement, i++)
+            for (let sib = n.previousElementSibling; sib && !label; sib = sib.previousElementSibling) {
+                const t = clean(sib.innerText || '');
+                if (/[a-z]/i.test(t)) label = t.slice(0, 60);  // not a lone '*' required mark
+            }
+        out.controls.push({ tag: 'input', type: 'text', role: '', text: '', label: label || 'Address or postcode',
+                            value: '', lookup: true, closed_field: true, xpath: popupXpath(host), y: Math.round(box.top + scrollY),
+                            in_view: box.bottom > 0 && box.top < innerHeight });
     }
     // Messages that belong to no field (Bunnings' red "Please select a shopping method" under two cards that are not
     // inputs, Myer's "Something went wrong, please retry."): alerts and error-styled boxes that hold no field, and any
@@ -1096,6 +1506,26 @@ JS_SCAN = (
         }
     }
     out.page_errors = pageErrors.slice(0, 4);
+    // A delivery minimum the order is under (IKEA: 'Shop for $15 or more to qualify for delivery. Spend $8.01 more to
+    // qualify for delivery'): only collection is open until it is met. Not a free-delivery nudge ('Spend $87 more to
+    // get FREE standard delivery'), which delivery does not need.
+    const DELIVERY_MIN = /(?:spend|add|shop for)\s+(?:another\s+)?\$\s?[\d,.]+(?:\s+or)?\s+more\s+to\s+(?:qualify\s+for|be\s+eligible\s+for|unlock|get)\s+(?!free)(?:home\s+|standard\s+)?delivery\b|minimum\s+(?:order|spend)\s+(?:of\s+)?\$\s?[\d,.]+\s+(?:is\s+required\s+)?(?:for|to\s+qualify\s+for)\s+(?!free)(?:home\s+)?delivery\b/i;
+    // A payment step whose heading is a styled <div> ('5. PAYMENT METHODS' in a checkout accordion) and whose options
+    // are tiles the scan does not list: the text of the block right after the heading, if it shows (a collapsed
+    // step's block is display: none, so it reads empty).
+    const PAY_HEAD = /^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?payment(?:\s+(?:method|methods|details|information|options?))?\s*$/i;
+    const payWalker = document.body ? document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT) : null;
+    for (let node = payWalker && payWalker.nextNode(), n = 0; node && n < 20000; node = payWalker.nextNode(), n++) {
+        if (!PAY_HEAD.test(node.nodeValue || '') || !node.parentElement || !vis(node.parentElement)) continue;
+        let head = node.parentElement;
+        while (head.parentElement && head !== document.body && !head.nextElementSibling) head = head.parentElement;
+        const block = head.nextElementSibling;
+        const text = block && vis(block) ? clean(block.innerText || '').slice(0, 1500) : '';
+        if (text) { out.payment_section = text; break; }
+    }
+    const bodyText = clean(document.body ? document.body.innerText : '').slice(0, 30000);
+    const minimum = bodyText.match(DELIVERY_MIN);
+    if (minimum) out.delivery_minimum = minimum[0];
     const overlaySel = '[role="dialog"], [aria-modal="true"], [class*="popup" i], [class*="modal" i], '
         + '[class*="newsletter" i], [id*="klaviyo" i], [class*="cookie" i], [id*="cookie" i], [id*="consent" i], '
         + '[class*="consent" i], [class*="age-gate" i], [id*="onetrust" i]';
@@ -1155,6 +1585,10 @@ OBSERVE_INSTRUCTION = (
 
 
 DESCRIBE_LIMIT = 15  # observed elements shown to the model (and checked for clickability)
+# Visible controls in open shadow roots that make a step ask observe(), which reads the accessibility tree and so sees
+# them, instead of building the list from the scan, which cannot act on them.
+SHADOW_CONTROLS_FOR_OBSERVE = 5
+FEW_ELEMENTS_BESIDE_A_FRAME = 6  # a page that is a header around another site's checkout frame
 
 
 @dataclass
@@ -1169,16 +1603,17 @@ class Observation:
     unavailable: dict[int, str] = field(default_factory=dict)  # action index -> why it cannot be chosen
     blocked: dict[int, str] = field(default_factory=dict)  # action index -> why it cannot be clicked (JS_CLICKABLE)
     twins: dict[int, str] = field(default_factory=dict)  # action index -> xpath of the visible twin of a hidden element
+    describe_limit: int = DESCRIBE_LIMIT  # how many actions the decision prompt lists (all of a DOM-built list)
 
     @property
     def controls(self) -> list[dict[str, Any]]:
         return list(self.dom.get("controls") or [])
 
-    def describe(self, limit: int = DESCRIBE_LIMIT) -> str:
+    def describe(self, limit: int | None = None) -> str:
         """Numbered list of the observed actions, for the decision prompt. An unavailable option is flagged as such;
         otherwise an element that cannot be clicked (covered, off-screen, hidden) is flagged NOT CLICKABLE."""
         lines = []
-        for index, action in enumerate(self.actions[:limit]):
+        for index, action in enumerate(self.actions[: limit or self.describe_limit]):
             method = getattr(action, "method", "") or ""
             flag = ""
             if index in self.unavailable:
@@ -1214,16 +1649,113 @@ async def scan_dom(page: Any) -> dict[str, Any]:
     return scanned if isinstance(scanned, dict) else {}
 
 
-async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INSTRUCTION, **options: Any) -> Observation:
-    """observe() with frame-retry, plus the DOM scan. An observe that fails outright leaves `actions` empty."""
-    options.setdefault("timeout", 90_000)
+JS_FRAME_POPUP_BACKDROP = r"""(() => {
+    // A point on the fixed box that holds the popup's frame, outside the frame itself: its dimmed backdrop.
+    for (const f of document.querySelectorAll('iframe')) {
+        let fixed = null;
+        for (let n = f.parentElement; n && n !== document.body; n = n.parentElement)
+            if (getComputedStyle(n).position === 'fixed') { fixed = n; break; }
+        if (!fixed) continue;
+        const w = fixed.getBoundingClientRect(), r = f.getBoundingClientRect();
+        for (const [x, y] of [[w.left + 12, w.top + 12], [w.right - 12, w.bottom - 12], [w.left + 12, w.bottom - 12]]) {
+            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) continue;
+            const hit = document.elementFromPoint(x, y);
+            if (hit && fixed.contains(hit) && !hit.closest('a, button, input')) return { x, y };
+        }
+    }
+    return null;
+})()"""
+_ASKED_FRAME_POPUP: set[str] = set()
+
+
+async def _dismiss_frame_popup(page: Any) -> bool:
+    """A popup in another site's frame, closed without a model call: Escape, then a click on its backdrop beside the
+    frame. True once the scan no longer finds it. (observe() for its close button read the whole page each time:
+    ~46k tokens a call, four calls, the run's budget.)"""
+    with contextlib.suppress(*BROWSER_ERRORS):
+        await page.key_press("Escape")
+    await asyncio.sleep(0.8)
+    if not (await scan_dom(page)).get("frame_popup"):
+        log.info("  the popup in a frame closed on Escape")
+        return True
+    point = await safe_evaluate(page, JS_FRAME_POPUP_BACKDROP, default=None)
+    if isinstance(point, dict):
+        try:
+            await page.click(float(point["x"]), float(point["y"]))
+        except BROWSER_ERRORS:
+            return False
+        await asyncio.sleep(0.8)
+        if not (await scan_dom(page)).get("frame_popup"):
+            log.info("  the popup in a frame closed on a click beside it")
+            return True
+    return False
+
+
+async def _first_ask_on(page: Any) -> bool:
+    """True the first time per page address: observe() is asked for a frame popup's close button once per page."""
     try:
-        result = await with_frame_retry(lambda: stagehand.observe(instruction, **options), "observe")
-        actions = list(result.data or [])
+        url = str(await page.url())
+    except BROWSER_ERRORS:
+        url = ""
+    if url in _ASKED_FRAME_POPUP:
+        return False
+    _ASKED_FRAME_POPUP.add(url)
+    return True
+
+
+FRAME_POPUP_INSTRUCTION = "Find the close (X) or 'No thanks' button of the popup shown over the page"
+
+
+async def _frame_popup_close(stagehand: Any, options: dict[str, Any]) -> list[Any]:
+    """A popup drawn in another site's frame covers the page: observe() reads frames, so it is asked for that popup's
+    close button alone, put first among the scan's elements. Empty if it finds none."""
+    log.info("  a popup in a frame covers the page; asking observe() for its close button")
+    try:
+        result = await with_frame_retry(lambda: stagehand.observe(FRAME_POPUP_INSTRUCTION, **options), "observe")
     except BROWSER_ERRORS as error:
-        log.warning("  observe failed (%s); deciding from the DOM scan alone", str(error)[:160])
+        log.warning("  observe failed (%s)", str(error)[:160])
+        return []
+    return list(result.data or [])[:2]
+
+
+async def cdp_observe(
+    stagehand: Any, page: Any, instruction: str = OBSERVE_INSTRUCTION, *, from_dom: bool = False, **options: Any
+) -> Observation:
+    """The page's actionable elements plus the DOM scan.
+
+    `from_dom`: the elements come from the scan itself (dom_elements.py), with no model call; observe() is asked only
+    when the scan offers no usable element (a page drawn in frames or a canvas). Otherwise observe() with frame-retry;
+    an observe that fails outright leaves `actions` empty."""
+    options.setdefault("timeout", 90_000)
+    dom = await scan_dom(page) if from_dom else None
+    shadow = int((dom or {}).get("shadow_controls") or 0)
+    actions: list[Any] = dom_actions(dom) if dom and shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
+    if dom and dom.get("opaque_frame") and len(actions) < FEW_ELEMENTS_BESIDE_A_FRAME:
+        log.info("  a large frame the scan cannot read fills the page (%d other elements); asking observe()",
+                 len(actions))  # fmt: skip
         actions = []
-    dom = await scan_dom(page)
+    if from_dom and actions and dom and dom.get("frame_popup"):
+        if await _dismiss_frame_popup(page):
+            dom = await scan_dom(page)
+            actions = dom_actions(dom) if shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
+        elif await _first_ask_on(page):
+            actions = [*(await _frame_popup_close(stagehand, options)), *actions]
+    if from_dom and actions:
+        log.debug("  elements from the DOM scan: %d (no observe call)", len(actions))
+    else:
+        if from_dom and shadow >= SHADOW_CONTROLS_FOR_OBSERVE:
+            log.info("  %d controls are in shadow DOM, which the scan cannot act on; asking observe()", shadow)
+        elif from_dom:
+            log.info("  the DOM scan offers no usable element; asking observe()")
+        try:
+            result = await with_frame_retry(lambda: stagehand.observe(instruction, **options), "observe")
+            actions = list(result.data or [])
+        except BROWSER_ERRORS as error:
+            log.warning("  observe failed (%s); deciding from the DOM scan alone", str(error)[:160])
+            actions = []
+        dom = await scan_dom(page)
+    dom = dom or {}
+    limit = max(len(actions), DESCRIBE_LIMIT) if from_dom else DESCRIBE_LIMIT
     try:
         url = await page.url()
     except BROWSER_ERRORS:
@@ -1233,7 +1765,7 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
         len(actions), len(dom.get("controls") or []), dom.get("a11y_hidden_count"), dom.get("dialogs"),
         dom.get("overlay"),
     )  # fmt: skip
-    unavailable, blocked, twins = await actions_checked(page, actions)
+    unavailable, blocked, twins = await actions_checked(page, actions, limit)
     if blocked:
         log.debug("  not clickable: %s", "; ".join(
             f"[{i}] {_short_description(actions[i])!r} {r}" for i, r in sorted(blocked.items()) if i < len(actions)
@@ -1242,7 +1774,8 @@ async def cdp_observe(stagehand: Any, page: Any, instruction: str = OBSERVE_INST
         log.debug("  hidden copies with a visible twin: %s", "; ".join(
             f"[{i}] {_short_description(actions[i])!r} -> {x}" for i, x in sorted(twins.items()) if i < len(actions)
         ))  # fmt: skip
-    observed = Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked, twins=twins)
+    observed = Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked, twins=twins,
+                           describe_limit=limit)  # fmt: skip
     log.debug("  observed elements:\n%s", observed.describe())  # the only record of what the model was offered
     return observed
 
@@ -1422,7 +1955,11 @@ JS_ADDRESS_CONTROLS = r"""((street, confirmPattern, fieldXpath, manualPattern) =
     const LIST = 'ul, ol, [role="listbox"], [role="list"], table, tbody';
     const shows = el => !!want && clean(el.innerText).toLowerCase().includes(want);
     const rowsOf = nodes => {
-        const hits = nodes.filter(el => el.nodeType === 1 && vis(el) && shows(el) && !(field && (el === field || el.contains(field))));
+        // A hit whose text is a whole list (the dropdown around a row scrolled out of reach, Fantastic Furniture's
+        // nine suburbs of 2615) is not a row: a row is a line or two, a list is many.
+        const lines = el => (el.innerText || '').split('\n').filter(t => t.trim()).length;
+        const hits = nodes.filter(el => el.nodeType === 1 && vis(el) && shows(el) && lines(el) <= 3
+            && !(field && (el === field || el.contains(field))));
         const inner = hits.filter(el => !hits.some(o => o !== el && el.contains(o)));
         const out = [];
         for (let el of inner) {
@@ -1465,7 +2002,7 @@ JS_ADDRESS_CONTROLS = r"""((street, confirmPattern, fieldXpath, manualPattern) =
     const suggestions = rows.slice(0, 5).map(el => ({ text: clean(el.innerText).slice(0, 80), xpath: xpathOf(el) }));
 
     const CONFIRM = new RegExp(confirmPattern, 'i'), MANUAL = new RegExp(manualPattern, 'i');
-    const buttons = Array.from(document.querySelectorAll('button, [role="button"], a[href], a[role="link"], [role="link"], '
+    const buttons = Array.from(document.querySelectorAll('button, [role="button"], a[href], a:not([href])[class*="btn" i], a:not([href])[class*="button" i], a:not([href])[onclick], a:not([href])[tabindex], a[role="link"], [role="link"], '
         + 'input[type="submit"], input[type="button"]')).filter(el => vis(el) && !el.disabled);
     const name = el => clean(el.innerText || el.value || el.getAttribute('aria-label'));
     const button = buttons.find(el => CONFIRM.test(name(el)));
@@ -1581,7 +2118,8 @@ JS_CLICKABLE = (
         for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
             const s = view.getComputedStyle(n);
             if (s.display === 'none') return 'hidden';
-            opacity *= parseFloat(s.opacity || '1');
+            const own = parseFloat(s.opacity || '1');  // a transparent submit over its label: JS_OVERLAY_TARGET
+            opacity *= own < 0.05 && n.matches('input[type="submit"], input[type="button"], input[type="image"], button, select, input[type="radio"], input[type="checkbox"]') ? 1 : own;
         }
         if (opacity < 0.02 || view.getComputedStyle(el).visibility === 'hidden') return 'hidden';
         const box = el.getBoundingClientRect();
@@ -1640,7 +2178,8 @@ JS_CLICKABLE = (
                 const selfCover = !!(cover && own && !shell && own.contains(cover));
                 if (cover && !cover.contains(el) && !selfCover) {
                     const text = clean(cover.innerText || cover.getAttribute('aria-label') || '').slice(0, 40);
-                    reason = `covered by '${text || 'a fixed element'}'`;
+                    const framed = !text && cover.querySelector('iframe');
+                    reason = `covered by '${text || (framed ? 'a popup in a frame; close it first' : 'a fixed element')}'`;
                 }
             }
         } finally {
@@ -1743,9 +2282,9 @@ JS_CLICK_TARGET = (
     try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
     catch (e) { return null; }
     if (!el || el.nodeType !== 1) return null;
-    const CONTROL = 'button, a[href], [role="button"], [role="link"], [role="tab"], [role="radio"], [role="option"], '
+    const CONTROL = 'button, a[href], a:not([href])[class*="btn" i], a:not([href])[class*="button" i], a:not([href])[onclick], a:not([href])[tabindex], [role="button"], [role="link"], [role="tab"], [role="radio"], [role="option"], '
         + '[role="checkbox"], [role="menuitem"], input, select, textarea, label, summary';
-    const BUTTON = 'button, a[href], [role="button"], input[type="submit"], input[type="button"]';
+    const BUTTON = 'button, a[href], a:not([href])[class*="btn" i], a:not([href])[class*="button" i], a:not([href])[onclick], a:not([href])[tabindex], [role="button"], input[type="submit"], input[type="button"]';
     const nameOf = c => norm(c.innerText || c.value || '') || norm(c.getAttribute('aria-label'));
     const named = c => { const n = nameOf(c); return wanted.some(l => n === l || (n.startsWith(l) && n.length - l.length <= 30)); };
     const shown = c => { const r = c.getBoundingClientRect(), s = getComputedStyle(c);
@@ -1981,7 +2520,9 @@ async def brake_check(page: Any, action: Any, instruction: str | None, never_cli
     if method in TYPING_METHODS and (PAYMENT_FIELD.search(description) or PAYMENT_FIELD.search(live)):
         log.warning("  SAFETY BRAKE: refusing to type into a payment field (%s)", description[:120])
         raise CheckoutReachedInterrupt(description, "payment field")
-    for text in (description, live):
+    # A key press (Escape on a sign-up popup) subscribes to nothing; the never-click list is about what gets clicked or
+    # typed into. Its target can be the whole popup, whose text names the sign-up.
+    for text in (description, live) if method != "press" else ():
         refused = never_click_match(text, never_click)
         if refused:
             raise ActionRefused(f"{text[:120]!r} is on the never-click list ({refused!r})")
@@ -1994,6 +2535,26 @@ async def brake_check(page: Any, action: Any, instruction: str | None, never_cli
                 f"{(description or live)[:120]!r} is unavailable ({reason}); greyed-out, crossed-out and sold-out "
                 "options cannot be chosen, pick an available one"
             )
+
+
+# A native dropdown set by the automation is never focused, so a form that checks its fields when they lose focus
+# (Angular's updateOn 'blur') does not take the choice: Priceline's State read 'Australian Capital Territory', stayed
+# ng-untouched, and 'Continue to payment' stayed disabled. Focus it and move on, as a person does.
+JS_TOUCH_SELECT = r"""(xpath => {
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return false; }
+    if (!el || el.tagName !== 'SELECT') return false;
+    el.focus({ preventScroll: true });
+    el.blur();
+    return true;
+})"""
+
+
+async def _touch_select(page: Any, action: Any, outcome: ActOutcome) -> None:
+    """After a dropdown choice, focus and leave the select (`JS_TOUCH_SELECT`)."""
+    if outcome.success and str(getattr(action, "method", "") or "") == "selectOptionFromDropdown":
+        await safe_evaluate(page, f"{JS_TOUCH_SELECT}({json.dumps(_xpath(outcome.selector))})", default=False)
 
 
 async def _dropdown_check(page: Any, action: Any, description: str) -> None:
@@ -2024,6 +2585,46 @@ class ActOutcome:
 async def _page_state(page: Any) -> str | None:
     value = await safe_evaluate(page, JS_PAGE_STATE, default=None)
     return value if isinstance(value, str) else None
+
+
+JS_CLOSED_FIELD = r"""(xpath => {
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return null; }
+    if (!el || el.nodeType !== 1 || !el.tagName.includes('-') || el.shadowRoot || el.querySelector('input, textarea')) return null;
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? { x: r.left + Math.min(r.width / 2, 120), y: r.top + r.height / 2 } : null;
+})"""
+CLOSED_FIELD_DELAY_MS = 60.0
+CLOSED_FIELD_SUGGESTION_WAIT_S = 2.5
+
+
+async def _type_into_closed_field(page: Any, action: Any, variables: dict[str, Any]) -> ActOutcome | None:
+    """A typing step on a web component whose input is in a closed shadow root (an address finder): fill cannot
+    reach it, so click it, type the text key by key and take its first suggestion with ArrowDown and Enter. None when
+    the target is an ordinary field."""
+    if str(getattr(action, "method", "") or "") not in ("fill", "type"):
+        return None
+    selector = str(getattr(action, "selector", "") or "")
+    xpath = selector.removeprefix("xpath=")
+    if not xpath.startswith("/"):
+        return None
+    point = await safe_evaluate(page, f"{JS_CLOSED_FIELD}({json.dumps(xpath)})", default=None)
+    if not isinstance(point, dict):
+        return None
+    arguments = list(getattr(action, "arguments", None) or [])
+    text = re.sub(r"%(\w+)%", lambda m: str(variables.get(m.group(1), m.group(0))), str(arguments[0] if arguments else ""))
+    log.info("  The field is inside a closed component: clicking it and typing on the keyboard")
+    await page.click(float(point["x"]), float(point["y"]))
+    await page.type(text, delay=CLOSED_FIELD_DELAY_MS)
+    # Its suggestions are inside the closed component too, out of the model's reach: pick the first with the keyboard
+    # (a cart's postcode finder then showed 'to Fraser, 2615' and dropped its 'Please enter your postcode').
+    await asyncio.sleep(CLOSED_FIELD_SUGGESTION_WAIT_S)
+    await page.key_press("ArrowDown")
+    await asyncio.sleep(0.3)
+    await page.key_press("Enter")
+    return ActOutcome(True, "typed on the keyboard into a closed address finder and picked its first suggestion", selector)
 
 
 async def cdp_act(
@@ -2076,6 +2677,8 @@ async def cdp_act(
     clicking = str(getattr(action, "method", "") or "") in CLICK_METHODS
     before_choice = await choice_state(page, choice_selector) if clicking else None
     before = await _page_state(page)
+    if (typed := await _type_into_closed_field(page, action, variables or {})) is not None:
+        return typed
     try:
         result = await stagehand.act(action, **options)
     except Exception as error:
@@ -2097,6 +2700,7 @@ async def cdp_act(
             outcome = _outcome(result, action)
     else:
         outcome = _outcome(result, action)
+    await _touch_select(page, action, outcome)
     if settle_after:
         await settle(page, int(hints.get("settle_ms") or 1500))
     after_choice = None
@@ -2157,3 +2761,42 @@ def _outcome(result: Any, action: Any) -> ActOutcome:
         str(getattr(data, "action_description", "") or getattr(action, "description", "")),
         str(getattr(action, "selector", "") or ""),
     )
+
+
+# Every page script resolves the xpaths it is given through SHADOW_XPATH, so a control inside a shadow root (listed by
+# the scan as '<host xpath>//<path in its shadow root>', the shadow-hop form Stagehand also resolves) is found like any
+# other. Applied once, at import, to each JS_ script's `document.evaluate(<x>, document, null, ...).singleNodeValue`.
+SHADOW_XPATH = r"""(x => {
+    x = String(x || '').replace(/^xpath=/, '');
+    const first = (p, root) => { try { return document.evaluate(p, root, null, 9, null).singleNodeValue; }
+                                 catch (e) { return null; } };
+    // Only the scan's own form is a hop path: absolute, every step tag[n]. Anything else ('//*[@id="x"]//a[1]',
+    // a descendant search from observe()) is an ordinary xpath.
+    if (!/^\/[\w-]+\[\d+\](?:\/\/?[\w-]+\[\d+\])*$/.test(x) || x.indexOf('//') < 0) return first(x, document);
+    const segs = x.split('//');
+    let node = first(segs[0], document);
+    for (const seg of segs.slice(1)) {
+        if (!node || !node.shadowRoot) return null;
+        let cur = node.shadowRoot;
+        for (const step of seg.split('/').filter(Boolean)) {
+            const m = step.match(/^([\w-]+)\[(\d+)\]$/);
+            if (!m) return null;
+            cur = Array.from(cur.children).filter(c => c.tagName.toLowerCase() === m[1])[Number(m[2]) - 1];
+            if (!cur) return null;
+        }
+        node = cur;
+    }
+    return node;
+})"""
+_DOC_EVALUATE = re.compile(
+    r"document\.evaluate\((\w+), document, null, XPathResult\.FIRST_ORDERED_NODE_TYPE, null\)\.singleNodeValue"
+)
+
+
+def shadow_aware(script: str) -> str:
+    """`script` with its xpath lookups going through SHADOW_XPATH."""
+    return _DOC_EVALUATE.sub(lambda m: f"{SHADOW_XPATH}({m.group(1)})", script)
+
+
+for _name in [n for n, v in list(globals().items()) if n.startswith("JS_") and isinstance(v, str)]:
+    globals()[_name] = shadow_aware(globals()[_name])
