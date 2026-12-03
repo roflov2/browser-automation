@@ -16,6 +16,7 @@ The loop ends, and never goes further, as soon as:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import re
@@ -63,6 +64,7 @@ from checkout_navigator.engine.cdp_guard import (
     settle,
     shadow_aware,
     wait_for_hydration,
+    wait_for_operator_check,
     wait_for_panel,
     wait_out_bot_check,
     wait_out_microsoft_login,
@@ -88,6 +90,7 @@ from checkout_navigator.engine.classifier import (
     form_blockers,
     is_at_checkout,
     is_cart_panel,
+    names_human_check,
     persona_variables,
     popup_kind,
     removal_refusal,
@@ -1717,6 +1720,20 @@ async def _guard_stop(stagehand: Any, page: Any, step: int, context: dict[str, A
     return None
 
 
+async def _after_human_check(
+    page: Any, step: int, decision: NextAction, context: dict[str, Any], history: list[str]
+) -> NextAction:
+    """A reported block that is a human check ('Press & Hold', a CAPTCHA) the page scan did not recognise: in a headed
+    run the operator gets the same wait as for a recognised bot check, and once the page changes the run goes on (the
+    decision becomes a stuck step: look again). Headless, or not solved in time, the block stands."""
+    if not decision.blocked_reason or not names_human_check(decision.blocked_reason) or context.get("headless"):
+        return decision
+    if not await wait_for_operator_check(page, decision.blocked_reason):
+        return decision
+    history.append(f"step {step}: the page asked for human verification; the operator completed it")
+    return dataclasses.replace(decision, blocked_reason=None, stuck=True, reason="the operator passed the human check")
+
+
 def _decision_end(
     decision: NextAction, step: int, url: str, history: list[str], entry: EntryClassification
 ) -> dict[str, Any] | None:
@@ -1772,6 +1789,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
 
         # 2. If no, what must we do to get there?
         decision = await determine_next_step(stagehand, elements, history, context)
+        decision = await _after_human_check(page, step, decision, context, history)
         log.info("Step %d: %s | %s", step + 1, decision.instruction or "", decision.reason)
         context["guard"].note_decision(decision.instruction, decision.reason)
         await snapshot(

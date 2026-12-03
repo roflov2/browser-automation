@@ -277,6 +277,19 @@ BLOCK_PATTERN = re.compile(
 )
 
 
+# A block that is a human check (a CAPTCHA, 'Press & Hold', 'verify you are human'): the operator may solve it in a
+# headed run (cdp_guard.wait_out_bot_check), so it is not the end of the run straight away.
+HUMAN_CHECK = re.compile(
+    r"captcha|\bhuman\b|\brobot\b|\bbot\b|press\s*(?:&|and)\s*hold|verify\s+you\s+are|bot[\s-]*(?:check|verification)"
+    r"|security\s+check|access\s+to\s+this\s+page\s+has\s+been\s+denied",
+    re.IGNORECASE,
+)
+
+
+def names_human_check(reason: str | None) -> bool:
+    return bool(reason and HUMAN_CHECK.search(reason))
+
+
 def is_real_block(reason: str | None) -> bool:
     return bool(reason and BLOCK_PATTERN.search(reason))
 

@@ -647,6 +647,14 @@ JS_BOT_CHECK = r"""() => {
         if (shown && r.width >= 200 && r.height >= 200 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth)
             return `image challenge over the page (${f.getAttribute('title') || 'captcha'})`;
     }
+    // A bot vendor's block page, by its markup and title rather than its text: the text route missed one ('Access to
+    // this page has been denied', 'Press & Hold') with no 'Bot check' line logged, so no operator hand-off was given.
+    const BLOCK_TITLE = /^\s*(?:access to this page has been denied|access denied|attention required|just a moment|pardon our interruption|are you a robot)/i;
+    const marker = document.querySelector('#px-captcha, [id^="px-captcha"], [class^="px-captcha"], #challenge-form, #cf-challenge-running, [id^="sec-cpt"], #captcha-container[data-captcha]');
+    if (marker || BLOCK_TITLE.test(document.title || '')) {
+        const said = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 160);
+        return `${document.title || 'bot check'}${said ? ': ' + said : ''}`.slice(0, 200);
+    }
     const t = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim();
     if (t.length > 1500) return '';
     const m = t.match(/just a moment|checking (?:your|the) browser|verif(?:y|ying) (?:that )?you are (?:a )?human|are you a robot|please wait while we (?:check|verify)|ddos protection|browser check|pardon (?:our|the) interruption|press (?:&|and) hold|verification required|slide (?:right )?to (?:verify|secure)|security check(?:point)?\b|access to this page has been denied/i);
@@ -677,6 +685,27 @@ async def wait_out_bot_check(page: Any, headless: bool, seconds: float = BOT_CHE
                 int(operator_seconds), words[:100])  # fmt: skip
     if not await _bot_check_cleared(page, operator_seconds):
         raise LoginWallBlocked(f"bot check not solved in time: {words[:100]}")
+
+
+JS_PAGE_MARK = "(() => [location.href, document.title, (document.body ? document.body.innerText : '').slice(0, 300)])()"
+
+
+async def wait_for_operator_check(page: Any, words: str, seconds: float = BOT_CHECK_OPERATOR_S) -> bool:
+    """A human check the model reported (a 'Press & Hold' the scan did not recognise): in a headed run the operator
+    may solve it in the browser window. True once the page has changed (address, title or opening text) within
+    `seconds`, False if it has not."""
+    before = await safe_evaluate(page, JS_PAGE_MARK, default=None)
+    log.warning("  [HUMAN CHECK] The page asks for human verification. Solve it in the browser window (%d s): %s",
+                int(seconds), words[:100])  # fmt: skip
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2)
+        now = await safe_evaluate(page, JS_PAGE_MARK, default=None)
+        if now is not None and before is not None and now != before and not await bot_check(page):
+            await settle(page, 3000)
+            log.info("  Human check passed")
+            return True
+    return False
 
 
 async def _bot_check_cleared(page: Any, seconds: float) -> bool:
