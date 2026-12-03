@@ -445,3 +445,21 @@ def test_a_pinned_button_is_kept_when_the_pages_own_is_unavailable() -> None:
     dom = {"controls": [_control(text="Add to cart", xpath="/a", unavailable="sold out"),
                         _control(text="Add to cart", xpath="/b", pinned=True)]}  # fmt: skip
     assert "xpath=/b" in [a.selector for a in dom_actions(dom)]
+
+
+POINTER_TABS = """<!doctype html><html><body><main><h1>My cart</h1><p>Shampoo 400mL $12.00</p>
+<p>Select delivery method or Click &amp; Collect below:</p>
+<div class="tab-layout"><div class="col-4 tab cc" style="cursor: pointer"><div>Click &amp; Collect</div></div>
+<div class="col-4 tab sd" style="cursor: pointer"><div>Standard Delivery</div></div>
+<div class="col-4 tab fd">Fast Delivery</div></div>
+<p>Please enter your postcode to check stock availability</p><button disabled>Checkout</button></main></body></html>"""
+
+
+@needs_chrome
+def test_a_plain_div_tab_with_a_pointer_cursor_is_listed(tmp_path: Path) -> None:
+    """Delivery tabs drawn as <div class="tab"> with only a pointer cursor: the cart's way on was not in the list."""
+    dom = on_page(POINTER_TABS, tmp_path, scan_dom)
+    texts = [c["text"] for c in dom["controls"]]
+    assert "Standard Delivery" in texts and "Click & Collect" in texts
+    assert "Fast Delivery" not in texts  # no pointer cursor: not shown as clickable
+    assert any("Standard Delivery" in a.description for a in dom_actions(dom))
