@@ -1054,13 +1054,22 @@ QUOTED_LABEL = re.compile(r"""(?:^|(?<=[\s(]))['"‘“](.+?)['"’”](?=$|[\s.
 WORD = re.compile(r"[a-z0-9$]+")
 
 
+# A close control labelled by a symbol alone (a multiplication sign, a heavy x, a lone 'x'): it has no word to match, so
+# it reads as 'close' on both sides (an instruction naming the sign was refused eight times beside the listed link).
+CLOSE_SYMBOL = re.compile(r"[×✕✖]|(?<![\w'])[xX](?![\w'])|(?<=')[xX](?=')")
+
+
+def _close_word(text: str) -> str:
+    return CLOSE_SYMBOL.sub(" close ", text)
+
+
 def target_matches_instruction(instruction: str, description: str) -> bool:
     """False only when the instruction quotes labels and the chosen element's description shares too few words with
     every one of them: then the index and the instruction point at different elements. No quoted label: no check."""
-    labels = QUOTED_LABEL.findall(instruction or "")
+    labels = [_close_word(label) for label in QUOTED_LABEL.findall(instruction or "")]
     if not labels:
         return True
-    described = set(WORD.findall(description.lower()))
+    described = set(WORD.findall(_close_word(description).lower()))
     for label in labels:
         words = [w for w in WORD.findall(label.lower()) if len(w) > 2 or w.isdigit()] or WORD.findall(label.lower())
         if words and sum(w in described for w in words) / len(words) >= 0.5:
@@ -1217,6 +1226,9 @@ NOT_AN_OPTION = re.compile(
 )
 
 
+ELEMENT_FOR = re.compile(r"['‘\"][^'’\"]+['’\"]\s+(?:[a-z]+\s+){0,2}?[a-z]+\s+for\s+['‘\"]", re.IGNORECASE)
+
+
 def collection_choice(instruction: str, target: Any = None) -> str | None:
     """What a step chooses that is click and collect, store pickup or a collection point, shortened; None when it
     chooses no such thing. Typing steps never match, and neither do steps that close or decline the offer or only
@@ -1228,6 +1240,10 @@ def collection_choice(instruction: str, target: Any = None) -> str | None:
     if DECLINES.search(chosen):
         return None
     labels = QUOTED_LABEL.findall(chosen)
+    if ELEMENT_FOR.search(chosen):
+        # An element list entry, "'Add to Cart' button for 'Click & Collect Bonus $5 voucher'": what is clicked is the
+        # first label; the one after 'for' is only the text near it.
+        labels = labels[:1]
     texts = list(labels) or [chosen]
     arguments = list(getattr(target, "arguments", None) or []) if target is not None else []
     if str(getattr(target, "method", "") or "") == "selectOptionFromDropdown" and arguments:
