@@ -893,16 +893,38 @@ JS_CHOICE = r"""
     const groupBox = '[role="radiogroup"], [role="listbox"], fieldset';
     const CHOICE = 'input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"], [role="option"], '
         + 'button[aria-pressed], [role="button"][aria-pressed], button, [role="button"]';
+    // A control that moves the purchase on is never one option of a group: a bag page's '<a href role="button"
+    // aria-pressed="true"> Checkout </a>' was listed as a selected option, a product's 'add to cart' button in its
+    // form's <fieldset> as an option of 'Add to cart options'. A link that goes somewhere is not a choice either.
+    const FORWARD = /^\s*(?:add\s+to\s+(?:cart|bag|basket|trolley)|check\s?out|continue|proceed|buy\s+now|place\s+(?:my\s+|your\s+)?order|next)\b/i;
+    const isForward = el => {
+        if (['tab', 'option', 'radio', 'checkbox', 'menuitemradio'].includes(el.getAttribute('role') || '')) return false;
+        if (el.tagName === 'A') { const href = (el.getAttribute('href') || '').trim();
+            if (href && !href.startsWith('#') && !/^javascript:/i.test(href)) return true; }
+        return FORWARD.test((el.innerText || el.value || '').replace(/\s+/g, ' '));
+    };
+    // Inside a <fieldset> (a form's grouping, not always a pick-one group) a button is a choice only beside another
+    // button of its kind: the same class, or all short labels ('S | M | L').
+    const fieldsetChoice = (el, box) => {
+        const buttons = Array.from(box.querySelectorAll('button, [role="button"]')).filter(b => !isForward(b));
+        if (buttons.length < 2) return false;
+        const short = b => (b.innerText || '').trim().length <= 20;
+        return buttons.every(b => b.className === el.className) || buttons.every(short);
+    };
     const isChoice = el => { const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
         const role = el.getAttribute('role') || '';
-        return (tag === 'input' && (type === 'radio' || type === 'checkbox')) || ['radio', 'checkbox', 'option'].includes(role)
-            || ((tag === 'button' || role === 'button') && (el.hasAttribute('aria-pressed') || !!el.closest(groupBox))); };
+        if ((tag === 'input' && (type === 'radio' || type === 'checkbox')) || ['radio', 'checkbox', 'option'].includes(role)) return true;
+        if (!(tag === 'button' || role === 'button') || isForward(el)) return false;
+        if (el.hasAttribute('aria-pressed')) return true;
+        const box = el.closest(groupBox);
+        return !!box && (box.tagName !== 'FIELDSET' || fieldsetChoice(el, box)); };
     const isSingleChoice = el => isChoice(el)
         && !(el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'checkbox')
         && el.getAttribute('role') !== 'checkbox';
     // A native radio or checkbox knows its own state: Priceline hard-codes aria-checked="true" on all three
     // unchosen delivery radios, so the model was told Standard Delivery was already selected.
     const isChecked = el => (el.tagName === 'INPUT' && /^(radio|checkbox)$/i.test(el.type)) ? el.checked
+        : isForward(el) ? false
         : !!(el.checked || el.getAttribute('aria-checked') === 'true'
         || el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true'
         || ['checked', 'on'].includes(el.getAttribute('data-state') || ''));
