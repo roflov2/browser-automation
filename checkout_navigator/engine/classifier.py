@@ -891,11 +891,21 @@ def popup_buttons(dom: dict[str, Any]) -> list[str]:
     return names
 
 
+MIN_COVER_TEXT = 20  # a cover with less text, over a single element, is a sticky link or icon, not a popup
+
+
 def _covered_text(observed: Observation) -> str | None:
-    """What covers the observed elements flagged 'covered by ...' (the first one's text), None if none is."""
+    """What covers the observed elements flagged 'covered by ...' (the first popup's text), None if none is. A cover
+    with a few words over one element only is not a popup: a fixed 'Back' link over an order summary's 'Edit' was
+    reported as 'A popup covers the page ('Back')', and the model pressed Back to the cart three times."""
+    covers: dict[str, int] = {}
     for _, reason in sorted(observed.blocked.items()):
         if (found := COVERED_BY.match(reason)) is not None:
-            return found.group(1)
+            covers[found.group(1)] = covers.get(found.group(1), 0) + 1
+    found_popup = bool(observed.dom.get("popup_controls"))  # the scan found a popup with its own buttons
+    for text, count in covers.items():
+        if found_popup or count > 1 or len(text) > MIN_COVER_TEXT:
+            return text
     return None
 
 
