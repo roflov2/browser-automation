@@ -175,3 +175,22 @@ def test_no_delivery_method_line_on_a_product_page() -> None:
     cart = Observation(dom={"controls": choices}, url="https://shop.example/cart")
     assert "Delivery method" not in _form_state_text(product, context)
     assert "Delivery method" in _form_state_text(cart, context)
+
+
+def test_the_item_is_not_removed_while_home_delivery_is_offered() -> None:
+    """A delivery tab that reset the page was read as 'collect-only': remove, re-add, remove, to the step limit."""
+    from checkout_navigator.engine.classifier import removal_refusal  # noqa: PLC0415
+
+    cart = {"controls": [{"tag": "a", "text": "Click & Collect Free"}, {"tag": "a", "text": "Delivery"},
+                         {"tag": "button", "text": "Remove"}, {"tag": "a", "text": "Shipping & Delivery Terms"}]}  # fmt: skip
+    refusal = removal_refusal("Click the 'Remove' option for the item, since it is collect-only", None, cart, RETAIL)
+    assert refusal is not None and "'Delivery'" in refusal
+    assert removal_refusal("Click 'Checkout Securely'", None, cart, RETAIL) is None
+    assert removal_refusal("Click the 'Remove' button", None, cart, SiteArchetype.DATE_BOOKING) is None
+    only_collect = {
+        "controls": [{"tag": "a", "text": "Click & Collect Free"}, {"tag": "a", "text": "Shipping & Delivery Terms"}]
+    }
+    assert removal_refusal("Click the 'Remove' button", None, only_collect, RETAIL) is None
+    shut = {"controls": [{"tag": "input", "type": "radio", "label": "Delivery Unavailable", "unavailable": "disabled"},
+                         {"tag": "input", "type": "radio", "label": "Click and Collect"}]}  # fmt: skip
+    assert removal_refusal("Click the 'Remove' button", None, shut, RETAIL) is None

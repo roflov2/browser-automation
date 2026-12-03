@@ -1338,6 +1338,35 @@ def collection_refusal(instruction: str, target: Any, dom: dict[str, Any], arche
     )
 
 
+# A step that takes the item out of the bag ('Click the Remove button for ...', 'Delete item').
+REMOVE_ITEM = re.compile(r"\b(?:remove|delete)\b", re.IGNORECASE)
+# A delivery tab or method shown as a plain link or button ('Delivery', 'Home delivery', 'Standard Shipping').
+DELIVERY_TAB = re.compile(r"^\s*(?:home\s+)?deliver(?:y|\s+to\s+(?:me|my\s+address))\s*$"
+                          r"|^\s*(?:standard|express|regular|economy)\s+(?:shipping|delivery)\s*$", re.IGNORECASE)  # fmt: skip
+
+
+def removal_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:
+    """The refusal for taking the item out of the bag on a retail order while home delivery is still offered for it.
+    The model read a delivery tab that reset the page as 'this item is collect-only', removed it, added another, and
+    looped remove / re-add to the step limit. A bag whose delivery the page shows as unavailable
+    (`_delivery_unavailable`) may still swap its item. None off retail or for any other step."""
+    target_text = str(getattr(target, "description", "") or "")
+    if archetype not in RETAIL_ARCHETYPES or not REMOVE_ITEM.search(f"{instruction} {target_text}"):
+        return None
+    if _delivery_unavailable(dom):
+        return None
+    delivery, _ = delivery_options(dom)
+    tabs = [_control_name(c) for c in dom.get("controls") or [] if isinstance(c, dict) and not c.get("disabled")
+            and not c.get("unavailable") and DELIVERY_TAB.match(_control_name(c))]  # fmt: skip
+    offered = list(dict.fromkeys([*delivery, *tabs]))
+    if not offered:
+        return None
+    return (
+        f"keep the item: home delivery is offered for this bag ('{offered[0]}'). Choose it (then the delivery method "
+        "under it, and the postcode if asked) instead of removing the item; never remove the only item from the bag"
+    )
+
+
 KEY_NAME = re.compile(r"^\s*(?:enter|return|escape|esc|tab|space)\s*(?:key)?\s*$", re.IGNORECASE)
 
 
