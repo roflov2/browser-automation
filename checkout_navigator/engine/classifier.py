@@ -1265,10 +1265,15 @@ def _delivery_unavailable(dom: dict[str, Any]) -> str:
             continue
         name = _option_label(control)
         text = f"{name} {control.get('text') or ''} {control.get('unavailable') or ''}"
+        worded = UNAVAILABLE_WORDING.search(text)
+        # The method already chosen is not shut: Supercheap renders the chosen 'Express Shipping' as a disabled radio,
+        # and the model, told the item was collect-only, removed it three times.
+        if control.get("checked") and not worded:
+            continue
         if (
             HOME_DELIVERY.search(name)
             and not COLLECTION.search(name)
-            and (control.get("disabled") or control.get("unavailable") or UNAVAILABLE_WORDING.search(text))
+            and (control.get("disabled") or control.get("unavailable") or worded)
         ):
             shut.append(name)
     # Only beside an open collection choice: a checkout's greyed-out step tab ('2. DELIVERY OPTIONS', not reached yet,
