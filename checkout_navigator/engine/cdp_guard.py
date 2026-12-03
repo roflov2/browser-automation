@@ -26,7 +26,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequen
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, Any, TypeVar, cast
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from stagehand import LLMGenerateCallback, Stagehand, local_browser
 
@@ -700,6 +700,19 @@ def is_microsoft_login(url: str | None) -> bool:
     """True when `url` is on a Microsoft (Azure) sign-in host. Matches the host only, never a path or query."""
     host = (urlparse(url or "").hostname or "").lower()
     return host in MICROSOFT_LOGIN_HOSTS
+
+
+def is_site_sign_in(url: str | None, site_url: str) -> bool:
+    """A Microsoft sign-in page that is the site's own sign-in, not the network's: the consumer account host
+    (login.live.com, which no network SSO uses), or a sign-in whose query sends the browser back to the site's own
+    host. Judged like any other sign-in wall, instead of waiting for the operator as for the network's."""
+    if not is_microsoft_login(url):
+        return False
+    parts = urlparse(url or "")
+    if (parts.hostname or "").lower() == "login.live.com":
+        return True
+    site = (urlparse(site_url).hostname or "").lower().removeprefix("www.")
+    return bool(site) and site in unquote(unquote(parts.query)).lower()
 
 
 async def wait_out_microsoft_login(page: Any, timeout_ms: int = 5000) -> bool:

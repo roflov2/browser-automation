@@ -56,6 +56,7 @@ from checkout_navigator.engine.cdp_guard import (
     compute_dom_hash,
     final_purchase_match,
     is_microsoft_login,
+    is_site_sign_in,
     mark_visible,
     safe_evaluate,
     scan_dom,
@@ -138,6 +139,11 @@ async def clear_microsoft_login(page: Any, hints: dict[str, Any], headless: bool
     in the browser window (the persistent profile keeps the session for later runs); a headless run cannot, so it
     raises LoginWallBlocked. This is the network's sign-in, not the site's: it never counts as a step.
     """
+    site_url = str(hints.get("site_url") or "")  # set once the start page is reached (_walk)
+    if site_url and is_site_sign_in(await _url(page), site_url):
+        # A store's own Microsoft-account sign-in, reached by a click: the decision sees it as any sign-in wall.
+        log.info("  On the site's own Microsoft account sign-in; judging it as a sign-in page, not the network's")
+        return
     if await wait_out_microsoft_login(page, int(float(hints.get("sso_wait_s") or 5) * 1000)):
         return
     if headless:
@@ -1577,7 +1583,9 @@ async def _before_decision(
     except LoginWallBlocked as blocked:
         await snapshot(page, context, f"step-{step + 1:02d}_blocked")
         return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
-    if is_microsoft_login(url := await _url(page)):  # a late SSO bounce (e.g. a session that expired mid-run)
+    site_url = str((context.get("hints") or {}).get("site_url") or "")
+    # A late SSO bounce (e.g. a session that expired mid-run); not the site's own Microsoft-account sign-in.
+    if is_microsoft_login(url := await _url(page)) and not is_site_sign_in(url, site_url):
         try:
             await clear_microsoft_login(page, context.get("hints") or {}, bool(context.get("headless")))
         except LoginWallBlocked as blocked:
@@ -1724,12 +1732,14 @@ def _decision_end(
 
 async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
     """The control loop behind `reach_checkout`."""
-    hints: dict[str, Any] = context.get("hints") or {}
+    context["hints"] = context.get("hints") or {}  # one dict: site_url is set in it below
+    hints: dict[str, Any] = context["hints"]
     timeout = int(context.get("llm_timeout_ms") or 90_000)
     history: list[str] = []
 
     if (result := await _start(stagehand, page, start_url, context)) is not None:
         return result
+    hints["site_url"] = start_url  # from here on a Microsoft sign-in back to this site is its own (is_site_sign_in)
 
     entry = await _step_zero(stagehand, page, start_url, context)
     prev_state: tuple[str, str] | None = None
