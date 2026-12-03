@@ -431,12 +431,13 @@ COUNTRY_PREFIX = re.compile(r"^\s*\+\d{1,3}\s*$")
 
 
 def phone_for_field(phone: str, current: str) -> str:
-    """The phone number to type into a field that already holds `current`. A field that shows only a country code
-    ('+61', Chemist Warehouse) keeps it and takes the national number without its trunk 0: '0491 570 156' typed after
-    it read '+61 0491 570 156', which the site rejected as 'Must be Australian mobile number'."""
-    if COUNTRY_PREFIX.match(current) and phone.lstrip().startswith("0"):
-        return phone.lstrip()[1:].lstrip()
-    return phone
+    """The phone number to type into a field that already holds `current`, without spaces: a field that checks
+    '10 numbers only' rejects '0491 570 156', and none rejects '0491570156'. A field that shows only a country code
+    ('+61') keeps it and takes the national number without its trunk 0 ('+61 0491...' was rejected as not a mobile)."""
+    digits = re.sub(r"\s+", "", phone)
+    if COUNTRY_PREFIX.match(current) and digits.startswith("0"):
+        return digits[1:]
+    return digits
 
 
 async def _fit_phone(page: Any, action: Any, variables: dict[str, str]) -> None:
