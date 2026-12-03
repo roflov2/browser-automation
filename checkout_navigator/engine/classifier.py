@@ -956,8 +956,11 @@ def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
     # 'Click & Collect not selected') is not a step before 'Add to cart' (City Beach: the model left the product for a
     # store selector it could not leave).
     on_product = is_product_page(observed.dom, observed.url)
+    if observed.dom.get("delivery_minimum"):  # remembered for the bag page, which may not show it
+        context["delivery_minimum"] = str(observed.dom["delivery_minimum"])
     lines = [line for line in ("" if on_product else delivery_method_line(observed.dom, context.get("archetype")),
-                               delivery_minimum_line(observed.dom, context.get("archetype")),
+                               delivery_minimum_line(observed.dom, context.get("archetype"),
+                                                     str(context.get("delivery_minimum") or "")),
                                location_way_line(observed.dom)) if line]  # fmt: skip
     if lines:
         return "\n".join(lines if state == NOTHING_FOUND else [state, *lines])
@@ -1272,18 +1275,26 @@ def delivery_method_line(dom: dict[str, Any], archetype: Any) -> str:
     return f"- Delivery method: choose '{delivery[0]}' (home delivery) if it is not selected yet; never '{collect[0]}'"
 
 
-def delivery_minimum_line(dom: dict[str, Any], archetype: Any) -> str:
+def delivery_minimum_line(dom: dict[str, Any], archetype: Any, remembered: str = "") -> str:
     """On a retail page whose order is under the site's delivery minimum (the scan's `delivery_minimum`), the way
-    on: more of the same item, not collection (IKEA: a $6.99 hanger under a $15 minimum left only click and collect,
-    which the retail profile never picks, and the run looped on 'Show delivery options')."""
-    said = str(dom.get("delivery_minimum") or "")
-    if archetype not in RETAIL_ARCHETYPES or not said:
+    on: more of the same item, not collection (a $6.99 item under a $15 minimum left only click and collect, which
+    the retail profile never picks, and the run looped on 'Show delivery options'). The minimum is usually shown only
+    at checkout, so on the bag page, where the quantity is changed, the one seen earlier (`remembered`) is repeated: the
+    model went back to the bag twice and pressed 'Continue to check-out' again with the quantity unchanged."""
+    if archetype not in RETAIL_ARCHETYPES:
         return ""
-    return (
-        f"- Delivery minimum: the page says '{said}'. Raise the quantity of the item in the bag (its '+' button or "
-        "quantity field, in the bag or on this page) until the order qualifies for home delivery; never switch to "
-        "collection"
-    )
+    if said := str(dom.get("delivery_minimum") or ""):
+        return (
+            f"- Delivery minimum: the page says '{said}'. Raise the quantity of the item in the bag (its '+' button or "
+            "quantity field, in the bag or on this page) until the order qualifies for home delivery; never switch to "
+            "collection"
+        )
+    if remembered:
+        return (
+            f"- Delivery minimum: checkout said '{remembered}'. If the bag's total is still under that amount, raise this "
+            "item's quantity here (its '+' button or quantity field) until it qualifies before continuing to checkout"
+        )
+    return ""
 
 
 # A page message asking for a postcode / location, and the control that opens the place to give it.
