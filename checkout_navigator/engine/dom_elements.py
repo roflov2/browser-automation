@@ -135,6 +135,8 @@ def describe(control: dict[str, Any]) -> str:
         notes.append("selected" if control.get("checked") else "not selected")
     if control.get("error"):
         notes.append(f"error: {control['error']}")
+    if control.get("cross_sell"):
+        notes.append(f"in '{control['cross_sell']}': another product's option, not this one's")
     if in_open_dialog(control):
         notes.append("in the open dialog")
     elif control.get("region") == "nav":
@@ -172,6 +174,9 @@ def _base_score(control: dict[str, Any], name: str, kind: str) -> int:
     return 40
 
 
+CROSS_SELL_PENALTY = 50  # a recommended product's size or add button, below the product's own controls
+
+
 def _score(control: dict[str, Any]) -> int:
     """The base score, then where it is: the open dialog first, header / nav and footer last."""
     name, kind = _name(control), _kind(control)
@@ -181,7 +186,9 @@ def _score(control: dict[str, Any]) -> int:
         score = max(score, 95) if FORWARD.search(name) or DISMISS.search(name) else score + 20
     if FULL_CART.search(name) or control.get("cart_after_add"):
         return max(score, 85) + (3 if control.get("in_view") else 0)
-    region_penalty = {"nav": 30, "footer": 60}.get(str(control.get("region") or ""), 0)
+    region_penalty = {"nav": 30, "footer": 60}.get(str(control.get("region") or ""), 0) + (
+        CROSS_SELL_PENALTY if control.get("cross_sell") else 0
+    )
     return score - region_penalty + (3 if control.get("in_view") else 0) - (5 if control.get("in_carousel") else 0)
 
 

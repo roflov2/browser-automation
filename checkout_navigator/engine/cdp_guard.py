@@ -1288,6 +1288,17 @@ JS_SCAN = (
         if (!label && el.id) { try { label = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); } catch (e) {} }
         return label && vis(label) && clean(label.innerText || '') ? label : null;
     };
+    // A recommendation block beside the product ('Often Bought Together' with its own 'Select Size' dropdowns, Target):
+    // its options are other products', never this product's. Found as the nearest section, a few levels up, that
+    // opens with a heading in that wording; '' when there is none.
+    const CROSS_SELL = /^\s*(?:often|frequently)\s+bought\s+together|^\s*(?:you\s+(?:may|might)\s+also\s+(?:like|love)|complete\s+the\s+look|customers\s+(?:also|who)\s+(?:bought|viewed)|pairs?\s+(?:well\s+)?with|recommended\s+for\s+you|similar\s+(?:items|products)|related\s+products|shop\s+the\s+look)\b/i;
+    const crossSell = el => {
+        for (let n = el.parentElement, i = 0; n && n !== n.ownerDocument.body && i < 8; n = n.parentElement, i++) {
+            const head = n.querySelector('h1, h2, h3, h4, h5, [role="heading"], [class*="title" i], [class*="heading" i]');
+            if (head && !head.contains(el) && CROSS_SELL.test(head.innerText || '')) return clean(head.innerText).slice(0, 40);
+        }
+        return '';
+    };
     const inOpenPanel = el => !!el.closest('[role="dialog"], [aria-modal="true"]') || inPopup(el);
     const seen = [];
     for (const doc of docs) {
@@ -1384,7 +1395,8 @@ JS_SCAN = (
                 popup: el.hasAttribute('aria-haspopup') || el.hasAttribute('aria-controls'),
                 // Visible but removed from the accessibility tree (a closed modal can leave this behind), so
                 // observe(), which reads that tree, cannot see it.
-                a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]'), in_carousel: inCarousel(el) };
+                a11y_hidden: !!el.closest('[aria-hidden="true"], [inert]'), in_carousel: inCarousel(el),
+                cross_sell: crossSell(el) };
             // Where it is, so the element list built from this scan (dom_elements.py) can act on it and rank it:
             // its xpath (main document only: a frame's xpath cannot be acted on from the page), the page chrome it
             // sits in, and its position.
