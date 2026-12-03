@@ -23,11 +23,17 @@ def test_a_large_unreadable_frame_is_flagged(tmp_path: Path) -> None:
 
 
 class FakePage:
+    def __init__(self) -> None:
+        self.keys: list[str] = []
+
     async def url(self) -> str:
         return "https://shop.example/checkout"
 
     async def evaluate(self, _script: str) -> Any:
         return None
+
+    async def key_press(self, key: str) -> None:
+        self.keys.append(key)
 
 
 def test_observe_is_asked_when_a_frame_fills_the_page(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -75,5 +81,46 @@ def test_a_frame_popups_close_button_comes_first(monkeypatch: pytest.MonkeyPatch
                                                      method="click", arguments=[])])  # fmt: skip
 
     monkeypatch.setattr(cdp_guard, "scan_dom", fake_scan)
-    observed = asyncio.run(cdp_observe(SimpleNamespace(observe=observe), FakePage(), from_dom=True))
+    monkeypatch.setattr(cdp_guard.asyncio, "sleep", _instant)
+    cdp_guard._ASKED_FRAME_POPUP.clear()
+    page = FakePage()
+    observed = asyncio.run(cdp_observe(SimpleNamespace(observe=observe), page, from_dom=True))
+    assert page.keys == ["Escape"]  # tried first, for free
     assert observed.actions[0].description == "Close" and len(observed.actions) == 11
+    again = asyncio.run(cdp_observe(SimpleNamespace(observe=observe), page, from_dom=True))
+    assert again.actions[0].description == "'Button 0' button"  # observe() once per page: it read the whole page each time
+
+
+async def _instant(_seconds: float) -> None:
+    return None
+
+
+def test_a_frame_popup_that_closes_on_escape_costs_no_model_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = FakePage()
+    controls = [{"tag": "button", "text": f"Button {i}", "xpath": f"/html[1]/body[1]/b[{i}]"} for i in range(10)]
+
+    async def fake_scan(_page: Any) -> dict[str, Any]:
+        return {"opaque_frame": True, "frame_popup": not page.keys, "controls": controls}
+
+    async def observe(_instruction: str, **_options: Any) -> Any:
+        raise AssertionError("no model call")
+
+    monkeypatch.setattr(cdp_guard, "scan_dom", fake_scan)
+    monkeypatch.setattr(cdp_guard.asyncio, "sleep", _instant)
+    cdp_guard._ASKED_FRAME_POPUP.clear()
+    observed = asyncio.run(cdp_observe(SimpleNamespace(observe=observe), page, from_dom=True))
+    assert page.keys == ["Escape"] and len(observed.actions) == 10
+
+
+CLOSES_ON_BACKDROP = FRAME_POPUP.replace(
+    '<div style="position: fixed;', '<div onclick="this.remove()" style="position: fixed;'
+)
+
+
+@needs_chrome
+def test_a_frame_popup_closes_on_a_click_beside_its_frame(tmp_path: Path) -> None:
+    async def check(page: Any) -> tuple[bool, bool]:
+        before = bool((await scan_dom(page)).get("frame_popup"))
+        return before, await cdp_guard._dismiss_frame_popup(page)
+
+    assert on_page(CLOSES_ON_BACKDROP, tmp_path, check) == (True, True)

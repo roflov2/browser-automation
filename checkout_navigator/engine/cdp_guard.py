@@ -1624,6 +1624,60 @@ async def scan_dom(page: Any) -> dict[str, Any]:
     return scanned if isinstance(scanned, dict) else {}
 
 
+JS_FRAME_POPUP_BACKDROP = r"""(() => {
+    // A point on the fixed box that holds the popup's frame, outside the frame itself: its dimmed backdrop.
+    for (const f of document.querySelectorAll('iframe')) {
+        let fixed = null;
+        for (let n = f.parentElement; n && n !== document.body; n = n.parentElement)
+            if (getComputedStyle(n).position === 'fixed') { fixed = n; break; }
+        if (!fixed) continue;
+        const w = fixed.getBoundingClientRect(), r = f.getBoundingClientRect();
+        for (const [x, y] of [[w.left + 12, w.top + 12], [w.right - 12, w.bottom - 12], [w.left + 12, w.bottom - 12]]) {
+            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) continue;
+            const hit = document.elementFromPoint(x, y);
+            if (hit && fixed.contains(hit) && !hit.closest('a, button, input')) return { x, y };
+        }
+    }
+    return null;
+})()"""
+_ASKED_FRAME_POPUP: set[str] = set()
+
+
+async def _dismiss_frame_popup(page: Any) -> bool:
+    """A popup in another site's frame, closed without a model call: Escape, then a click on its backdrop beside the
+    frame. True once the scan no longer finds it. (observe() for its close button read the whole page each time:
+    ~46k tokens a call, four calls, the run's budget.)"""
+    with contextlib.suppress(*BROWSER_ERRORS):
+        await page.key_press("Escape")
+    await asyncio.sleep(0.8)
+    if not (await scan_dom(page)).get("frame_popup"):
+        log.info("  the popup in a frame closed on Escape")
+        return True
+    point = await safe_evaluate(page, JS_FRAME_POPUP_BACKDROP, default=None)
+    if isinstance(point, dict):
+        try:
+            await page.click(float(point["x"]), float(point["y"]))
+        except BROWSER_ERRORS:
+            return False
+        await asyncio.sleep(0.8)
+        if not (await scan_dom(page)).get("frame_popup"):
+            log.info("  the popup in a frame closed on a click beside it")
+            return True
+    return False
+
+
+async def _first_ask_on(page: Any) -> bool:
+    """True the first time per page address: observe() is asked for a frame popup's close button once per page."""
+    try:
+        url = str(await page.url())
+    except BROWSER_ERRORS:
+        url = ""
+    if url in _ASKED_FRAME_POPUP:
+        return False
+    _ASKED_FRAME_POPUP.add(url)
+    return True
+
+
 FRAME_POPUP_INSTRUCTION = "Find the close (X) or 'No thanks' button of the popup shown over the page"
 
 
@@ -1656,7 +1710,11 @@ async def cdp_observe(
                  len(actions))  # fmt: skip
         actions = []
     if from_dom and actions and dom and dom.get("frame_popup"):
-        actions = [*(await _frame_popup_close(stagehand, options)), *actions]
+        if await _dismiss_frame_popup(page):
+            dom = await scan_dom(page)
+            actions = dom_actions(dom) if shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
+        elif await _first_ask_on(page):
+            actions = [*(await _frame_popup_close(stagehand, options)), *actions]
     if from_dom and actions:
         log.debug("  elements from the DOM scan: %d (no observe call)", len(actions))
     else:
