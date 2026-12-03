@@ -77,9 +77,11 @@ PAYMENT_OPTION_KINDS = (
 def payment_options(dom: dict[str, Any]) -> set[str]:
     """The kinds of payment a payment-method chooser offers, or an empty set on a page with no such heading."""
     headings = [str(h) for h in dom.get("headings") or []]
-    if not any(PAYMENT_HEADING.search(h) for h in headings):
+    section = str(dom.get("payment_section") or "")  # the block under a styled payment heading (scan_dom)
+    if not section and not any(PAYMENT_HEADING.search(h) for h in headings):
         return set()
     texts = [f"{c.get('label') or ''} {c.get('text') or ''}" for c in dom.get("controls") or [] if isinstance(c, dict)]
+    texts.append(section)
     return {kind for kind, pattern in PAYMENT_OPTION_KINDS if any(pattern.search(t) for t in texts)}
 
 

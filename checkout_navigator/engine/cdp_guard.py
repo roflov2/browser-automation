@@ -1442,6 +1442,19 @@ JS_SCAN = (
     // qualify for delivery'): only collection is open until it is met. Not a free-delivery nudge ('Spend $87 more to
     // get FREE standard delivery'), which delivery does not need.
     const DELIVERY_MIN = /(?:spend|add|shop for)\s+(?:another\s+)?\$\s?[\d,.]+(?:\s+or)?\s+more\s+to\s+(?:qualify\s+for|be\s+eligible\s+for|unlock|get)\s+(?!free)(?:home\s+|standard\s+)?delivery\b|minimum\s+(?:order|spend)\s+(?:of\s+)?\$\s?[\d,.]+\s+(?:is\s+required\s+)?(?:for|to\s+qualify\s+for)\s+(?!free)(?:home\s+)?delivery\b/i;
+    // A payment step whose heading is a styled <div> ('5. PAYMENT METHODS' in a checkout accordion) and whose options
+    // are tiles the scan does not list: the text of the block right after the heading, if it shows (a collapsed
+    // step's block is display: none, so it reads empty).
+    const PAY_HEAD = /^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?payment(?:\s+(?:method|methods|details|information|options?))?\s*$/i;
+    const payWalker = document.body ? document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT) : null;
+    for (let node = payWalker && payWalker.nextNode(), n = 0; node && n < 20000; node = payWalker.nextNode(), n++) {
+        if (!PAY_HEAD.test(node.nodeValue || '') || !node.parentElement || !vis(node.parentElement)) continue;
+        let head = node.parentElement;
+        while (head.parentElement && head !== document.body && !head.nextElementSibling) head = head.parentElement;
+        const block = head.nextElementSibling;
+        const text = block && vis(block) ? clean(block.innerText || '').slice(0, 1500) : '';
+        if (text) { out.payment_section = text; break; }
+    }
     const bodyText = clean(document.body ? document.body.innerText : '').slice(0, 30000);
     const minimum = bodyText.match(DELIVERY_MIN);
     if (minimum) out.delivery_minimum = minimum[0];
