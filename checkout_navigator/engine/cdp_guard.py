@@ -953,7 +953,10 @@ JS_POPUP = r"""
         let found = null;  // the outermost: a drawer fixed inside a fixed backdrop wrapper counts as the wrapper
         for (let n = hit; n && n.nodeType === 1 && n !== n.ownerDocument.body; n = n.parentElement) {
             const s = view.getComputedStyle(n);
-            if (s.position === 'fixed' || (s.position === 'sticky' && (parseInt(s.zIndex, 10) || 0) >= 10)) found = n;
+            // A sticky box narrower than half the window is a sidebar in the page's flow (an order summary beside
+            // the checkout form), not something laid over the page.
+            const sidebar = s.position === 'sticky' && n.getBoundingClientRect().width < view.innerWidth / 2;
+            if (s.position === 'fixed' || (s.position === 'sticky' && !sidebar && (parseInt(s.zIndex, 10) || 0) >= 10)) found = n;
         }
         return found;
     };

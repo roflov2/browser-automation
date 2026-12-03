@@ -244,3 +244,21 @@ def test_a_large_block_named_close_is_not_a_close_control(tmp_path: Path) -> Non
     gallery = '<div class="close-up-gallery" style="width: 400px; height: 200px"><img alt="" width="400" height="200"></div>'
     dom = scan(HEADER + cross_sell_drawer(gallery), tmp_path)
     assert "Close" not in {c["label"] for c in dom.get("popup_controls") or []}
+
+
+# A checkout's order summary stuck beside the form as it scrolls, with a small collapse icon named "close".
+SUMMARY_SIDEBAR = (
+    '<div style="display: flex; gap: 20px"><form style="width: 60%"><h2>Contact Details</h2>'
+    + '<label>Address <input placeholder="Start typing your address"></label>' * 6
+    + '</form><aside style="position: sticky; top: 110px; width: 35%; height: 600px; z-index: 10; background: #fff">'
+    '<h3>PRODUCTS</h3><a href="/cart">Edit</a><p>Wireless Singing Fish QTY: 1 $39.99</p>'
+    '<span class="toggle-close" style="display: inline-block; width: 16px; height: 16px"></span>'
+    "<h3>SUMMARY</h3><p>Subtotal $39.99</p><p>Total $50.98</p></aside></div>"
+)
+
+
+@needs_chrome
+def test_an_order_summary_stuck_beside_the_form_is_not_a_popup(tmp_path: Path) -> None:
+    """The model was told to close the 'PRODUCTS Edit ...' overlay, and its 'Back' link left the checkout."""
+    dom = scan(HEADER + SUMMARY_SIDEBAR, tmp_path)
+    assert dom["overlay"] is False and "popup_controls" not in dom
