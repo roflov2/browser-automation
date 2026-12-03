@@ -1372,6 +1372,24 @@ JS_SCAN = (
         return '';
     };
     const inOpenPanel = el => !!el.closest('[role="dialog"], [aria-modal="true"]') || inPopup(el);
+    // A newsletter / loyalty sign-up band ('Join ... to enjoy treats and rewards [Enter your email address] [Go]'): an
+    // email field and its button in a small block, outside any form with a password or several fields, whose text says
+    // join / subscribe / newsletter / rewards / sign up. Not part of the checkout.
+    const SIGNUP_WORDS = /\b(?:join|subscribe|subscription|newsletter|rewards?|sign\s*up|loyalty|membership|offers\s+and\s+news|latest\s+news)\b/i;
+    const signupBlocks = new Map();
+    const signupBlock = el => {
+        if (!el.closest('form, section, div, footer, aside') || el.closest('[role="dialog"], [aria-modal="true"]')) return null;
+        for (let n = el.parentElement, i = 0; n && n !== document.body && i < 5; n = n.parentElement, i++) {
+            if (signupBlocks.has(n)) return signupBlocks.get(n);
+            const fields = n.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), select, textarea');
+            if (fields.length > 3 || n.querySelector('input[type="password"]')) return null;
+            const emails = Array.from(fields).filter(f => /email/i.test(`${f.type} ${f.name} ${f.id} ${f.getAttribute('placeholder') || ''} ${f.getAttribute('aria-label') || ''}`));
+            const text = clean(n.innerText || '');
+            if (emails.length && text.length <= 400 && SIGNUP_WORDS.test(text)) { signupBlocks.set(n, n); return n; }
+            if (text.length > 400) return null;
+        }
+        return null;
+    };
     const seen = [];
     for (const doc of docs) {
         for (const el of doc.querySelectorAll(sel)) {
@@ -1503,6 +1521,8 @@ JS_SCAN = (
                     control.options_sold_out = bad.some(o => o.reason === 'sold out');
                 }
             }
+            if (doc === document && !inOpenPanel(el) && (tag === 'input' || tag === 'button' || control.role === 'button'
+                || (tag === 'a' && !control.href)) && signupBlock(el)) control.newsletter = true;
             if (isChoice(el)) { control.choice = true; control.group = groupOf(el, doc); control.option = optionOf(el, doc); }
             if (isLookup(el)) control.lookup = true;
             const error = fieldError(el, doc);
@@ -1617,8 +1637,13 @@ JS_SCAN = (
         if (/(?:^|\/)(?:shopping[-_]?)?(?:cart|bag|basket|trolley)(?:\/|\.\w+)?$/i.test(path)) { out.cart_href = a.href; break; }
     }
     const bodyText = clean(document.body ? document.body.innerText : '').slice(0, 30000);
-    const minimum = bodyText.match(DELIVERY_MIN);
+    // A cart's delivery line that names its minimum another way ('Delivery to 2615 Available when you spend $8.50 or
+    // more'), and the bag's subtotal, so the form state can say how many of the item reach it.
+    const SPEND_MIN = /available\s+when\s+you\s+spend\s+\$\s?[\d,.]+(?:\s*\$\s?[\d,.]+)?\s+or\s+more/i;
+    const minimum = bodyText.match(DELIVERY_MIN) || bodyText.match(SPEND_MIN);
     if (minimum) out.delivery_minimum = minimum[0];
+    const subtotal = bodyText.match(/\bsub-?\s?total\b[^$\d]{0,40}\$\s?([\d,]+(?:\.\d{2})?)/i);
+    if (subtotal) out.subtotal = subtotal[1].replace(/,/g, '');
     const overlaySel = '[role="dialog"], [aria-modal="true"], [class*="popup" i], [class*="modal" i], '
         + '[class*="newsletter" i], [id*="klaviyo" i], [class*="cookie" i], [id*="cookie" i], [id*="consent" i], '
         + '[class*="consent" i], [class*="age-gate" i], [id*="onetrust" i]';

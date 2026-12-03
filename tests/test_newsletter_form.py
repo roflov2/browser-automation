@@ -1,0 +1,72 @@
+"""A newsletter / loyalty sign-up band is not part of the checkout.
+
+On a bag page, a 'Join ... to enjoy treats and rewards [Enter your email address] [Go]' band above the footer headed
+the element list. The model typed the email ('the form requires the email address to proceed to checkout'), pressed
+Go, and a 'Join / Sign in' panel opened; its required first name, last name and password then ended the run BLOCKED.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from browser_page import needs_chrome, on_page
+
+from checkout_navigator.engine.cdp_guard import Observation, SelfExplainedRefusal, scan_dom
+from checkout_navigator.engine.classifier import NextActionModel, _blocked_outcome, form_gaps
+from checkout_navigator.engine.dom_elements import dom_actions
+from checkout_navigator.engine.navigator import refuse_newsletter
+
+BAG = """<!doctype html><html><body><main><h1>Your bag</h1><p>Total (excluding delivery) AU$28.99</p>
+<a href="/checkout/login" class="btn checkout-btn">Checkout</a></main>
+<section class="loyalty-band"><p>Join our rewards club to enjoy treats and rewards every time you shop</p>
+<form><input type="email" required placeholder="Enter your email address" aria-label="Enter your email address">
+<button type="submit">Go</button></form></section>
+<footer><a href="/help">Help</a></footer></body></html>"""
+
+
+@needs_chrome
+def test_the_band_is_tagged_and_ranked_last(tmp_path: Path) -> None:
+    dom = on_page(BAG, tmp_path, scan_dom)
+    email = next(c for c in dom["controls"] if c.get("tag") == "input")
+    go = next(c for c in dom["controls"] if c.get("text") == "Go")
+    assert email.get("newsletter") and go.get("newsletter")
+    checkout = next(c for c in dom["controls"] if c.get("text") == "Checkout")
+    assert not checkout.get("newsletter")
+    descriptions = [a.description for a in dom_actions(dom)]
+    assert descriptions[0].startswith("'Checkout'")
+    assert any("newsletter sign-up" in d for d in descriptions)
+    assert not form_gaps(dom["controls"]).empty_required
+
+
+SIGNUP_EMAIL = {"tag": "input", "type": "email", "label": "Enter your email address", "newsletter": True,
+                "xpath": "/s/input"}  # fmt: skip
+GO = {"tag": "button", "text": "Go", "newsletter": True, "xpath": "/s/button"}
+
+
+@pytest.mark.parametrize(
+    ("instruction", "target"),
+    [("Click the 'Go' button", SimpleNamespace(description="'Go' button (newsletter sign-up)", method="click")),
+     ("Type %email% into the 'Enter your email address' field", None)],
+)  # fmt: skip
+def test_signing_up_is_refused(instruction: str, target: object) -> None:
+    observed = Observation(dom={"controls": [SIGNUP_EMAIL, GO]})
+    with pytest.raises(SelfExplainedRefusal, match="newsletter"):
+        refuse_newsletter(instruction, target, observed)
+
+
+def test_a_checkout_email_field_is_not_refused() -> None:
+    field = {"tag": "input", "type": "email", "label": "Email address", "xpath": "/f/input"}
+    refuse_newsletter("Type %email% into the 'Email address' field", None, Observation(dom={"controls": [field]}))
+
+
+def test_a_block_on_the_sign_up_panel_our_click_opened_is_only_stuck() -> None:
+    reason = ("Progression is blocked because essential fields ('dwfrm_profile_customer_firstname', "
+              "'dwfrm_profile_customer_lastname', 'dwfrm_profile_login_password') are required")  # fmt: skip
+    decision = NextActionModel(instruction=None, blocked_reason=reason, reason="sign-up fields")
+    history = ["step 8: Click the 'Go' button -> ok (a panel opened)"]
+    outcome = _blocked_outcome(decision, Observation(), {}, history)
+    assert outcome is not None and outcome.stuck and not outcome.blocked_reason
+    first = _blocked_outcome(NextActionModel(instruction=None, blocked_reason=reason, reason="x"), Observation(), {}, [])
+    assert first is not None and first.blocked_reason
