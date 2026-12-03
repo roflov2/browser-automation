@@ -82,6 +82,8 @@ CARDS = """<!doctype html><html><body>
     <a href="https://www.shop.example/products/dell-15" id="title">Dell 15</a><a href="https://www.shop.example/products/dell-15?ref=price">$799</a></div>
   <div class="tile"><span id="loose">Two links</span><a href="https://www.shop.example/a">A</a><a href="https://www.shop.example/b">B</a></div>
   <a href="https://www.shop.example/products/hp-14"><span id="inner">HP 14</span></a>
+  <div><p>By saving you agree to our <a href="https://www.shop.example/cookie-policy">cookie policy</a></p>
+    <button id="save"><span>Save</span></button></div>
 </body></html>"""
 
 
@@ -89,13 +91,14 @@ CARDS = """<!doctype html><html><body>
 def test_the_link_an_element_belongs_to(tmp_path: Path) -> None:
     async def check(page: Any) -> list[str]:
         out = []
-        for element in ("img", "inner", "title", "loose"):
+        for element in ("img", "inner", "title", "loose", "save"):
             href = await page.evaluate(f"{JS_LINK_HREF}({json.dumps(f'//*[@id={element!r}]')})")
             out.append(str(href).rsplit("/", 2)[-1] if href else "")
         return out
 
     # The tile's two links go to one page ('?ref=price' aside); the other tile's go to two, so none is chosen.
-    assert on_page(CARDS, tmp_path, check) == ["dell-15", "hp-14", "dell-15", ""]
+    # A button never borrows a neighbour's link (IKEA's postcode 'Save' beside its cookie policy).
+    assert on_page(CARDS, tmp_path, check) == ["dell-15", "hp-14", "dell-15", "", ""]
 
 
 def test_which_links_are_opened_directly() -> None:

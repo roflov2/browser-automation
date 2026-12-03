@@ -706,6 +706,9 @@ JS_LINK_HREF = r"""(xpath => {
     if (!el || el.nodeType !== 1) return '';
     const own = el.closest('a[href]');
     if (own) return own.href;
+    // A button is not a link: IKEA's postcode 'Save' sits beside the dialog's only link, its cookie policy, and the
+    // run was sent there twice. Only a card's title or picture borrows the card's link.
+    if (el.closest('button, [role="button"], input[type="submit"], input[type="button"]')) return '';
     for (let box = el, i = 0; box && box !== document.body && i < 4; box = box.parentElement, i++) {
         const links = Array.from(box.querySelectorAll('a[href]')).filter(a => /^https?:/.test(a.href));
         const pages = new Set(links.map(a => a.origin + a.pathname));  // '?ref=price' is the same page
