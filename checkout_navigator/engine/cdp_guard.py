@@ -1143,7 +1143,10 @@ JS_SCAN = (
         if (!/^(INPUT|SELECT|TEXTAREA)$/.test(tag) && el.getAttribute('role') !== 'combobox') return '';
         if (/^(submit|button|hidden|image|reset)$/i.test(el.getAttribute('type') || '')) return '';
         let invalid = el.getAttribute('aria-invalid') === 'true';
-        try { invalid = invalid || el.matches(':user-invalid'); } catch (e) {}
+        // The browser's own check only where the page uses it: a form marked novalidate checks fields in its own
+        // code, and Anaconda's empty pattern="" made every typed name ':user-invalid' while the form held it valid.
+        const native = !(el.form && el.form.noValidate);
+        try { invalid = invalid || (native && el.matches(':user-invalid')); } catch (e) {}
         const own = clean(labelOf(el, doc)).toLowerCase();
         const ok = t => t && t.toLowerCase() !== own && !own.startsWith(t.toLowerCase());
         const byIds = attr => (el.getAttribute(attr) || '').split(/\s+/).filter(Boolean).map(id => doc.getElementById(id));
