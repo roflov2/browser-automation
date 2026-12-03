@@ -476,3 +476,16 @@ def test_size_items_with_only_a_pointer_cursor_are_listed(tmp_path: Path) -> Non
     """'Please select a size' with sizes drawn as <li class="size-item">: the model hopped products for 15 steps."""
     dom = on_page(SIZE_ITEMS, tmp_path, scan_dom)
     assert {"4", "6"} <= {c["text"] for c in dom["controls"]}
+
+
+ADD_TILE = """<!doctype html><html><body><main><h2>2. Delivery options</h2><a href="#">Ship to address</a>
+<div class="selectable-box-content border"><div data-test="add-new-address" class="box-container add-new-address"
+style="cursor: pointer; width: 270px; height: 210px"><div class="text header">+ ADD NEW ADDRESS</div></div></div>
+<button disabled>Save and continue</button></main></body></html>"""
+
+
+@needs_chrome
+def test_an_add_new_address_tile_is_listed(tmp_path: Path) -> None:
+    """A checkout's delivery step showed no address form until its '+ ADD NEW ADDRESS' tile (a div) was clicked."""
+    dom = on_page(ADD_TILE, tmp_path, scan_dom)
+    assert "+ ADD NEW ADDRESS" in [c["text"] for c in dom["controls"]]
