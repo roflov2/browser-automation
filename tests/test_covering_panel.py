@@ -73,10 +73,17 @@ def test_another_popup_is_closed_with_its_close_button() -> None:
 
 
 def test_a_popup_whose_buttons_are_not_listed() -> None:
-    observed = Observation(actions=[action(0, "Shop now link")], blocked={0: "covered by 'Sign up'"})
+    observed = Observation(actions=[action(0, "Shop now link"), action(1, "Women link")],
+                           blocked={0: "covered by 'Sign up'", 1: "covered by 'Sign up'"})  # fmt: skip
     assert panel_line(observed) == (
         "A popup covers the page ('Sign up'); its buttons aren't in the list: scroll, or look for its close button."
     )
+
+
+def test_a_short_sticky_link_over_one_element_is_not_a_popup() -> None:
+    """A fixed 'Back' link over an order summary's 'Edit': the model pressed Back to the cart three times."""
+    observed = Observation(actions=[action(0, "Edit link"), action(1, "Back link")], blocked={0: "covered by 'Back'"})
+    assert panel_line(observed) == ""
 
 
 def test_no_line_when_nothing_is_covered() -> None:

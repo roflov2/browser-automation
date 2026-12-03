@@ -80,3 +80,33 @@ def test_a_dialog_still_wins() -> None:
     before = Observation(dom=scan(CARD_LINK), url=URL)
     after = scan(CARD_LINK, dialogs=1, overlay=True)
     assert _outcome_note(True, before, after, URL, card_click()) == "ok (opened a dialog; same page)"
+
+
+def test_a_step_inside_an_unreadable_frame_is_not_called_no_effect(monkeypatch: Any) -> None:
+    """A checkout form in another site's frame took every field; each step read 'no visible effect', and the run
+    scrolled to recover and was told 14 actions changed nothing."""
+    import asyncio  # noqa: PLC0415
+
+    from checkout_navigator.engine import navigator  # noqa: PLC0415
+
+    dom = scan({"tag": "a", "text": "Shop", "xpath": "/html[1]/body[1]/a[1]"}, opaque_frame=True)
+    before = Observation(dom=dom, url=URL)
+
+    class Page:
+        async def url(self) -> str:
+            return URL
+
+    async def same(_page: Any) -> dict[str, Any]:
+        return dom
+
+    monkeypatch.setattr(navigator, "scan_dom", same)
+    decision = NextAction(instruction="Type %first_name% into the 'First Name' field", reason="r")
+    framed = {"acted_selector": "xpath=/html[1]/body[1]/div[1]/iframe[1]/html[1]/body[1]/form[1]/input[1]"}
+    note = asyncio.run(navigator._step_note(Page(), True, before, decision, framed))
+    assert note == navigator.IN_FRAME_NOTE
+    plain = {"acted_selector": "xpath=/html[1]/body[1]/form[1]/input[1]"}
+    assert asyncio.run(navigator._step_note(Page(), True, before, decision, plain)) == navigator.NO_VISIBLE_EFFECT
+    history = [f"step 4: Type %first_name% into the 'First Name' field -> {note}"]
+    stagnation = navigator.Stagnation()
+    assert not asyncio.run(navigator._recover(Page(), 5, URL, stagnation, {}, history, before))
+    assert len(history) == 1

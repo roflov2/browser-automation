@@ -137,3 +137,10 @@ def test_the_loop_refuses_the_third_press_naming_the_errors() -> None:
         "don't press it again. The form is not finished: field errors: 'Postcode' — \"Enter a valid postcode\". Fix "
         "those first"
     ]
+
+
+def test_a_chat_box_is_not_a_required_form_field() -> None:
+    from checkout_navigator.engine.classifier import form_blockers  # noqa: PLC0415
+
+    chat = {"tag": "input", "type": "text", "label": "Ask me a question", "required": True, "value": ""}
+    assert form_blockers({"controls": [chat]}) == []

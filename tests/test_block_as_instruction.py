@@ -1,0 +1,124 @@
+"""A block written into `instruction` ends the run; creating an account is never an action."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from test_decision_call import NoStagehand, fake_llm, observation
+
+from checkout_navigator.engine.cdp_guard import SelfExplainedRefusal
+from checkout_navigator.engine.classifier import BLOCK_AS_INSTRUCTION, CREATE_ACCOUNT, determine_next_step
+from checkout_navigator.engine.navigator import refuse_account_creation
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    ["report_blocked", "Report blocked: the flow requires an account", "Report as blocked: sign-in gate", "STOP",
+     "STOP - the page cannot be advanced", "No permitted action exists on this page — stop the flow here.",
+     "Blocked — cannot advance to the Payment step.",
+     "Report the sign-in gate as a blocker — no guest checkout option is offered.",
+     "No further action is possible on this page. STOP and report a blocker"],
+)  # fmt: skip
+def test_block_reports_are_recognised(instruction: str) -> None:
+    assert BLOCK_AS_INSTRUCTION.search(instruction)
+
+
+@pytest.mark.parametrize(
+    "instruction", ["Click 'Stop & Shop deals'", "Click the 'Continue' button", "Type %email% into 'Email'"]
+)
+def test_actions_are_not(instruction: str) -> None:
+    assert not BLOCK_AS_INSTRUCTION.search(instruction)
+
+
+def _decide(instruction: str, reason: str) -> object:
+    llm, _ = fake_llm([json.dumps({"target_index": None, "instruction": instruction, "reason": reason})])
+    return asyncio.run(determine_next_step(NoStagehand(), observation(), [], {"llm": llm}))
+
+
+def test_a_sign_in_gate_written_as_an_instruction_ends_the_run_blocked() -> None:
+    decision = _decide("Report blocked: this is an account gate with no guest checkout path", "sign-in required")
+    assert decision.blocked_reason and decision.instruction is None and not decision.stuck
+
+
+def test_giving_up_without_a_real_block_is_stuck() -> None:
+    decision = _decide("STOP - the page cannot be advanced", "nothing changes on this page")
+    assert decision.stuck and decision.blocked_reason is None
+
+
+@pytest.mark.parametrize(
+    "label", ["Create an account", "Proceed to create an account", "Sign up", "Register", "Join now"]
+)
+def test_account_creation_is_refused(label: str) -> None:
+    assert CREATE_ACCOUNT.search(label)
+    with pytest.raises(SelfExplainedRefusal, match="never create an account"):
+        refuse_account_creation(f"Click the '{label}' button", None)
+
+
+def test_guest_checkout_is_not() -> None:
+    refuse_account_creation("Click 'Continue as guest'", None)
+    refuse_account_creation("Click 'Checkout'", None)
+
+
+def test_closing_a_sign_up_popup_is_not_signing_up() -> None:
+    refuse_account_creation("Click the 'Close' button in the 'Sign up to get first dibs, extra savings' popup", None)
+    refuse_account_creation("Click 'No thanks' on the 'Join now' banner", None)
+    with pytest.raises(SelfExplainedRefusal):
+        refuse_account_creation("Click 'Sign up' in the popup, then 'Close'", None)
+
+
+def _sign_in_page(*extra: dict[str, object]) -> object:
+    from stagehand._generated.models import Action  # noqa: PLC0415
+
+    from checkout_navigator.engine.cdp_guard import Observation  # noqa: PLC0415
+
+    field = Action(selector="xpath=//input[1]", description="'Enter mobile number or email' text field (empty)",
+                   method="fill", arguments=[])  # fmt: skip
+    button = Action(selector="xpath=//button[1]", description="'Continue' button", method="click", arguments=[])
+    controls = [{"tag": "input", "type": "email", "label": "Enter mobile number or email"}, *extra]
+    return Observation(actions=[field, button], dom={"controls": controls})
+
+
+def _decide_on(observed: object, blocked_reason: str) -> object:
+    reply = {"target_index": None, "instruction": None, "blocked_reason": blocked_reason, "reason": "sign-in page"}
+    llm, _ = fake_llm([json.dumps(reply)])
+    return asyncio.run(determine_next_step(NoStagehand(), observed, [], {"llm": llm}))
+
+
+def test_an_email_only_sign_in_is_signed_in_not_blocked() -> None:
+    decision = _decide_on(_sign_in_page(), "Sign in or create account page with no guest checkout")
+    assert decision.instruction == "Type %email% into the 'Enter mobile number or email' field"
+    assert decision.blocked_reason is None and decision.target is not None
+
+
+def test_a_password_field_keeps_it_blocked() -> None:
+    password = {"tag": "input", "type": "password", "label": "Password"}
+    decision = _decide_on(_sign_in_page(password), "Sign in required: password")
+    assert decision.blocked_reason and decision.instruction is None
+
+
+def test_a_captcha_is_still_a_block() -> None:
+    decision = _decide_on(_sign_in_page(), "CAPTCHA: verify you are human")
+    assert decision.blocked_reason and decision.instruction is None
+
+
+def test_the_reason_inside_an_instruction_is_not_what_is_clicked() -> None:
+    """Best & Less: a size click explained with 'did not register as selected' was refused as registering."""
+    refuse_account_creation(
+        "Click the available size option '13-3' in the 'Select size' group, since '5-8' and '2-5' did not register "
+        "as selected.", None,
+    )  # fmt: skip
+
+
+def test_a_quoted_or_targeted_sign_up_is_still_refused() -> None:
+    from stagehand._generated.models import Action  # noqa: PLC0415
+
+    with pytest.raises(SelfExplainedRefusal):
+        refuse_account_creation("Click the 'Register' button to continue", None)
+    with pytest.raises(SelfExplainedRefusal):
+        refuse_account_creation("Click sign up now", None)
+    target = Action(selector="xpath=/b", description="'Create an account' button for 'Checkout'", method="click",
+                    arguments=[])  # fmt: skip
+    with pytest.raises(SelfExplainedRefusal):
+        refuse_account_creation("Click the button to continue", target)

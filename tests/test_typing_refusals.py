@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -104,3 +105,67 @@ def test_the_scan_marks_an_address_finder(tmp_path: Path) -> None:
     assert lookups == ["Email address", "Address"]
     found = address_lookup(dom)
     assert found is not None and found["label"] == "Address"
+
+
+def test_a_postcode_is_typed_once_the_lookup_holds_an_address_and_gave_no_suggestion() -> None:
+    lookup = {"tag": "input", "label": "Address", "role": "combobox"}
+    filled = {**lookup, "value": "1 Jeffcott Place, Latham ACT 2615"}
+    assert address_part_refusal("Type %postcode% into the 'Postcode' field", None, {"controls": [lookup]})
+    assert address_part_refusal("Type %postcode% into the 'Postcode' field", None, {"controls": [filled]}) is None
+
+
+def test_a_phone_field_that_shows_a_country_code_gets_the_national_number() -> None:
+    """The field held '+61'; '0491 570 156' typed after it was rejected."""
+    from checkout_navigator.engine.navigator import phone_for_field  # noqa: PLC0415
+
+    assert phone_for_field("0491 570 156", "+61") == "491570156"
+    assert phone_for_field("0491 570 156", "+61 ") == "491570156"
+    assert phone_for_field("0491 570 156", "") == "0491570156"  # a '10 numbers only' check
+    assert phone_for_field("0491 570 156", "0400 000 000") == "0491570156"
+    assert phone_for_field("+61 491 570 156", "+61") == "+61491570156"
+
+
+def test_the_phone_is_typed_without_spaces_even_with_no_observed_target() -> None:
+    """A step with no target typed the spaced persona number; the field said '10 numbers only starting with 0'."""
+    import asyncio  # noqa: PLC0415
+
+    from checkout_navigator.engine.navigator import _fit_phone  # noqa: PLC0415
+
+    variables = {"phone": "0491 570 156"}
+    asyncio.run(_fit_phone(None, None, variables))
+    assert variables["phone"] == "0491570156"
+
+
+PREFIXED_MOBILE = """<!doctype html><html><body><form><div class="phone"><span class="code">+61</span>
+<div><input id="m" type="tel" placeholder="Mobile:" maxlength="13"></div></div>
+<div class="phone2" style="display: flex; flex-direction: row-reverse"><div><input id="m2" type="tel"></div>
+<span class="code">+61</span></div>
+<div class="phone3"><div><input id="m3" type="tel" placeholder="Mobile:"></div>
+<span>e.g. +61 412XXXXXX <br> NOTE: Changing this number also updates your address.</span></div>
+<label>Postcode <input id="p"></label></form></body></html>"""
+
+
+@needs_chrome
+def test_a_country_code_drawn_beside_the_field_is_read(tmp_path: Path) -> None:
+    """A mobile field after a '+61' box failed its pattern on '0491570156': the box's code was not seen."""
+    from checkout_navigator.engine.navigator import JS_FIELD_VALUE  # noqa: PLC0415
+
+    def read(xpath: str) -> Any:
+        return lambda page: page.evaluate(f"{JS_FIELD_VALUE}({json.dumps(xpath)})")
+
+    assert on_page(PREFIXED_MOBILE, tmp_path, read("//input[@id='m']"))["prefix"] == "+61"
+    (tmp_path / "m2").mkdir()
+    assert on_page(PREFIXED_MOBILE, tmp_path / "m2", read("//input[@id='m2']"))["prefix"] == "+61"  # box after it
+    (tmp_path / "m3").mkdir()
+    assert on_page(PREFIXED_MOBILE, tmp_path / "m3", read("//input[@id='m3']"))["prefix"] == "+61"  # example hint
+    (tmp_path / "p").mkdir()
+    assert on_page(PREFIXED_MOBILE, tmp_path / "p", read("//input[@id='p']"))["prefix"] == ""
+
+
+def test_a_number_already_typed_does_not_hide_the_country_code() -> None:
+    from checkout_navigator.engine.navigator import phone_context, phone_for_field  # noqa: PLC0415
+
+    retyped = phone_context({"value": "491570156", "prefix": "+61"})
+    assert phone_for_field("0491 570 156", retyped) == "491570156"
+    assert phone_for_field("0491 570 156", phone_context({"value": "+61 ", "prefix": ""})) == "491570156"
+    assert phone_for_field("0491 570 156", phone_context({"value": "0491570156", "prefix": ""})) == "0491570156"

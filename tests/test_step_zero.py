@@ -1,4 +1,4 @@
-"""Fix 3: Step 0 trusts the DOM scan about overlays and, with Azure, classifies from the screenshot alone."""
+"""Step 0 trusts the DOM scan about overlays and stores, and classifies from the screenshot and the scan's counts."""
 
 from __future__ import annotations
 
@@ -59,8 +59,10 @@ class NoStagehand:
         raise AssertionError("extract must not run when an AzureLLM is available")
 
 
-def answer(overlay: bool, kind: SiteArchetype = SiteArchetype.CATALOG_RETAIL) -> LandingPageClassification:
-    return LandingPageClassification(archetype=kind, has_blocking_overlay=overlay, reasoning="product grid")
+def answer(
+    overlay: bool, kind: SiteArchetype = SiteArchetype.CATALOG_RETAIL, reasoning: str = "a product grid with prices"
+) -> LandingPageClassification:
+    return LandingPageClassification(archetype=kind, has_blocking_overlay=overlay, reasoning=reasoning)
 
 
 @pytest.fixture
@@ -77,11 +79,12 @@ def dismissals(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 def test_classifies_from_the_screenshot_alone(dismissals: list[str]) -> None:
     page, llm = FakePage(PLAIN), FakeLLM(answer(False))
-    entry = asyncio.run(classify_landing(NoStagehand(), page, "https://shop.example", llm=llm, system="sys"))
+    entry = asyncio.run(classify_landing(NoStagehand(), page, "https://shop.example", llm=llm))
     assert entry.archetype == SiteArchetype.CATALOG_RETAIL
     [(system, user, model, name)] = llm.requests
-    assert (system, model, name) == ("sys", LandingPageClassification, "landing_page")
+    assert (system, model, name) == (archetype.CLASSIFY_SYSTEM, LandingPageClassification, "landing_page")
     assert "URL: https://shop.example" in user[0]["text"]
+    assert "headings: Deals" in user[0]["text"]  # the scan's counts go with the screenshot
     assert user[1]["image_url"]["detail"] == "low"
     assert user[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
     assert page.shots == 1 and dismissals == []
@@ -126,3 +129,35 @@ def test_without_an_llm_stagehand_extract_is_used(dismissals: list[str]) -> None
     entry = asyncio.run(classify_landing(Stagehand(), FakePage(PLAIN), "https://shop.example"))
     assert entry.archetype == SiteArchetype.CATALOG_RETAIL
     assert seen[0]["screenshot"] is True
+
+
+PRODUCT = {"tag": "a", "text": "Cotton socks 3 pack $12", "card": "Cotton socks 3 pack $12"}
+STORE: dict[str, Any] = {
+    **PLAIN,
+    "controls": [*({**PRODUCT, "xpath": f"/a[{i}]"} for i in range(8)), {"tag": "a", "text": "Cart (0)"}],
+}
+
+
+def test_a_page_that_shows_a_store_overrides_another_archetype(dismissals: list[str]) -> None:
+    llm = FakeLLM(answer(False, SiteArchetype.DATE_BOOKING, "a calendar for booking dates"))
+    entry = asyncio.run(classify_landing(NoStagehand(), FakePage(STORE), "https://shop.example", llm=llm))
+    assert entry.archetype == SiteArchetype.CATALOG_RETAIL and entry.source == "page_check"
+
+
+def test_without_store_evidence_the_model_decides(dismissals: list[str]) -> None:
+    llm = FakeLLM(answer(False, SiteArchetype.DATE_BOOKING, "a flight search with travel dates"))
+    entry = asyncio.run(classify_landing(NoStagehand(), FakePage(PLAIN), "https://fly.example", llm=llm))
+    assert entry.archetype == SiteArchetype.DATE_BOOKING and entry.source == "model"
+
+
+@pytest.mark.parametrize("reasoning", ["...", "Я не могу классифицировать эту страницу", ""])
+def test_an_unusable_answer_is_a_failed_call(dismissals: list[str], reasoning: str) -> None:
+    llm = FakeLLM(answer(False, SiteArchetype.SUBSCRIPTION_OR_GATED, reasoning))
+    entry = asyncio.run(classify_landing(NoStagehand(), FakePage(PLAIN), "https://shop.example", llm=llm))
+    assert entry.archetype is None and entry.source == "failed"
+
+
+def test_a_failed_call_on_a_store_page_is_catalog_retail(dismissals: list[str]) -> None:
+    llm = FakeLLM()  # no answer: the call raises
+    entry = asyncio.run(classify_landing(NoStagehand(), FakePage(STORE), "https://shop.example", llm=llm))
+    assert entry.archetype == SiteArchetype.CATALOG_RETAIL and entry.source == "page_check"
