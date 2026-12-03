@@ -133,3 +133,23 @@ def test_a_close_click_on_an_empty_bag_drawer_goes_ahead() -> None:
     decision = NextAction(instruction="Click the 'Close' button")
     observed = Observation(dom=popup("Your Bag is empty", "Close", "View bag"))
     refuse_closing_cart_panel(decision.instruction or "", decision.target, observed)
+
+
+def test_a_bag_emptied_on_purpose_asks_for_a_different_product(monkeypatch: Any) -> None:
+    """The run removed an item that could not be delivered; going back to it re-added the same item."""
+    page = Page("https://shop.example/bag")
+
+    async def fake_scan(_page: Any) -> dict[str, Any]:
+        return popup("Your Bag is empty", "Close")
+
+    async def arrived(*_args: Any) -> None:
+        return None
+
+    monkeypatch.setattr(navigator, "scan_dom", fake_scan)
+    monkeypatch.setattr(navigator, "_arrive", arrived)
+    context = NavigatorConfig().context()
+    context["stages"] = StageTracker(product_url="https://shop.example/p/towel")
+    history = ["step 8: Click the 'REMOVE' button for the towel, it cannot be delivered -> ok"]
+    went = asyncio.run(navigator._back_to_product(page, 9, context, AddressFollowUp(), history))
+    assert not went and page.visited == []
+    assert "DIFFERENT product" in history[-1] and "https://shop.example/p/towel" in history[-1]
