@@ -29,6 +29,12 @@ FORWARD = re.compile(
     r"|\bsubmit\b|\bsearch\b|\bselect\b|\bchoose\b|\bshop\s+now\b",
     re.IGNORECASE,
 )
+# A header cart that says it holds something ('1 items currently in your cart', 'Bag (2)'): the way on once an item is
+# added, ranked as a forward button whatever region it sits in.
+FULL_CART = re.compile(
+    r"\b[1-9]\d*\s+items?\b.*\b(?:cart|bag|basket|trolley)\b|\b(?:cart|bag|basket|trolley)\b\W{0,3}\(?\s*[1-9]\d*\s*\)?\s*$",
+    re.IGNORECASE,
+)
 DISMISS = re.compile(r"accept|agree|allow|got\s+it|\bok\b|close|dismiss|no\s+thanks|not\s+now|maybe\s+later|reject",
                      re.IGNORECASE)  # fmt: skip
 PRICE = re.compile(r"\$\s?\d")
@@ -168,6 +174,8 @@ def _score(control: dict[str, Any]) -> int:
     if in_open_dialog(control):
         # The open dialog comes first: its accept / close / checkout button, or its fields, before the page under it.
         score = max(score, 95) if FORWARD.search(name) or DISMISS.search(name) else score + 20
+    if FULL_CART.search(name):
+        return max(score, 85) + (3 if control.get("in_view") else 0)
     region_penalty = {"nav": 30, "footer": 60}.get(str(control.get("region") or ""), 0)
     return score - region_penalty + (3 if control.get("in_view") else 0) - (5 if control.get("in_carousel") else 0)
 
