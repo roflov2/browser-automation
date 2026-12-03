@@ -35,7 +35,13 @@ JS_CODE_PROMPT = r"""(() => {
     const name = el => [el.getAttribute('autocomplete'), el.getAttribute('name'), el.id, el.getAttribute('aria-label'),
                         el.getAttribute('placeholder')].join(' ');
     if (fields.some(el => /cc-number|card.?number|cardnumber/i.test(name(el)))) return '';
-    const otp = fields.find(el => /one-time-code/i.test(el.getAttribute('autocomplete') || ''));
+    // A field named for the code itself ('Enter passcode', name="passcode", 'Verification code') is one, whatever the
+    // page says around it: a 'Sign in with passcode' step was handed to the model, which cannot read the email.
+    const CODE_FIELD = /pass\s*code|one[\s-]?time[\s-]?(?:code|password|pin)|verification[\s_-]?code|\botp\b/i;
+    const label = el => { const l = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
+        return `${name(el)} ${l ? l.innerText : ''} ${el.closest('label') ? el.closest('label').innerText : ''}`; };
+    const otp = fields.find(el => /one-time-code/i.test(el.getAttribute('autocomplete') || ''))
+        || fields.find(el => (el.getAttribute('type') || '').toLowerCase() !== 'password' && CODE_FIELD.test(label(el)));
     // A login form that only offers a one-time passcode as another way in ('LOGIN WITH ONE TIME PASSCODE', BCF) has a
     // password field and no code was sent: not a prompt.
     if (!otp && fields.some(el => (el.getAttribute('type') || '').toLowerCase() === 'password')) return '';

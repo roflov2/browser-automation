@@ -457,6 +457,29 @@ def refuse_bad_typing(instruction: str, target: Any, observed: Observation | Non
         raise SelfExplainedRefusal(message)
 
 
+EXAMPLE_TEXT = re.compile(r"^\s*(?:e\.?\s?g\b\.?|for\s+example\b|example:)", re.IGNORECASE)
+
+
+def refuse_placeholder_value(instruction: str, target: Any, observed: Observation | None) -> None:
+    """Typing a field's own example text ('E.g. Flyer for summer sale') as its value is refused: it is a hint, not an
+    answer (it was typed into a design brief, and a placeholder business description was copied as one)."""
+    if not TYPE_VERB.search(instruction) or (typed := typed_text(instruction)) is None or PLACEHOLDER.search(typed):
+        return
+    said = " ".join(typed.lower().split())
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    own = OWN_NAME.match(target_text)
+    hints = {" ".join(part.lower().split()) for c in (observed.controls if observed is not None else [])
+             if isinstance(c, dict) and c.get("tag") in ("input", "textarea")
+             for part in str(c.get("label") or "").split(" | ") if part.strip()}  # fmt: skip
+    if own:
+        hints.add(" ".join(own.group("name").lower().split()))
+    if EXAMPLE_TEXT.search(typed) or said in hints:
+        raise SelfExplainedRefusal(
+            f"'{typed[:60]}' is the field's own example text, not a value: type a short real answer in quotes, or "
+            "leave an optional field empty"
+        )
+
+
 # A field for a shopper detail the persona holds, and a literal that reads as one: the model typed '0491570101' (made
 # up) into Bunnings' 'Mobile number' after the placeholder was cut off.
 DETAIL_FIELDS = (
@@ -707,6 +730,7 @@ async def do_step(
         raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
     refuse_bad_typing(instruction, decision.target, observed, bool(context.get("address_manual")))
     refuse_made_up_detail(instruction, decision.target, persona)
+    refuse_placeholder_value(instruction, decision.target, observed)
     instruction = canonical_placeholders(instruction, persona)  # %EMAIL% -> %email%: Stagehand matches exact case
     variables = persona_variables(instruction, persona)
     action = decision.target
@@ -1509,6 +1533,41 @@ async def _back_to_product(
     return True
 
 
+RETRY_WORDING = re.compile(
+    r"refresh\s+(?:the\s+page\s+)?to\s+try\s+again|please\s+(?:refresh|retry|try\s+again)"
+    r"|went\s+wrong,?\s+please\s+(?:retry|try\s+again)",
+    re.IGNORECASE,
+)
+RELOADED = (
+    "the page said '{said}': reloaded it once. Choose the product's options again (size, colour) and try the same "
+    "button once more before anything else"
+)
+
+
+def retry_message(dom: dict[str, Any]) -> str:
+    """The page's own request to refresh or retry (the scan's `retry_message`, or a page message), '' if none."""
+    for text in (str(dom.get("retry_message") or ""), *(str(e) for e in dom.get("page_errors") or [])):
+        if RETRY_WORDING.search(text):
+            return " ".join(text.split())
+    return ""
+
+
+async def _reload_on_retry(
+    page: Any, step: int, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> bool:
+    """On a retail order, a page that asks to refresh or retry is reloaded once (per page) before anything else.
+    True if it was (this step's action)."""
+    if context.get("archetype") not in RETAIL_ARCHETYPES:
+        return False
+    if not (said := retry_message(await scan_dom(page))) or not follow.allow("reload_retry", url := await _url(page)):
+        return False
+    log.info("Step %d: the page asks to retry (%r); reloading it once", step + 1, said[:80])
+    await page.goto(url)
+    await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
+    history.append(f"step {step}: {RELOADED.format(said=said[:80])}")
+    return True
+
+
 TO_CART_AFTER_ADD = (
     "the page says the item is in the bag ('{said}') and shows no way to it: opened the cart page ({href}). Go on to "
     "checkout from there; do not add the item again"
@@ -1564,6 +1623,18 @@ async def _back_to_checkout(
     return True
 
 
+async def _page_move(
+    page: Any, step: int, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> bool:
+    """The first of these that applies, as this step's action: back to the product after an add that did not take, to
+    the cart once the item is in and no way to it is shown, a reload when the page asks for a retry, back to the
+    checkout after an aside page."""
+    for move in (_back_to_product, _to_cart_after_add, _reload_on_retry, _back_to_checkout):
+        if await move(page, step, context, follow, history):
+            return True
+    return False
+
+
 async def _before_decision(
     stagehand: Any,
     page: Any,
@@ -1597,11 +1668,7 @@ async def _before_decision(
         except BrowserGone as gone:
             return False, browser_closed(step, gone, url, history, entry)
     try:
-        if await _back_to_product(page, step, context, follow, history):
-            return True, None
-        if await _to_cart_after_add(page, step, context, follow, history):
-            return True, None
-        if await _back_to_checkout(page, step, context, follow, history):
+        if await _page_move(page, step, context, follow, history):
             return True, None
     except LoginWallBlocked as blocked:
         return False, _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)

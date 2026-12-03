@@ -1682,6 +1682,10 @@ JS_SCAN = (
     // A cart's delivery line that names its minimum another way ('Delivery to 2615 Available when you spend $8.50 or
     // more'), and the bag's subtotal, so the form state can say how many of the item reach it.
     const SPEND_MIN = /available\s+when\s+you\s+spend\s+\$\s?[\d,.]+(?:\s*\$\s?[\d,.]+)?\s+or\s+more/i;
+    // A page that asks to be refreshed or retried ('Unable to check stock. Refresh to try again.').
+    const RETRY = /[^.!?]{0,60}\b(?:refresh\s+(?:the\s+page\s+)?to\s+try\s+again|please\s+(?:refresh|retry|try\s+again)|went\s+wrong,?\s+please\s+(?:retry|try\s+again))\b[^.!?]{0,20}[.!?]?/i;
+    const retry = bodyText.match(RETRY);
+    if (retry) out.retry_message = retry[0].trim().slice(0, 120);
     const minimum = bodyText.match(DELIVERY_MIN) || bodyText.match(SPEND_MIN);
     if (minimum) out.delivery_minimum = minimum[0];
     const subtotal = bodyText.match(/\bsub-?\s?total\b[^$\d]{0,40}\$\s?([\d,]+(?:\.\d{2})?)/i);
