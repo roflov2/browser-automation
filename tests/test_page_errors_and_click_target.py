@@ -153,3 +153,24 @@ def test_cdp_act_clicks_the_button_and_the_brake_sees_it(tmp_path: Path) -> None
     outcome = on_page(REVIEW_CART, tmp_path, check)
     assert stagehand.acted == [f"xpath={SUMMARY_BUTTON}"]
     assert outcome.selector == f"xpath={SUMMARY_BUTTON}"
+
+
+# Anaconda's guest form: novalidate (its own code checks the fields) and every input carries an empty pattern="",
+# so the browser calls any typed text a mismatch.
+OWN_CHECKS = """<!doctype html><html><body><form {attrs}>
+<label for="f">First Name</label><input id="f" type="text" pattern="">
+<label for="l">Last Name</label><input id="l" type="text" pattern=""></form></body></html>"""
+
+
+@needs_chrome
+@pytest.mark.parametrize(("attrs", "error"), [("novalidate", None), ("", "invalid")])
+def test_the_browsers_own_check_counts_only_where_the_form_uses_it(tmp_path: Path, attrs: str, error: str) -> None:
+    async def check(page: Any) -> Any:
+        await page.click(100, 100)
+        await page.evaluate("document.getElementById('f').focus()")
+        await page.type("Alex", delay=10)
+        await page.key_press("Tab")
+        dom = await scan_dom(page)
+        return next(c.get("error") or None for c in dom["controls"] if c.get("label") == "First Name")
+
+    assert on_page(OWN_CHECKS.format(attrs=attrs), tmp_path, check) == error
