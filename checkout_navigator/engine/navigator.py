@@ -513,10 +513,11 @@ async def do_step(
     refuse_closing_cart_panel(instruction, decision.target, observed)
     refuse_account_creation(instruction, decision.target)
     dom = observed.dom if observed is not None else {}
-    if collect := collection_refusal(instruction, decision.target, dom, context.get("archetype")):
-        raise SelfExplainedRefusal(collect)
-    if keep := removal_refusal(instruction, decision.target, dom, context.get("archetype")):
-        raise SelfExplainedRefusal(keep)
+    archetype = context.get("archetype")
+    if refusal := collection_refusal(instruction, decision.target, dom, archetype) or removal_refusal(
+        instruction, decision.target, dom, archetype
+    ):
+        raise SelfExplainedRefusal(refusal)
     persona: dict[str, str] = context.get("persona") or {}
     if unknown := unknown_placeholders(instruction, persona):
         # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
