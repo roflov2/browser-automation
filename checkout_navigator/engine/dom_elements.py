@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from stagehand._generated.models import Action
 
@@ -206,6 +207,22 @@ def cart_fallback_href(dom: dict[str, Any]) -> str | None:
     if any(is_cart_way(c) and usable(c) for c in controls):
         return None
     return str(dom["cart_href"])
+
+
+CART_PATH = re.compile(r"(?:^|/)(?:shopping[-_]?)?(?:cart|bag|basket|trolley)(?:/|\.\w+)?$", re.IGNORECASE)
+CHECKOUT_NAME = re.compile(r"check\s*-?\s*out", re.IGNORECASE)
+
+
+def checkout_fallback_href(dom: dict[str, Any], url: str) -> str | None:
+    """On the cart page, when it lists no usable checkout control but links to its checkout (a link kept hidden, the
+    scan's `checkout_href`), that address. None anywhere else."""
+    href = str(dom.get("checkout_href") or "")
+    if not href or href == url or not CART_PATH.search(urlparse(url).path):
+        return None
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    if any(CHECKOUT_NAME.search(_name(c)) and usable(c) and not c.get("disabled") for c in controls):
+        return None
+    return href
 
 
 def _base_score(control: dict[str, Any], name: str, kind: str) -> int:
