@@ -102,7 +102,12 @@ from checkout_navigator.engine.classifier import (
     unknown_placeholders,
 )
 from checkout_navigator.engine.dom_elements import _name as scanned_name
-from checkout_navigator.engine.dom_elements import added_to_cart, cart_fallback_href, in_open_dialog
+from checkout_navigator.engine.dom_elements import (
+    added_to_cart,
+    cart_fallback_href,
+    checkout_fallback_href,
+    in_open_dialog,
+)
 from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import StageTracker, is_aside, page_stage
 from checkout_navigator.engine.verification import code_requested, remembered, wait_for_code
@@ -1607,6 +1612,33 @@ async def _to_cart_after_add(
     return True
 
 
+TO_CHECKOUT_FROM_CART = (
+    "the cart page shows no checkout button that can be used, but links to its checkout: opened it ({href}). Go on "
+    "from there as a guest"
+)
+
+
+async def _to_checkout_from_cart(
+    page: Any, step: int, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> bool:
+    """On a retail order's cart page that lists no usable checkout control but links to its checkout (a 'Checkout'
+    kept hidden; the bag drawer's copy did nothing, and the run re-added the item until the token cap), open the
+    checkout by its address, once per cart page. True if it did (this step's action)."""
+    if context.get("archetype") not in RETAIL_ARCHETYPES:
+        return False
+    url = await _url(page)
+    href = checkout_fallback_href(await scan_dom(page), url)
+    done: set[str] = context.setdefault("checkout_from_cart", set())
+    if href is None or url in done:
+        return False
+    done.add(url)
+    log.info("Step %d: the cart shows no usable checkout button; opening %s", step + 1, href)
+    await page.goto(href)
+    await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
+    history.append(f"step {step}: {TO_CHECKOUT_FROM_CART.format(href=href)}")
+    return True
+
+
 BACK_TO_CHECKOUT = (
     "the last click left the checkout for '{heading}', a terms / privacy / help page that does not move the order on: "
     "went back to the checkout. Never click Terms & Conditions, Privacy or help links; press the step's own button"
@@ -1643,7 +1675,7 @@ async def _page_move(
     """The first of these that applies, as this step's action: back to the product after an add that did not take, to
     the cart once the item is in and no way to it is shown, a reload when the page asks for a retry, back to the
     checkout after an aside page."""
-    for move in (_back_to_product, _to_cart_after_add, _reload_on_retry, _back_to_checkout):
+    for move in (_back_to_product, _to_cart_after_add, _to_checkout_from_cart, _reload_on_retry, _back_to_checkout):
         if await move(page, step, context, follow, history):
             return True
     return False

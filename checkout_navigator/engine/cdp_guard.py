@@ -1685,6 +1685,13 @@ JS_SCAN = (
         try { path = new URL(a.href, location.href).pathname; } catch (e) { continue; }
         if (/(?:^|\/)(?:shopping[-_]?)?(?:cart|bag|basket|trolley)(?:\/|\.\w+)?$/i.test(path)) { out.cart_href = a.href; break; }
     }
+    // And its checkout link, visible or not: a cart page can keep its own 'Checkout' hidden (visibility: hidden, no
+    // size) while the bag drawer's copy does nothing for us, so the run sat on the cart with no way on.
+    for (const a of document.querySelectorAll('a[href]')) {
+        let url = null;
+        try { url = new URL(a.href, location.href); } catch (e) { continue; }
+        if (url.origin === location.origin && /(?:^|\/)(?:secure[-_]?)?check[-_]?out\/?$/i.test(url.pathname)) { out.checkout_href = url.href; break; }
+    }
     const bodyText = clean(document.body ? document.body.innerText : '').slice(0, 30000);
     // A cart's delivery line that names its minimum another way ('Delivery to 2615 Available when you spend $8.50 or
     // more'), and the bag's subtotal, so the form state can say how many of the item reach it.
