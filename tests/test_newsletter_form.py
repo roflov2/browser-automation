@@ -26,6 +26,24 @@ BAG = """<!doctype html><html><body><main><h1>Your bag</h1><p>Total (excluding d
 <footer><a href="/help">Help</a></footer></body></html>"""
 
 
+# A short checkout page: its first step asks for the email, and the order summary beside it offers a sign-up. The whole
+# page is under 400 characters, so the step's email field and Continue were read as a sign-up band and refused.
+CHECKOUT_DETAILS = """<!doctype html><html><body><a href="/">Continue Shopping</a>
+<div class="checkout"><div class="steps"><div class="step"><h2>1 Details</h2><p>Let's start with your email address.</p>
+<label for="e">Email address*</label><input id="e" type="email" required><button type="button">Continue</button></div>
+<h2>2 Delivery</h2><h2>3 Payment</h2></div>
+<div class="summary"><h2>Order Summary</h2><a href="/cart">Edit cart</a><p>Subtotal $8.99</p><p>Total: $4.49</p>
+<p>Log in during checkout or <a href="/register">sign up</a> to access exclusive offers</p></div></div></body></html>"""
+
+
+@needs_chrome
+def test_a_short_checkout_step_is_not_a_sign_up_band(tmp_path: Path) -> None:
+    dom = on_page(CHECKOUT_DETAILS, tmp_path, scan_dom)
+    email = next(c for c in dom["controls"] if c.get("tag") == "input")
+    go_on = next(c for c in dom["controls"] if c.get("text") == "Continue")
+    assert not email.get("newsletter") and not go_on.get("newsletter")
+
+
 @needs_chrome
 def test_the_band_is_tagged_and_ranked_last(tmp_path: Path) -> None:
     dom = on_page(BAG, tmp_path, scan_dom)

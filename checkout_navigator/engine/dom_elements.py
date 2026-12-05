@@ -263,6 +263,38 @@ def usable(control: dict[str, Any]) -> bool:
     return not (control.get("a11y_hidden") and not control.get("in_popup") and not control.get("in_view"))
 
 
+# A product option drawn as a plain link or button: its text is the option ('8', '3XS') and only its own label names the
+# group ('Size 8, available', 'Select colour Black'). Unmarked, it ranked as a generic link: 78th of 80 controls, below
+# the 40 the model is shown, behind colour swatches, review filters and recommended products, so 'Add To Bag' answered
+# 'Please select a size' for 30 steps.
+VARIANT_LABEL = re.compile(
+    r"^\s*(?:select\s+|choose\s+)?(?P<group>size|colou?r|fit|length|width|style)\s*[:\-]?\s+(?P<option>[^,;|]+)",
+    re.IGNORECASE,
+)
+SELECTED_LABEL = re.compile(r"\b(?:selected|chosen|current)\b", re.IGNORECASE)
+UNAVAILABLE_LABEL = re.compile(r"sold\s*out|unavailable|out\s+of\s+stock|not\s+available", re.IGNORECASE)
+
+
+def _mark_variant_links(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copies of the controls, a link or button whose own label is '<group> <its text>' marked as that group's option
+    (checked when the label says it is selected, unavailable when it says sold out)."""
+
+    def marked(c: dict[str, Any]) -> dict[str, Any]:
+        if c.get("choice") or _kind(c) not in ("link", "button"):
+            return c
+        text = " ".join(str(c.get("text") or "").split())
+        label = VARIANT_LABEL.match(_label(c))
+        if not text or len(text) > 20 or label is None or label.group("option").strip().lower() != text.lower():
+            return c
+        group = label.group("group").capitalize()
+        state = _label(c)[label.end():]
+        return {**c, "choice": True, "group": group, "option": text,
+                "checked": bool(c.get("checked")) or bool(SELECTED_LABEL.search(state)),
+                "unavailable": bool(c.get("unavailable")) or bool(UNAVAILABLE_LABEL.search(state))}  # fmt: skip
+
+    return [marked(c) for c in controls]
+
+
 def _mark_facets(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Copies of the controls, the listing filters among the choices marked `facet`: every choice when the page shows
     more than MAX_OPTION_GROUPS groups of them, a group of more than MAX_OPTION_GROUP options, and a group's own header
@@ -337,7 +369,7 @@ def _mark_cart_after_add(controls: list[dict[str, Any]]) -> list[dict[str, Any]]
 def dom_actions(dom: dict[str, Any], limit: int = MAX_ELEMENTS) -> list[Action]:
     """The scan's controls as ranked observe()-style actions, at most `limit`, one per xpath."""
     controls = [c for c in dom.get("controls") or [] if isinstance(c, dict) and usable(c)]
-    controls = _mark_cart_after_add(_page_copy_first(_one_link_per_card(_mark_facets(controls))))
+    controls = _mark_cart_after_add(_page_copy_first(_one_link_per_card(_mark_facets(_mark_variant_links(controls)))))
     if added_to_cart(dom):
         controls = [{**c, "cart_way": True} if is_cart_way(c) else c for c in controls]
     ranked = sorted(enumerate(controls), key=lambda ic: (-_score(ic[1]), int(ic[1].get("y") or 0), ic[0]))

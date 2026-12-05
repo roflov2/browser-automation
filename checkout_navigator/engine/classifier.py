@@ -268,11 +268,14 @@ CREATE_ACCOUNT = re.compile(
 )
 
 
-# What a genuine block (CAPTCHA, bot check, access wall, mandatory sign-in, waiting room) says. A blocked_reason
-# that says none of this ("no actionable elements", "nothing changed") is the model being stuck, not a block.
+# What a genuine block (CAPTCHA, bot check, access wall, mandatory sign-in, waiting room, a server or CDN refusing the
+# request) says. A blocked_reason that says none of this ("no actionable elements", "nothing changed") is the model
+# being stuck, not a block. A CDN's '403 ERROR - The request could not be satisfied' page named none of the rest, so
+# the run scrolled it for 30 steps.
 BLOCK_PATTERN = re.compile(
     r"captcha|robot|human|\bbot\b|access\s*denied|forbidden|verif(?:y|ication)|sign[\s-]?in|log[\s-]?in"
-    r"|account\s*required|waiting\s*room|queue",
+    r"|account\s*required|waiting\s*room|queue"
+    r"|\b(?:403|429)\b|request\s+could\s+not\s+be\s+satisfied|too\s+many\s+requests",
     re.IGNORECASE,
 )
 
@@ -1310,6 +1313,16 @@ def _option_label(control: dict[str, Any]) -> str:
     return _shown(option if option.lower() not in MEANINGLESS_OPTION else _control_name(control), 60)
 
 
+def _is_method_control(control: dict[str, Any]) -> bool:
+    """A control that can be a delivery or collection method: a choice (radio, tab, option), or a button that is not
+    a step, edit or promo (`NOT_AN_OPTION`). Never a link (a promo bar's 'Free Click & Collect')."""
+    if control.get("tag") == "a" or control.get("role") == "link":
+        return False
+    if _is_choice(control) or control.get("choice"):
+        return True
+    return _is_button(control) and not NOT_AN_OPTION.search(_option_label(control))
+
+
 def delivery_options(dom: dict[str, Any]) -> tuple[list[str], list[str]]:
     """The page's delivery-method controls: (home delivery options, collection options), names in page order with
     choice controls (radios, tabs, options) first. Links are skipped (a promo bar's 'Free Click & Collect'), and so
@@ -1320,12 +1333,10 @@ def delivery_options(dom: dict[str, Any]) -> tuple[list[str], list[str]]:
     for control in dom.get("controls") or []:
         if not isinstance(control, dict) or control.get("disabled"):
             continue
-        if control.get("tag") == "a" or control.get("role") == "link":
+        if not _is_method_control(control):
             continue
         choice = _is_choice(control) or bool(control.get("choice"))
         name = _option_label(control)
-        if not choice and not (_is_button(control) and not NOT_AN_OPTION.search(name)):
-            continue
         entry = (not choice, name)
         if COLLECTION.search(name):
             collect.append(entry)
@@ -1353,7 +1364,7 @@ def _delivery_unavailable(dom: dict[str, Any]) -> str:
     store-only product; 'Express shipping' unavailable beside 'Standard delivery' is just a choice)."""
     shut = []
     for control in dom.get("controls") or []:
-        if not isinstance(control, dict) or not (_is_choice(control) or control.get("choice")):
+        if not isinstance(control, dict) or not _is_method_control(control):
             continue
         name = _option_label(control)
         text = f"{name} {control.get('text') or ''} {control.get('unavailable') or ''}"

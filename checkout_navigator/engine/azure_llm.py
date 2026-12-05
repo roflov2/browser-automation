@@ -589,6 +589,11 @@ class AzureLLM:
             response = raw.parse()
             if inspect.isawaitable(response):  # Together's AsyncAPIResponse.parse() is async; openai's is not
                 response = await response
+            if not getattr(response, "choices", None):  # a str body, or a completion with choices null / []
+                if booking is not None:
+                    RateLimiter.settle(booking, None)
+                await self._sleep(self._no_completion_wait(response, call, attempt))
+                continue
             usage = getattr(response, "usage", None)
             used = getattr(usage, "total_tokens", None) if usage is not None else None
             if used is not None:
@@ -603,6 +608,21 @@ class AzureLLM:
                 f" | {self.total_tokens:,} tokens over {call} calls so far"
             )
             return response
+
+    def _no_completion_wait(self, response: Any, call: int, attempt: int) -> float:
+        """A 200 whose body is not a completion (Together once sent 28 bytes of text/html, which the SDK hands back as
+        a str, and once a completion whose choices were null) is retried like a 5xx, instead of failing in the caller as "'str' object has no attribute 'choices'"
+        and acting on a fallback element. The seconds to wait; raises after MAX_ATTEMPTS."""
+        body = str(response)[:80]
+        if attempt >= MAX_ATTEMPTS:
+            log.warning(f"  {self.provider} call {call} returned no completion ({body!r}) | giving up")
+            raise RuntimeError(f"{self.provider} returned no completion after {attempt} attempts: {body!r}")
+        wait = min(2.0**attempt, MAX_WAIT_SECONDS)
+        log.warning(
+            f"  {self.provider} call {call} returned no completion (attempt {attempt}/{MAX_ATTEMPTS}): {body!r}"
+            f" | retrying in {wait:.1f}s"
+        )
+        return wait
 
     def _retry_wait(
         self, error: BaseException, status: int | None, headers: Any, attempt: int, first_throttle: float | None

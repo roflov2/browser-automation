@@ -51,3 +51,18 @@ def test_an_ordinary_field_is_left_to_fill(tmp_path: Path) -> None:
         return await _type_into_closed_field(page, action, {})
 
     assert on_page("<!doctype html><html><body><input></body></html>", tmp_path, check) is None
+
+
+@needs_chrome
+def test_typing_again_replaces_the_text(tmp_path: Path) -> None:
+    """The scan cannot read the component's value, so the field always reads empty and the model types again: the
+    second time must replace the text, not add to it ('26152615' matched no suggestion)."""
+
+    async def check(page: Any) -> str:
+        field = next(c for c in (await scan_dom(page))["controls"] if c.get("closed_field"))
+        action = Action(selector=f"xpath={field['xpath']}", description="", method="fill", arguments=["%postcode%"])
+        for _ in range(2):
+            await _type_into_closed_field(page, action, {"postcode": "2615"})
+        return str(await page.evaluate("window.typed()"))
+
+    assert on_page(CART, tmp_path, check) == "2615"
