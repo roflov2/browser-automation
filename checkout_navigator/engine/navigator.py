@@ -1666,6 +1666,8 @@ async def _before_decision(
         return False, stop
     if (code := await _code_step(page, step, context, entry, history)) is not None:
         return code
+    if (failed := await _browser_error_page(page, step, context, entry, history)) is not None:
+        return failed
     try:  # a bot check that came up without a navigation (a click that swapped the page in place)
         await wait_out_bot_check(page, bool(context.get("headless")))
     except LoginWallBlocked as blocked:
@@ -1689,6 +1691,40 @@ async def _before_decision(
     except BrowserGone as gone:
         return False, browser_closed(step, gone, url, history, entry)
     return await _address_step(stagehand, page, step, context, entry, follow, history)
+
+
+BROWSER_ERROR_PAGE = "chrome-error://"
+ERROR_PAGE_BACK = (
+    "the last action led to the browser's own error page ('{said}'): the page could not be loaded. Went back to "
+    "{url}. If the same link fails again the run ends; try another way forward (the cart page, the header's cart link)"
+)
+JS_ERROR_PAGE_TEXT = "(() => [document.title, (document.body ? document.body.innerText : '').slice(0, 200)].join(' | '))()"
+
+
+async def _browser_error_page(
+    page: Any, step: int, context: dict[str, Any], entry: EntryClassification, history: list[str]
+) -> tuple[bool, dict[str, Any] | None] | None:
+    """The browser's own error page (chrome-error://: a 404 or network error with nothing on it but 'Reload'): go
+    back once to the last page that loaded, as this step; the second time, end the run as an infra ERROR. The model
+    pressed Reload there for 19 steps, three of them 90 s timeouts. None on any other page (and that page is
+    remembered as the one to go back to)."""
+    url = await _url(page)
+    if not url.startswith(BROWSER_ERROR_PAGE):
+        if url:
+            context["last_loaded_url"] = url
+        return None
+    said = " ".join(str(await safe_evaluate(page, JS_ERROR_PAGE_TEXT, default="") or "").split())[:160]
+    back = str(context.get("last_loaded_url") or "")
+    await snapshot(page, context, f"step-{step + 1:02d}_error-page")
+    if back and not context.get("error_page_back"):
+        context["error_page_back"] = True
+        log.warning("Step %d: the browser showed its own error page (%s); back to %s", step + 1, said[:80], back)
+        await page.goto(back)
+        await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
+        history.append(f"step {step}: {ERROR_PAGE_BACK.format(said=said[:80], url=back)}")
+        return True, None
+    return False, _done("ERROR", step, url, error=f"the browser could not load the page: {said}",
+                        failure_stage="infra", history=history, entry=entry)  # fmt: skip
 
 
 async def _code_step(

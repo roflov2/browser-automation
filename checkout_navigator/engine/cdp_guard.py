@@ -649,8 +649,10 @@ JS_BOT_CHECK = r"""() => {
     }
     // A bot vendor's block page, by its markup and title rather than its text: the text route missed one ('Access to
     // this page has been denied', 'Press & Hold') with no 'Bot check' line logged, so no operator hand-off was given.
+    // A page whose body is only the vendor's challenge frame (Imperva's '_Incapsula_Resource') has no title or text
+    // of its own to read: the frame is the marker.
     const BLOCK_TITLE = /^\s*(?:access to this page has been denied|access denied|attention required|just a moment|pardon our interruption|are you a robot)/i;
-    const marker = document.querySelector('#px-captcha, [id^="px-captcha"], [class^="px-captcha"], #challenge-form, #cf-challenge-running, [id^="sec-cpt"], #captcha-container[data-captcha]');
+    const marker = document.querySelector('#px-captcha, [id^="px-captcha"], [class^="px-captcha"], #challenge-form, #cf-challenge-running, [id^="sec-cpt"], #captcha-container[data-captcha], iframe[src*="_Incapsula_Resource"]');
     if (marker || BLOCK_TITLE.test(document.title || '')) {
         const said = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 160);
         return `${document.title || 'bot check'}${said ? ': ' + said : ''}`.slice(0, 200);
@@ -1418,6 +1420,7 @@ JS_SCAN = (
     // email field and its button in a small block, outside any form with a password or several fields, whose text says
     // join / subscribe / newsletter / rewards / sign up. Not part of the checkout.
     const SIGNUP_WORDS = /\b(?:join|subscribe|subscription|newsletter|rewards?|sign\s*up|loyalty|membership|offers\s+and\s+news|latest\s+news)\b/i;
+    const CHECKOUT_WORDS = /\border\s+summary\b|\bsub-?total\b|\bpayment\b|\bcheck\s*out\b/i;
     const signupBlocks = new Map();
     const signupBlock = el => {
         if (!el.closest('form, section, div, footer, aside') || el.closest('[role="dialog"], [aria-modal="true"]')) return null;
@@ -1427,6 +1430,10 @@ JS_SCAN = (
             if (fields.length > 3 || n.querySelector('input[type="password"]')) return null;
             const emails = Array.from(fields).filter(f => /email/i.test(`${f.type} ${f.name} ${f.id} ${f.getAttribute('placeholder') || ''} ${f.getAttribute('aria-label') || ''}`));
             const text = clean(n.innerText || '');
+            // Past the checkout's own step: a short checkout page ('Details: Let's start with your email address
+            // [Continue]' beside an order summary that says 'Log in during checkout or sign up') fits in 400 characters
+            // and its sign-up line is not the email field's.
+            if (CHECKOUT_WORDS.test(text)) return null;
             if (emails.length && text.length <= 400 && SIGNUP_WORDS.test(text)) { signupBlocks.set(n, n); return n; }
             if (text.length > 400) return null;
         }
@@ -2802,12 +2809,13 @@ JS_CLOSED_FIELD = r"""(xpath => {
 })"""
 CLOSED_FIELD_DELAY_MS = 60.0
 CLOSED_FIELD_SUGGESTION_WAIT_S = 2.5
+CLOSED_FIELD_CLEAR_KEYS = 60  # Backspaces before typing: more than an address finder's text
 
 
 async def _type_into_closed_field(page: Any, action: Any, variables: dict[str, Any]) -> ActOutcome | None:
     """A typing step on a web component whose input is in a closed shadow root (an address finder): fill cannot
-    reach it, so click it, type the text key by key and take its first suggestion with ArrowDown and Enter. None when
-    the target is an ordinary field."""
+    reach it, so click it, empty it, type the text key by key and take its first suggestion with ArrowDown and Enter.
+    None when the target is an ordinary field."""
     if str(getattr(action, "method", "") or "") not in ("fill", "type"):
         return None
     selector = str(getattr(action, "selector", "") or "")
@@ -2819,8 +2827,14 @@ async def _type_into_closed_field(page: Any, action: Any, variables: dict[str, A
         return None
     arguments = list(getattr(action, "arguments", None) or [])
     text = re.sub(r"%(\w+)%", lambda m: str(variables.get(m.group(1), m.group(0))), str(arguments[0] if arguments else ""))
-    log.info("  The field is inside a closed component: clicking it and typing on the keyboard")
+    log.info("  The field is inside a closed component: clicking it, clearing it and typing on the keyboard")
     await page.click(float(point["x"]), float(point["y"]))
+    # Its value is out of the scan's reach too, so the field always reads empty and a second typing step would add to
+    # the first ('26152615', which no suggestion matched, typed again on every step). Empty it first, key by key:
+    # End, then Backspace past any text a lookup field holds.
+    await page.key_press("End")
+    for _ in range(CLOSED_FIELD_CLEAR_KEYS):
+        await page.key_press("Backspace")
     await page.type(text, delay=CLOSED_FIELD_DELAY_MS)
     # Its suggestions are inside the closed component too, out of the model's reach: pick the first with the keyboard
     # (a cart's postcode finder then showed 'to Fraser, 2615' and dropped its 'Please enter your postcode').

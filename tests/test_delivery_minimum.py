@@ -95,6 +95,23 @@ def test_the_chosen_delivery_method_is_not_unavailable() -> None:
     assert "different product" not in delivery_method_line(dom, SiteArchetype.CATALOG_RETAIL)
 
 
+def test_a_delivery_method_button_unavailable_to_the_area_means_a_different_product() -> None:
+    """A bag's delivery-method dialog draws each method as a button; the only home delivery one reads 'Unfortunately
+    delivery unavailable to your area'. The form state told the model to choose it, and it retyped the postcode for
+    20 steps instead of swapping the item."""
+    from checkout_navigator.engine.classifier import delivery_method_line  # noqa: PLC0415
+
+    dom = {"controls": [
+        {"tag": "button", "text": "Standard — Unfortunately delivery unavailable to your area", "in_dialog": True},
+        {"tag": "button", "text": "Click & collect at: Set store", "in_dialog": True},
+        {"tag": "button", "text": "Close", "in_dialog": True}]}  # fmt: skip
+    line = delivery_method_line(dom, SiteArchetype.CATALOG_RETAIL)
+    assert "is unavailable for this bag" in line and "different product" in line
+    open_dom = {"controls": [{"tag": "button", "text": "Standard — Ready for delivery in 2 - 4 days* $89"},
+                             {"tag": "button", "text": "Click & collect at: Set store"}]}  # fmt: skip
+    assert "different product" not in delivery_method_line(open_dom, SiteArchetype.CATALOG_RETAIL)
+
+
 def test_a_greyed_out_checkout_step_tab_is_not_unavailable_delivery() -> None:
     """Sephora: '2. DELIVERY OPTIONS' is a step tab not reached yet; with no collection choice open it says nothing."""
     from checkout_navigator.engine.classifier import delivery_method_line  # noqa: PLC0415

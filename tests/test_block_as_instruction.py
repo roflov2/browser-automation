@@ -42,6 +42,13 @@ def test_a_sign_in_gate_written_as_an_instruction_ends_the_run_blocked() -> None
     assert decision.blocked_reason and decision.instruction is None and not decision.stuck
 
 
+def test_a_server_refusal_written_as_an_instruction_ends_the_run_blocked() -> None:
+    """A CDN's error page in place of the store: the model said so on every step, and the run scrolled it for 30."""
+    decision = _decide("Report blocked The site returned a 403 ERROR page ('The request could not be satisfied')",
+                       "no elements, no navigation and no way to browse")  # fmt: skip
+    assert decision.blocked_reason and not decision.stuck
+
+
 def test_giving_up_without_a_real_block_is_stuck() -> None:
     decision = _decide("STOP - the page cannot be advanced", "nothing changes on this page")
     assert decision.stuck and decision.blocked_reason is None

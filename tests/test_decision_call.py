@@ -173,3 +173,26 @@ def test_the_schema_requires_an_instruction() -> None:
     schema = NextActionModel.model_json_schema()
     assert "instruction" in schema["required"]
     assert NextActionModel.model_validate({"instruction": None, "reason": "blocked"}).instruction is None
+
+
+@pytest.mark.parametrize("bad", ["<html>bad gateway</html>", SimpleNamespace(choices=None, usage=None)])
+def test_a_reply_that_is_not_a_completion_is_retried(bad: Any) -> None:
+    """A 200 whose body the SDK cannot read as JSON comes back as a str, or as a completion with no choices; the call
+    is tried again, not failed."""
+    reply = _response(json.dumps({"instruction": "Click 'Next'", "reason": "form done"}))
+    bodies: list[Any] = [bad, reply]
+
+    class Completions:
+        def __init__(self) -> None:
+            self.with_raw_response = self
+
+        async def create(self, **_request: Any) -> Any:
+            body = bodies.pop(0)
+            return SimpleNamespace(parse=lambda: body)
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    llm = AzureLLM(SimpleNamespace(chat=SimpleNamespace(completions=Completions())), "deepseek", sleep=no_sleep)
+    answer = asyncio.run(llm.structured("system", "user", NextActionModel, "next_action"))
+    assert answer.instruction == "Click 'Next'" and not bodies

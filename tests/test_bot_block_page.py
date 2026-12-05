@@ -39,6 +39,17 @@ def test_the_title_alone_is_enough(tmp_path: Path) -> None:
     assert on_page(html, tmp_path, bot_check)
 
 
+@needs_chrome
+def test_a_page_that_is_only_the_vendor_challenge_frame(tmp_path: Path) -> None:
+    """The store's address with a body that is nothing but the vendor's frame ('Additional security check is
+    required' and an hCaptcha inside it): no block title, no text of its own. The model clicked the hCaptcha for 5
+    steps before reporting the block."""
+    html = ('<!doctype html><html><head><meta name="robots" content="noindex,nofollow"></head><body style="margin:0">'
+            '<iframe id="main-iframe" src="/_Incapsula_Resource?SWUDNSAI=31&amp;xinfo=1" frameborder="0" '
+            'width="100%" height="100%">Request unsuccessful.</iframe></body></html>')  # fmt: skip
+    assert on_page(html, tmp_path, bot_check)
+
+
 @pytest.mark.parametrize(
     ("reason", "named"),
     [("Human verification is required via a 'Press and Hold' button.", True),
