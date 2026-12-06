@@ -50,6 +50,19 @@ def test_backfill_adds_only_unrecorded_runs(tmp_path: Path) -> None:
     assert [e["status"] for e in entries] == ["DONE", "ERROR"] and entries[0]["category"] == "ok"
 
 
+def test_run_folders_match_across_operating_systems(tmp_path: Path) -> None:
+    folder = tmp_path / "shop.example" / "2026-12-02_09-00-00"
+    folder.mkdir(parents=True)
+    (folder / "result.json").write_text(json.dumps(_result("DONE")), encoding="utf-8")
+    (folder / "run.log").write_text("", encoding="utf-8")
+    other_os = folder.as_posix().replace("/", "\\")  # the same run, recorded on Windows
+    ledger.write([{**ledger.entry_for(_result("DONE"), folder), "run": other_os}], tmp_path)
+    assert ledger.backfill(tmp_path) == 0
+    ledger.note("shop.example/2026-12-02_09-00-00", "ok", "reached payment", log_dir=tmp_path)
+    ledger.note("shop.example\\2026-12-02_09-00-00", "ok", "reached payment again", log_dir=tmp_path)
+    assert "/" in ledger.entry_for(_result("DONE"), folder)["run"]
+
+
 def test_recording_never_raises(tmp_path: Path) -> None:
     blocker = tmp_path / "file"
     blocker.write_text("", encoding="utf-8")
