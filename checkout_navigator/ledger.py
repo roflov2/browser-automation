@@ -1,8 +1,9 @@
 """The run ledger: one line per live run, so no run goes unrecorded.
 
 `run.py` appends each run's summary to `<log dir>/ledger.jsonl` when it finishes, whatever its status (an ERROR at
-start included). The run folders under `logs/` are not committed; the ledger is rendered into a committed Markdown
-file with each run's diagnosis.
+start included). The run folders under `logs/` are not committed, but `logs/ledger.jsonl` is (the rest of `logs/` is
+git-ignored), so the ledger moves between machines; it is rendered into a committed Markdown file with each run's
+diagnosis. Run folders are stored with forward slashes on every OS, so a ledger written on Linux matches on Windows.
 
     python -m checkout_navigator.ledger backfill                 # add unrecorded runs from logs/ (killed ones too)
     python -m checkout_navigator.ledger note <run folder> --category page_state --diagnosis "..." [--fix <sha>]
@@ -73,7 +74,7 @@ def entry_for(result: dict[str, Any], run_dir: Path) -> dict[str, Any]:
         started = ""
     tokens = result.get("tokens") or {}
     entry: dict[str, Any] = {
-        "run": str(run_dir),
+        "run": run_dir.as_posix(),
         "started": started,
         "site": run_dir.parent.name or urlparse(url).hostname,  # the start site; `url` is where the run ended
         "url": url,
@@ -118,14 +119,19 @@ def record_run(result: dict[str, Any], run_dir: Path, log_dir: Path = DEFAULT_LO
         log.warning("Could not record the run in the ledger: %s", error)
 
 
+def _posix(run: str) -> str:
+    """A run folder with forward slashes, whichever OS wrote it."""
+    return run.replace("\\", "/")
+
+
 def backfill(log_dir: Path = DEFAULT_LOG_DIR) -> int:
     """Add every run folder with a result.json that the ledger does not list yet. Returns how many were added."""
     entries = read(log_dir)
-    known = {e["run"] for e in entries}
+    known = {_posix(e["run"]) for e in entries}
     added = []
     for run_log in sorted(log_dir.glob("*/*/run.log")):
         run_dir = run_log.parent
-        if str(run_dir) in known:
+        if run_dir.as_posix() in known:
             continue
         added.append(entry_for(_result_of(run_dir), run_dir))
     write(sorted([*entries, *added], key=lambda e: (e.get("started") or "", e["run"])), log_dir)
@@ -157,7 +163,8 @@ def note(run: str, category: str, diagnosis: str, fix: str = "", log_dir: Path =
     if category not in CATEGORIES:
         raise SystemExit(f"category must be one of {', '.join(CATEGORIES)}")
     entries = read(log_dir)
-    matches = [e for e in entries if e["run"].rstrip("/").endswith(run.rstrip("/"))]
+    wanted = _posix(run).rstrip("/")
+    matches = [e for e in entries if _posix(e["run"]).rstrip("/").endswith(wanted)]
     if len(matches) != 1:
         raise SystemExit(f"{len(matches)} ledger runs match {run!r}; give more of the folder")
     matches[0].update(category=category, diagnosis=" ".join(diagnosis.split()), **({"fix": fix} if fix else {}))
