@@ -1078,16 +1078,25 @@ JS_POPUP = r"""
         }
         return false;
     };
+    // A card in the layout's own column (narrow, off the window's side edges) over nothing: a sidebar, also when
+    // scrolled up under a fixed header. A drawer is pinned to a side edge, and counts even over an empty page.
+    const isSidebarCard = (box, view) => {
+        const r = box.getBoundingClientRect();
+        const inColumn = r.width < view.innerWidth / 2 && r.left > 4 && r.right < view.innerWidth - 4;
+        return inColumn && !coversContent(box, view);
+    };
+    // Its own close control, drawn: an order summary's mobile 'Close' (display: none on a wide window) made the card
+    // a popup, and the model left the checkout by the header's 'Back' to close it.
+    const hasDrawnClose = (box, view) => Array.from(box.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON))
+        .some(el => { if (!isCloseControl(el)) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && view.getComputedStyle(el).visibility !== 'hidden'; });
     const isPopup = (box, view) => {
         const r = box.getBoundingClientRect(), s = view.getComputedStyle(box);
         if (s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05 || r.width < 2 || r.height < 2) return false;
         const big = r.width * r.height >= 0.15 * view.innerWidth * view.innerHeight || (r.width >= 300 && r.height >= 200);
-        if (!big || isSiteChrome(box, view)) return false;
-        // A card in the layout's own column (narrow, off the window's side edges) over nothing: a sidebar, also
-        // when scrolled up under a fixed header. A drawer is pinned to a side edge, and counts even over an empty page.
-        const inColumn = r.width < view.innerWidth / 2 && r.left > 4 && r.right < view.innerWidth - 4;
-        if (inColumn && !coversContent(box, view)) return false;
-        return Array.from(box.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON)).some(isCloseControl);
+        if (!big || isSiteChrome(box, view) || isSidebarCard(box, view)) return false;
+        return hasDrawnClose(box, view);
     };
     const popupXpath = el => {
         const parts = [];
@@ -1151,10 +1160,9 @@ JS_POPUP = r"""
                 if (s.position !== 'fixed' && s.position !== 'absolute') continue;
                 if (r.height <= view.innerHeight / 2 || r.width >= 0.9 * view.innerWidth || shownArea(n, view) < 1) continue;
                 if (found.some(p => p.panel === n || p.panel.contains(n) || n.contains(p.panel))) break;
-                // Like any popup, it has its own close control (an x link, 'Close').
-                const closable = Array.from(n.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON))
-                    .some(isCloseControl);
-                if (!closable) break;
+                // Like any popup, it has its own close control (an x link, 'Close'), and is not a sidebar card: a
+                // checkout's order summary fixed beside the form lists its items as a 'checkout-mini-cart' block.
+                if (isSidebarCard(n, view) || !hasDrawnClose(n, view)) break;
                 const text = (n.innerText || '').replace(/\s+/g, ' ').trim().replace(/^(?:[×✕✖]\s*)+/, '').slice(0, 60).trim();
                 const long = (n.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400);
                 found.push({ text, long, controls: popupControls(n, view), panel: n });

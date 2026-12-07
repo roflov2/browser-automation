@@ -153,7 +153,7 @@ New classes found in Phase 1 are added to this list with the sites that show the
 - **Regression set**: every site that has reached DONE. After each batch of fixes, re-run the regression set
   **headed, once**, and stop the batch if any site regresses. (Changed 2026-12-05: headless runs hit bot, CDN or
   Chrome error pages on 7 of 27 sites that pass headed. A headless block that ends within 8 steps means "recheck
-  headed", not a regression.) Current status and next steps: [retail-handoff.md](retail-handoff.md).
+  headed", not a regression.)
 - **Confidence run**: when all failure classes are closed or parked, run the 41 "DONE expected" sites **twice**
   each with one `code_version`.
 - **Held-out check**: 5 Australian retail sites that are **not** on this list (chosen at that point, not tuned on).
