@@ -288,33 +288,29 @@ def test_an_order_summary_scrolled_under_a_fixed_header_is_not_a_popup(tmp_path:
     assert dom["overlay"] is False and "popup_controls" not in dom
 
 
-# The summary's own 'Close' is the mobile layout's collapse link, hidden on a wide window. Laid over some page text
-# ('Why is this required?' beside a field), the card read as a popup whose 'Close' could not be seen (BCF).
-HIDDEN_CLOSE_SUMMARY = (
-    '<div style="width: 100%">' + "<p>Why is this required? We only use your phone for delivery updates.</p>" * 30
-    + '</div><aside style="position: fixed; top: 110px; right: 2%; width: 35%; height: 600px; background: #fff">'
-    '<h3>PRODUCTS</h3><a href="/cart">Edit</a><p>Wireless Singing Fish QTY: 1 $39.99</p>'
-    "<h3>SUMMARY</h3><p>Total $50.98</p>"
-    '<a href="javascript:void(0);" class="btn close-summary" style="display: none">Close</a></aside>'
+# A fixed card over page text whose only close control is a mobile 'Close' link, not drawn on a wide window.
+TEXT_UNDER = "<p>" + "Delivery details and the shopper's address are entered on this page. " * 40 + "</p>"
+HIDDEN_CLOSE_CARD = (
+    '<div style="position: fixed; top: 120px; left: 30%; width: 40%; height: 420px; z-index: 60; background: #fff">'
+    '<h3>Order summary</h3><p>Total $50.98</p><button>Apply</button>'
+    '<a href="javascript:void(0);" class="close-summary" style="display: none">Close</a></div>'
 )
 
 
 @needs_chrome
 def test_a_card_whose_close_link_is_hidden_is_not_a_popup(tmp_path: Path) -> None:
-    dom = scan(BACK_HEADER + '<div style="height: 100px"></div>' + HIDDEN_CLOSE_SUMMARY, tmp_path)
+    dom = scan(TEXT_UNDER + HIDDEN_CLOSE_CARD, tmp_path)
     assert dom["overlay"] is False and "popup_controls" not in dom
 
 
 @needs_chrome
 def test_the_same_card_with_its_close_link_shown_is_a_popup(tmp_path: Path) -> None:
-    shown = HIDDEN_CLOSE_SUMMARY.replace(' style="display: none"', "")
-    dom = scan(BACK_HEADER + '<div style="height: 100px"></div>' + shown, tmp_path)
+    dom = scan(TEXT_UNDER + HIDDEN_CLOSE_CARD.replace(' style="display: none"', ""), tmp_path)
     assert dom["overlay"] is True
 
 
-# Probed live: the same card is fixed at the window's top beside the form, holds the item list as a
-# 'checkout-mini-cart' block (a cart-drawer class), and its only close control is the hidden mobile 'Close'. The
-# cart-drawer pass took it for a drawer and the model left the checkout by 'Back' to close it.
+# The order summary at a guest checkout form: its item list is a 'checkout-mini-cart' block inside a card the site
+# fixes to the window's top on scroll, beside the form, with the mobile 'Close' not drawn.
 MINI_CART_SUMMARY = (
     '<div style="display: flex; gap: 20px"><form style="width: 55%">'
     + '<label>Field <input placeholder="e.g. John"></label><p>Why is this required?</p>' * 12
