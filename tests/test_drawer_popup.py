@@ -286,3 +286,43 @@ SCROLLED_SUMMARY = SUMMARY_SIDEBAR.replace("position: sticky; top: 110px", "posi
 def test_an_order_summary_scrolled_under_a_fixed_header_is_not_a_popup(tmp_path: Path) -> None:
     dom = scan(BACK_HEADER + '<div style="height: 100px"></div>' + SCROLLED_SUMMARY, tmp_path)
     assert dom["overlay"] is False and "popup_controls" not in dom
+
+
+# A fixed card over page text whose only close control is a mobile 'Close' link, not drawn on a wide window.
+TEXT_UNDER = "<p>" + "Delivery details and the shopper's address are entered on this page. " * 40 + "</p>"
+HIDDEN_CLOSE_CARD = (
+    '<div style="position: fixed; top: 120px; left: 30%; width: 40%; height: 420px; z-index: 60; background: #fff">'
+    '<h3>Order summary</h3><p>Total $50.98</p><button>Apply</button>'
+    '<a href="javascript:void(0);" class="close-summary" style="display: none">Close</a></div>'
+)
+
+
+@needs_chrome
+def test_a_card_whose_close_link_is_hidden_is_not_a_popup(tmp_path: Path) -> None:
+    dom = scan(TEXT_UNDER + HIDDEN_CLOSE_CARD, tmp_path)
+    assert dom["overlay"] is False and "popup_controls" not in dom
+
+
+@needs_chrome
+def test_the_same_card_with_its_close_link_shown_is_a_popup(tmp_path: Path) -> None:
+    dom = scan(TEXT_UNDER + HIDDEN_CLOSE_CARD.replace(' style="display: none"', ""), tmp_path)
+    assert dom["overlay"] is True
+
+
+# The order summary at a guest checkout form: its item list is a 'checkout-mini-cart' block inside a card the site
+# fixes to the window's top on scroll, beside the form, with the mobile 'Close' not drawn.
+MINI_CART_SUMMARY = (
+    '<div style="display: flex; gap: 20px"><form style="width: 55%">'
+    + '<label>Field <input placeholder="e.g. John"></label><p>Why is this required?</p>' * 12
+    + '</form><div id="secondary" style="position: relative; width: 36%; height: 1300px">'
+    '<div class="summary-sticky" style="position: fixed; top: 0; left: 58%; width: 36%; height: 460px; background: #fff">'
+    '<h4>PRODUCTS <a href="/cart">Edit</a></h4><div class="checkout-mini-cart"><a href="/p/1">Wireless Singing Fish</a>'
+    "<p>QTY: 1 $39.99</p></div><h3>SUMMARY</h3><p>Total $50.98</p>"
+    '<a href="javascript:void(0);" class="btn close-summary" style="display: none">Close</a></div></div></div>'
+)
+
+
+@needs_chrome
+def test_a_summary_holding_a_mini_cart_list_is_not_a_cart_drawer(tmp_path: Path) -> None:
+    dom = scan(BACK_HEADER + '<div style="height: 100px"></div>' + MINI_CART_SUMMARY, tmp_path)
+    assert dom["overlay"] is False and "popup_controls" not in dom
