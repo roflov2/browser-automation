@@ -1088,9 +1088,11 @@ JS_POPUP = r"""
     // Its own close control, drawn: an order summary's mobile 'Close' (display: none on a wide window) made the card
     // a popup, and the model left the checkout by the header's 'Back' to close it.
     const hasDrawnClose = (box, view) => Array.from(box.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON))
-        .some(el => { if (!isCloseControl(el)) return false;
+        .some(el => {
+            if (!isCloseControl(el)) return false;
             const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && view.getComputedStyle(el).visibility !== 'hidden'; });
+            return r.width > 0 && r.height > 0 && view.getComputedStyle(el).visibility !== 'hidden';
+        });
     const isPopup = (box, view) => {
         const r = box.getBoundingClientRect(), s = view.getComputedStyle(box);
         if (s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05 || r.width < 2 || r.height < 2) return false;
@@ -1160,8 +1162,8 @@ JS_POPUP = r"""
                 if (s.position !== 'fixed' && s.position !== 'absolute') continue;
                 if (r.height <= view.innerHeight / 2 || r.width >= 0.9 * view.innerWidth || shownArea(n, view) < 1) continue;
                 if (found.some(p => p.panel === n || p.panel.contains(n) || n.contains(p.panel))) break;
-                // Like any popup, it has its own close control (an x link, 'Close'), and is not a sidebar card: a
-                // checkout's order summary fixed beside the form lists its items as a 'checkout-mini-cart' block.
+                // Like any popup, it has its own close control (an x link, 'Close'), drawn; and a card in the page's own
+                // column over nothing is a sidebar (an order summary whose item list is classed 'mini-cart').
                 if (isSidebarCard(n, view) || !hasDrawnClose(n, view)) break;
                 const text = (n.innerText || '').replace(/\s+/g, ' ').trim().replace(/^(?:[×✕✖]\s*)+/, '').slice(0, 60).trim();
                 const long = (n.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400);

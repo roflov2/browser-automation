@@ -131,25 +131,41 @@ def test_a_quoted_or_targeted_sign_up_is_still_refused() -> None:
         refuse_account_creation("Click the button to continue", target)
 
 
-def _account_step(*labels: str) -> object:
+def _welcome_page(guest: dict[str, object] | None) -> object:
+    """A checkout's first step: an email box with 'Continue with Email', social sign-in, and maybe a guest button."""
     from checkout_navigator.engine.cdp_guard import Observation  # noqa: PLC0415
 
-    return Observation(dom={"controls": [{"tag": "button", "text": label} for label in labels]})
+    controls: list[dict[str, object]] = [
+        {"tag": "input", "type": "email", "label": "Email"},
+        {"tag": "button", "text": "Continue with Email"},
+        {"tag": "button", "text": "Continue with Google"},
+        {"tag": "a", "text": "Sign In"},
+    ]
+    return Observation(dom={"controls": [*controls, *([guest] if guest else [])]})
+
+
+GUEST = {"tag": "button", "text": "Checkout As Guest"}
 
 
 @pytest.mark.parametrize("label", ["Continue with Email", "Sign In", "Log in", "Continue with Google"])
 def test_the_account_path_is_refused_while_the_page_offers_a_guest_checkout(label: str) -> None:
-    """'We'll check if you have an account' over 'Continue with Email', with 'Checkout As Guest' below: the email path
-    opened a loyalty sign-up form, and the run ended BLOCKED as sign-in only."""
-    observed = _account_step("Continue with Email", "Sign In", "Checkout As Guest")
+    with pytest.raises(SelfExplainedRefusal, match="this page offers 'Checkout As Guest'"):
+        refuse_account_path(f"Click the '{label}' button.", None, _welcome_page(GUEST))
+
+
+def test_a_targeted_account_path_is_refused_too() -> None:
+    from stagehand._generated.models import Action  # noqa: PLC0415
+
+    target = Action(selector="xpath=/b", description="'Continue with Email' button", method="click", arguments=[])
     with pytest.raises(SelfExplainedRefusal, match="Checkout As Guest"):
-        refuse_account_path(f"Click the '{label}' button", None, observed)
+        refuse_account_path("Click the button to continue", target, _welcome_page(GUEST))
 
 
 def test_the_guest_button_and_a_page_without_one_are_left_alone() -> None:
-    refuse_account_path("Click the 'Checkout As Guest' button", None, _account_step("Continue with Email", "Checkout As Guest"))
-    refuse_account_path("Click the 'Continue with Email' button", None, _account_step("Continue with Email"))
-    refuse_account_path("Click the 'Continue' button", None, _account_step("Continue", "Continue as guest"))
-    disabled = _account_step("Sign In")
-    disabled.dom["controls"].append({"tag": "button", "text": "Guest checkout", "disabled": True})
-    refuse_account_path("Click the 'Sign In' button", None, disabled)
+    refuse_account_path("Click the 'Checkout As Guest' button", None, _welcome_page(GUEST))
+    refuse_account_path("Click the 'Continue with Email' button", None, _welcome_page(None))  # email-only checkout
+    refuse_account_path("Click the 'Continue with Email' button", None, None)
+    refuse_account_path("Type %email% into the 'Email' field", None, _welcome_page(GUEST))
+    refuse_account_path("Click the 'Continue' button", None, _welcome_page({"tag": "a", "text": "Continue as guest"}))
+    disabled = {"tag": "button", "text": "Guest checkout", "disabled": True}
+    refuse_account_path("Click 'Sign In'", None, _welcome_page(disabled))
