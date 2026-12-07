@@ -156,7 +156,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Azure OpenAI (replaces the model) | off | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_MANAGED_IDENTITY` |
 | Together AI (replaces the model; Azure wins if both are set) | off | `TOGETHER_API_KEY`, `TOGETHER_MODEL` (default `deepseek-ai/DeepSeek-V4.1-Flash-1017`) |
 | Azure rate limits (paced to stay under) | 150,000 tokens/min, 900 requests/min | `AZURE_OPENAI_TPM_LIMIT`, `AZURE_OPENAI_RPM_LIMIT` (0 = no pacing) |
-| Browser | headed, `.chrome-profile/`, no proxy | `HEADLESS`, `CHROME_PATH`, `CHROME_PROFILE_DIR`, `BROWSER_PROXY_SERVER`, `BROWSER_PROXY_BYPASS` |
+| Browser | headed, `.chrome-profile/`, no proxy | `HEADLESS`, `CHROME_PATH`, `CHROME_PROFILE_DIR`, `CHROME_ARGS`, `BROWSER_PROXY_SERVER`, `BROWSER_PROXY_BYPASS` |
 | Clear the start site's data before the run | on | `CLEAR_SITE_DATA` (`0` keeps it; CLI `--keep-site-data`) |
 
 Typed shopper details reach the page as Stagehand `%name%` variables, so they are never sent to the model.

@@ -1291,6 +1291,10 @@ class Stagnation:
         if dom.get("overlay"):
             text = " ".join(str(dom.get("overlay_text") or "").split())[:40]
             shown = f" ('{text}')" if text else ""
+            # The same test as the close refusal (refuse_closing_cart_panel), so the two never contradict each other:
+            # a bag panel's 'View cart' was named by 13 refusals while this note said to close the popup.
+            if (label := cart_panel_checkout(observed)) is not None:
+                return f"{line} A cart panel is open{shown}: click its '{label}' button."
             if observed is not None and is_cart_panel(observed):
                 return f"{line} A cart panel is open{shown}: click its Checkout / View cart button."
             return f"{line} A popup is open{shown}: close it with its own close button first."

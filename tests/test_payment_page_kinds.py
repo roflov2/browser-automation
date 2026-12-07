@@ -121,3 +121,20 @@ def test_a_home_pages_ways_to_pay_are_not_a_payment_step(main: str, tmp_path: Pa
     dom = on_page(HOME.format(main=main, footer=FOOTER_LOGOS), tmp_path, scan_dom)
     assert payment_options(dom) == set(), (dom.get("payment_section"), dom.get("payment_logos"))
     assert not checkout_signals([], Observation(dom=dom)).at_checkout
+
+
+# The same 'ways to pay' row in a footer built from divs (a basket page's checkout-style footer), not a <footer>.
+DIV_FOOTER = (
+    '<div class="inner-footer"><div class="footer-payments"><h2>Payment options</h2><div class="payment-icons">'
+    + "".join(f'<img alt="{a}" src="/{a}.svg" width="40" height="24">'
+              for a in ["Visa", "Mastercard", "Amex", "Apple Pay", "Afterpay", "PayPal", "Zip"])
+    + "</div></div></div>"
+)
+
+
+@needs_chrome
+def test_a_ways_to_pay_row_in_a_div_footer_is_not_a_payment_step(tmp_path: Path) -> None:
+    basket = "<h1>Basket</h1><p>Your basket is empty</p><a href='/'>Continue shopping</a>"
+    dom = on_page(HOME.format(main=basket, footer=DIV_FOOTER), tmp_path, scan_dom)
+    assert payment_options(dom) == set(), (dom.get("payment_section"), dom.get("payment_logos"))
+    assert not checkout_signals([], Observation(dom=dom)).at_checkout

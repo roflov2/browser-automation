@@ -332,6 +332,8 @@ async def open_session(config: NavigatorConfig) -> AsyncIterator[tuple[Any, Any,
     }
     if browser_cfg.chrome_path:
         options["executable_path"] = str(browser_cfg.chrome_path)
+    if browser_cfg.chrome_args:
+        options["args"] = list(browser_cfg.chrome_args)
     if browser_cfg.proxy_server:
         options["proxy_server"] = browser_cfg.proxy_server
         if browser_cfg.proxy_bypass:
@@ -1673,12 +1675,14 @@ JS_SCAN = (
     // are tiles the scan does not list: the text of the block right after the heading, if it shows (a collapsed
     // step's block is display: none, so it reads empty).
     const PAY_HEAD = /^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?(?:secure\s+)?payment(?:\s+(?:method|methods|details|information|options?))?\s*$/i;
+    // The page's chrome, and a footer built from divs (a basket page's 'Payment options' logo row).
+    const PAY_SKIP = CHROME_SEL + ', [class*="footer" i], [id*="footer" i]';
     const payWalker = document.body ? document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT) : null;
     for (let node = payWalker && payWalker.nextNode(), n = 0; node && n < 20000; node = payWalker.nextNode(), n++) {
         if (!PAY_HEAD.test(node.nodeValue || '') || !node.parentElement || !vis(node.parentElement)) continue;
         // A footer's 'Payment Options' link or a carousel card is the site telling you how you can pay, not a
         // checkout's payment step: two home pages ended their runs as DONE before the first step.
-        if (node.parentElement.closest(CHROME_SEL) || inCarousel(node.parentElement)) continue;
+        if (node.parentElement.closest(PAY_SKIP) || inCarousel(node.parentElement)) continue;
         let head = node.parentElement;
         while (head.parentElement && head !== document.body && !head.nextElementSibling) head = head.parentElement;
         const block = head.nextElementSibling;
@@ -1690,7 +1694,7 @@ JS_SCAN = (
     const logos = new Set();
     for (const img of document.querySelectorAll('[class*="payment" i] img, [id*="payment" i] img')) {
         if (logos.size >= 20) break;
-        if (img.closest(CHROME_SEL) || inCarousel(img)) continue;  // a footer's 'we accept' row
+        if (img.closest(PAY_SKIP) || inCarousel(img)) continue;  // a footer's 'we accept' row
         const name = vis(img) ? logoName(img) : '';
         if (name) logos.add(name.slice(0, 80));
     }
