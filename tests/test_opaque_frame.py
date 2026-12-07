@@ -124,3 +124,67 @@ def test_a_frame_popup_closes_on_a_click_beside_its_frame(tmp_path: Path) -> Non
         return before, await cdp_guard._dismiss_frame_popup(page)
 
     assert on_page(CLOSES_ON_BACKDROP, tmp_path, check) == (True, True)
+
+
+# A cart drawn in a same-origin frame with no src: the page itself is only the header, the footer and a chat button.
+# The scan read the frame, but its controls have no xpath the page can act on, so the list the model saw was 61 header
+# and footer links; it said nothing led on and went off to configure another product for 30 steps.
+CART_IN_FRAME = """<!doctype html><html><body><header><a href="/">Store</a><a href="/cart">Cart 3</a></header>
+<main><button>Need help? Let's chat</button>
+<iframe style="width: 90vw; height: 80vh; border: 0" srcdoc="<h1>Cart</h1>
+<a href='#'>Surface Pro</a><a href='#'>Remove</a><a href='#'>Save for later</a>
+<a href='#'>Surface Laptop</a><a href='#'>Remove</a><a href='#'>Save for later</a>
+<a href='#'>Keep shopping</a><button>Check out with an account</button><button>Check out as a guest</button>"></iframe>
+</main><footer>""" + "".join(f'<a href="/f{i}">Footer link {i}</a>' for i in range(40)) + "</footer></body></html>"
+
+
+@needs_chrome
+def test_controls_in_a_readable_frame_are_marked(tmp_path: Path) -> None:
+    controls = on_page(CART_IN_FRAME, tmp_path, scan_dom).get("controls") or []
+    framed = {c.get("text") for c in controls if c.get("in_frame")}
+    assert {"Check out as a guest", "Keep shopping"} <= framed
+    assert not any(c.get("in_frame") for c in controls if c.get("text") == "Need help? Let's chat")
+
+
+def _frame_page(body_controls: int) -> dict[str, Any]:
+    nav = [{"tag": "a", "text": f"Footer link {i}", "xpath": f"/html[1]/body[1]/footer[1]/a[{i}]", "region": "footer"}
+           for i in range(40)]  # fmt: skip
+    body = [{"tag": "button", "text": f"Body {i}", "xpath": f"/html[1]/body[1]/main[1]/button[{i}]"}
+            for i in range(body_controls)]  # fmt: skip
+    framed = [{"tag": "button", "text": t, "in_frame": True} for t in
+              ("Remove", "Save for later", "Remove", "Save for later", "Keep shopping", "Check out as a guest")]
+    return {"controls": [*nav, *body, *framed]}
+
+
+def _observe_returning(asked: list[str]) -> Any:
+    async def observe(instruction: str, **_options: Any) -> Any:
+        asked.append(instruction)
+        return SimpleNamespace(data=[SimpleNamespace(selector="xpath=//iframe//button[2]", description="Check out as a guest",
+                                                     method="click", arguments=[])])  # fmt: skip
+
+    return SimpleNamespace(observe=observe)
+
+
+def test_observe_is_asked_when_a_readable_frame_holds_the_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    dom = _frame_page(body_controls=1)
+
+    async def fake_scan(_page: Any) -> dict[str, Any]:
+        return dom
+
+    asked: list[str] = []
+    monkeypatch.setattr(cdp_guard, "scan_dom", fake_scan)
+    observed = asyncio.run(cdp_observe(_observe_returning(asked), FakePage(), from_dom=True))
+    assert asked and [a.description for a in observed.actions] == ["Check out as a guest"]
+
+
+def test_a_page_with_its_own_body_keeps_the_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A product page with a small same-origin widget frame (reviews, a size guide) is still read from the scan."""
+    dom = _frame_page(body_controls=8)
+
+    async def fake_scan(_page: Any) -> dict[str, Any]:
+        return dom
+
+    asked: list[str] = []
+    monkeypatch.setattr(cdp_guard, "scan_dom", fake_scan)
+    observed = asyncio.run(cdp_observe(_observe_returning(asked), FakePage(), from_dom=True))
+    assert not asked and any("Body 0" in a.description for a in observed.actions)

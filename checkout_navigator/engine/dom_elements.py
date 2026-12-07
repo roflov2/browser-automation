@@ -280,6 +280,19 @@ def usable(control: dict[str, Any]) -> bool:
     return not (control.get("a11y_hidden") and not control.get("in_popup") and not control.get("in_view"))
 
 
+FRAME_HOLDS_PAGE = 6  # named controls in a frame, and fewer usable body controls beside it, that make the page the frame's
+
+
+def frame_holds_page(dom: dict[str, Any]) -> bool:
+    """The page's own controls are in a same-origin frame (a cart drawn in an <iframe> with no src: its items, 'Check out
+    as a guest'), and the main document beside it offers few outside its header and footer. The scan reads the frame
+    but cannot act on it (no xpath), so a list built from the scan is only header and footer links."""
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    framed = sum(1 for c in controls if c.get("in_frame") and _name(c))
+    body = sum(1 for c in controls if not c.get("region") and usable(c))
+    return framed >= FRAME_HOLDS_PAGE and body < FRAME_HOLDS_PAGE
+
+
 # A product option drawn as a plain link or button: its text is the option ('8', '3XS') and only its own label names the
 # group ('Size 8, available', 'Select colour Black'). Unmarked, it ranked as a generic link: 78th of 80 controls, below
 # the 40 the model is shown, behind colour swatches, review filters and recommended products, so 'Add To Bag' answered

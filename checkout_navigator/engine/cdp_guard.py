@@ -31,7 +31,7 @@ from urllib.parse import unquote, urlparse
 from stagehand import LLMGenerateCallback, Stagehand, local_browser
 
 from checkout_navigator.config import SITE_HINTS_PATH, NavigatorConfig
-from checkout_navigator.engine.dom_elements import MAX_ELEMENTS, dom_actions
+from checkout_navigator.engine.dom_elements import MAX_ELEMENTS, dom_actions, frame_holds_page
 
 log = logging.getLogger(__name__)
 
@@ -1558,6 +1558,7 @@ JS_SCAN = (
             // its xpath (main document only: a frame's xpath cannot be acted on from the page), the page chrome it
             // sits in, and its position.
             if (doc === document) control.xpath = inShadow(el) ? hopXpath(el) : popupXpath(proxy || el);
+            else control.in_frame = true;  // read from a same-origin frame: listed by observe(), not the scan
             if (tag === 'a') control.href = (el.getAttribute('href') || '').slice(0, 200);
             if (proxy) control.text = text;  // the card's words: the input itself has none
             const chrome = inOpenPanel(el) ? ''
@@ -1935,6 +1936,9 @@ async def cdp_observe(
     if dom and dom.get("opaque_frame") and len(actions) < FEW_ELEMENTS_BESIDE_A_FRAME:
         log.info("  a large frame the scan cannot read fills the page (%d other elements); asking observe()",
                  len(actions))  # fmt: skip
+        actions = []
+    if dom and actions and frame_holds_page(dom):
+        log.info("  a frame holds the page's own controls and the page beside it has few of its own; asking observe()")
         actions = []
     if from_dom and actions and dom and dom.get("frame_popup"):
         if await _dismiss_frame_popup(page):
