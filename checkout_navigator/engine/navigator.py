@@ -408,6 +408,41 @@ def refuse_account_creation(instruction: str, target: Any) -> None:
         )
 
 
+GUEST_CHECKOUT = re.compile(
+    r"^\W*(?:(?:continue|check\s?out|proceed|shop|buy)\s+as\s+(?:a\s+)?guest|guest\s+check\s?out)\b", re.IGNORECASE
+)
+ACCOUNT_PATH = re.compile(
+    r"^\W*(?:(?:sign|log)\s*-?\s*in|continue\s+with\s+(?:(?:your\s+)?e-?mail|google|facebook|apple|phone|mobile)"
+    r"|continue\s+to\s+(?:sign|log)\s*-?\s*in)\b",
+    re.IGNORECASE,
+)
+
+
+def refuse_account_path(instruction: str, target: Any, observed: Observation | None) -> None:
+    """While the page lists a guest checkout control, a click on the account path ('Continue with Email', 'Sign in',
+    'Continue with Google') is refused, naming the guest one: the model took 'Continue with Email' beside 'Checkout As
+    Guest', landed on a sign-up form and reported that only registered shoppers could go on. Typing the email is
+    never refused (many guest flows take it first), and with no guest control the account path is the only way on."""
+    if observed is None or not CLICK_VERB.search(instruction):
+        return
+    labels = QUOTED_LABEL.findall(instruction)
+    named = labels[0] if labels else ""
+    if not named and target is not None:
+        named = str(getattr(target, "description", "") or "")
+        if own := OWN_NAME.match(named):
+            named = own.group("name")
+    if not ACCOUNT_PATH.match(named):
+        return
+    guest = [
+        name
+        for c in observed.dom.get("controls") or []
+        if isinstance(c, dict) and not c.get("disabled") and c.get("unavailable") != "disabled"
+        for name in [" ".join(str(c.get("text") or c.get("label") or "").split())]
+        if GUEST_CHECKOUT.match(name)
+    ]
+    if guest:
+        raise SelfExplainedRefusal(f"this page offers '{guest[0]}': click that to check out as a guest, not '{named}'")
+
 def popup_target(instruction: str, observed: Observation | None) -> Action | None:
     """For a click that names one of the open popup's buttons ('Click the 'Review cart' button') and has no observed
     target: that button, by the xpath the DOM scan read, so cdp_act clicks it without a resolving observe() (which
@@ -735,6 +770,7 @@ async def do_step(
     refuse_closing_step_dialog(instruction, decision.target, observed)
     refuse_newsletter(instruction, decision.target, observed)
     refuse_account_creation(instruction, decision.target)
+    refuse_account_path(instruction, decision.target, observed)
     dom = observed.dom if observed is not None else {}
     archetype = context.get("archetype")
     if refusal := (
