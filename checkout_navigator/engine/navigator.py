@@ -768,7 +768,7 @@ async def do_step(
     refuse_newsletter(instruction, decision.target, observed)
     refuse_account_creation(instruction, decision.target)
     refuse_account_path(instruction, decision.target, observed)
-    dom =observed.dom if observed is not None else {}
+    dom = observed.dom if observed is not None else {}
     archetype = context.get("archetype")
     if refusal := (
         collection_refusal(instruction, decision.target, dom, archetype)
