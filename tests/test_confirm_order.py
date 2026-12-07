@@ -56,3 +56,21 @@ def test_without_a_purchase_button_on_the_page_it_is_only_stuck() -> None:
     link = SimpleNamespace(description="'Continue' button", method="click")
     outcome = _blocked_outcome(_decision(reason), Observation(actions=[link]), {})
     assert outcome is not None and outcome.stuck and not outcome.purchase_next
+
+
+# A product card's link text, read live from the page (negations are not stripped there): a promo line said what not
+# to pay, and the brake ended the run as DONE on a product listing.
+@pytest.mark.parametrize(
+    "text",
+    ["CARSON 2.05kW Portable Air Conditioner, with Fan & Dehumidifier Mode $ 291 .65 Don't Pay $499 Sponsored",
+     "Wireless Speaker $129 Don\u2019t pay $199", "Desk Lamp $45 or pay $11.25 per fortnight",
+     "Ergonomic Chair $299 or 4 interest-free payments, pay $74.75 today", "Kettle $60 pay $15 x 4",
+     "Toaster $80 pay $20 fortnightly"],
+)  # fmt: skip
+def test_a_price_line_in_a_product_card_is_not_a_payment(text: str) -> None:
+    assert final_purchase_match(text, strip_negations=False) is None
+
+
+@pytest.mark.parametrize("text", ["Pay $42.49", "PAY $4", "Pay $1,299.00 now", "Confirm and pay"])
+def test_a_pay_amount_button_still_brakes(text: str) -> None:
+    assert final_purchase_match(text, strip_negations=False) is not None

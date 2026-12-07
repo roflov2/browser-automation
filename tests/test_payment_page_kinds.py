@@ -94,3 +94,30 @@ def test_a_text_less_tile_is_named_from_its_image(tmp_path: Path) -> None:
     names = [str(c.get("text") or "") for c in dom["controls"] if c.get("tag") == "a"]
     assert any("GooglePay" in n for n in names), names
     assert any("paypal" in n.lower() for n in names if n.startswith("Pay Now")), names
+
+
+# A home page's footer says how you can pay: a 'Payment Options' link in its link columns and a row of payment logos.
+# Read as a payment step, it ended two runs as DONE before their first step.
+FOOTER_LOGOS = (
+    '<footer><nav><ul><li><p><a href="/help/payment-options">Payment Options</a></p></li>'
+    '<li><p><a href="/help/delivery">Delivery</a></p></li></ul></nav><div class="payment-logos">'
+    + "".join(f'<div class="logo-sm"><img alt="{a}" src="/{a}.svg" width="40" height="24"></div>'
+              for a in ["Visa", "Mastercard", "Amex", "PayPal", "Afterpay", "Apple Pay", "Google pay", "Humm"])
+    + "</div></footer>"
+)
+HOME = '<!doctype html><html><body><header><a href="/cart">Cart</a></header><main>{main}</main>{footer}</body></html>'
+PRODUCTS = '<h2>Gifts for everyone</h2>' + '<a href="/p/1">Wireless Speaker $129</a>' * 6
+
+
+@needs_chrome
+@pytest.mark.parametrize(
+    "main",
+    [PRODUCTS,
+     PRODUCTS + '<div class="services-card"><a href="/payment-options"><h3>Payment options</h3></a>'
+     "<p>See all the ways you can pay when you shop online or in-store.</p></div>"],
+    ids=["footer-link-and-logos", "content-card-and-footer-logos"],
+)  # fmt: skip
+def test_a_home_pages_ways_to_pay_are_not_a_payment_step(main: str, tmp_path: Path) -> None:
+    dom = on_page(HOME.format(main=main, footer=FOOTER_LOGOS), tmp_path, scan_dom)
+    assert payment_options(dom) == set(), (dom.get("payment_section"), dom.get("payment_logos"))
+    assert not checkout_signals([], Observation(dom=dom)).at_checkout

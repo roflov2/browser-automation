@@ -128,7 +128,13 @@ FINAL_PURCHASE = re.compile(
     r"\bpay\s*now\b|\bplace\s*(my\s*|your\s*)?order\b|\bcomplete\s*(my\s*|the\s*)?(purchase|order|booking|payment)\b"
     r"|\bsubmit\s*(my\s*)?(payment|order)\b|\bconfirm\s*(and|&|\+)\s*pay\b|\bpay\s*(securely|and\s*book)\b"
     # "Buy now" is deliberately absent: on product pages it is an express route TO checkout, not a payment.
-    r"|\bpurchase\s*now\b|\bpay\s*\$\s*\d|\bpay\s*(a\$|aud|usd)\s*\d|\bconfirm\s*(the\s*)?booking\b"
+    # 'Pay $42.49', but not a product card's price line, read live where negations stay: 'Don't Pay $499' (a promo)
+    # braked on a listing and ended the run as DONE; nor an instalment offer ('or pay $11.25 per fortnight').
+    r"|\bpurchase\s*now\b"
+    r"|(?<!n't )(?<!n’t )(?<!not )\bpay\s*(?:\$|a\$|aud|usd)\s*[\d.,]++"
+    r"(?!\s*(?:/|per\b|a\s+(?:week|fortnight|month)|weekly|fortnightly|monthly|x\s*\d|in\s+\d|over\b|for\s+\d"
+    r"|instal|interest|today\b))"
+    r"|\bconfirm\s*(the\s*)?booking\b"
     r"|\bbook\s*and\s*pay\b|\bauthori[sz]e\s*payment\b"
     # A checkout's 'CONFIRM ORDER' places it (it was clicked on a payment page), but not 'Confirm order details'.
     r"|\bconfirm\s*(?:my\s*|your\s*|the\s*)?order\b(?!\s*(?:details|summary|information|below)\b)",
@@ -1670,6 +1676,9 @@ JS_SCAN = (
     const payWalker = document.body ? document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT) : null;
     for (let node = payWalker && payWalker.nextNode(), n = 0; node && n < 20000; node = payWalker.nextNode(), n++) {
         if (!PAY_HEAD.test(node.nodeValue || '') || !node.parentElement || !vis(node.parentElement)) continue;
+        // A footer's 'Payment Options' link or a carousel card is the site telling you how you can pay, not a
+        // checkout's payment step: two home pages ended their runs as DONE before the first step.
+        if (node.parentElement.closest(CHROME_SEL) || inCarousel(node.parentElement)) continue;
         let head = node.parentElement;
         while (head.parentElement && head !== document.body && !head.nextElementSibling) head = head.parentElement;
         const block = head.nextElementSibling;
@@ -1681,6 +1690,7 @@ JS_SCAN = (
     const logos = new Set();
     for (const img of document.querySelectorAll('[class*="payment" i] img, [id*="payment" i] img')) {
         if (logos.size >= 20) break;
+        if (img.closest(CHROME_SEL) || inCarousel(img)) continue;  // a footer's 'we accept' row
         const name = vis(img) ? logoName(img) : '';
         if (name) logos.add(name.slice(0, 80));
     }
