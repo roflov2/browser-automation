@@ -76,3 +76,18 @@ def test_capped_recovery_neither_scrolls_nor_observes_again(monkeypatch: pytest.
     assert results == [True, True, False]
     assert len(scrolls) == 2
     assert history[-1].startswith("step 8: 3 actions in a row changed nothing on this page.")
+
+
+def test_with_a_cart_panel_open_it_names_the_panels_button_not_close() -> None:
+    """A bag panel ('Item added to shopping cart') whose 'View cart' the close refusal named 13 times; the stagnation
+    note then said to close the popup, contradicting it."""
+    from checkout_navigator.engine.cdp_guard import Observation  # noqa: PLC0415
+
+    controls = [{"tag": "button", "text": "Close", "in_dialog": True, "xpath": "/html/body/div[9]/button[1]"},
+                {"tag": "a", "text": "View cart", "in_dialog": True, "xpath": "/html/body/div[9]/a[1]"}]  # fmt: skip
+    dom = {"overlay": True, "overlay_text": "Item added to shopping cart Christmas Candy Canes", "dialogs": 1,
+           "controls": controls}  # fmt: skip
+    guard = Stagnation()
+    guard.count = 13
+    message = guard.message(Observation(dom=dom))
+    assert "'View cart'" in message and "close it" not in message, message

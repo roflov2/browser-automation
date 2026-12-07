@@ -181,6 +181,9 @@ class BrowserConfig:
     proxy_server: str | None = None
     proxy_bypass: str | None = None
     viewport: tuple[int, int] = (1440, 1000)
+    # Extra Chrome flags (CHROME_ARGS, space separated). At 150% display scaling the headed window was 1267x637 CSS px,
+    # not the viewport above, and a checkout showed its narrow layout; '--force-device-scale-factor=1' gives 1424x905.
+    chrome_args: tuple[str, ...] = ()
     # Clear the start site's cookies and storage before the first navigation, so an earlier run's cart is gone. The
     # rest of the profile (the Microsoft network sign-in) is kept.
     clear_site_data: bool = True
@@ -279,6 +282,7 @@ def load_config(**overrides: Any) -> NavigatorConfig:
         proxy_server=_env("BROWSER_PROXY_SERVER"),
         proxy_bypass=_env("BROWSER_PROXY_BYPASS"),
         clear_site_data=_env_bool("CLEAR_SITE_DATA", True),
+        chrome_args=tuple((_env("CHROME_ARGS") or "").split()),
     )
 
     values: dict[str, Any] = {

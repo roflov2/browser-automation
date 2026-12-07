@@ -48,11 +48,14 @@ PAYMENT_ACTION = re.compile(
     r"\bplace\s*(my\s*|your\s*)?order\b|\bpay\s*now\b|\bcomplete\s*(my\s*)?purchase\b|\bpay\s*with\s*card\b"
     r"|\bsubmit\s*payment\b|\bconfirm\s*(and|&)\s*pay\b|\buse\s+this\s+payment\s+method\b"
     r"|\bconfirm\s*(?:my\s*|your\s*|the\s*)?order\b(?!\s*(?:details|summary|information|below)\b)"
-    # 'Pay $42.49', but not an instalment offer on a product page ('or pay $5.31 per fortnight', 'pay $10 x 4').
-    r"|\bpay\s*\$\s*[\d.,]++(?!\s*(?:/|per\b|a\s+(?:week|fortnight|month)|weekly|fortnightly|monthly|x\s*\d"
+    # 'Pay $42.49', but not an instalment offer on a product page ('or pay $5.31 per fortnight', 'pay $10 x 4'), nor a
+    # product card's promo ('Don't Pay $499').
+    r"|(?<!n't )(?<!n’t )(?<!not )\bpay\s*\$\s*[\d.,]++"
+    r"(?!\s*(?:/|per\b|a\s+(?:week|fortnight|month)|weekly|fortnightly|monthly|x\s*\d"
     r"|in\s+\d|over\b|for\s+\d|instal|interest|today\b))",
     re.IGNORECASE,
 )
+PAY_AMOUNT = re.compile(r"^pay\s*\$")
 # A payment action is a button: the payment wall's own submit. Links and text ('Learn more about paying later') are not.
 BUTTON_ROLES = ("button",)
 # One frame holding card number, expiry and CVC together (Stripe's Payment Element: 'Secure payment input frame').
@@ -193,6 +196,11 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
             and (m := PAYMENT_ACTION.search(description)) is not None
         ):
             actions.add(" ".join(m.group(0).lower().split()))
+    # A checkout has one total to pay. Several different 'pay $N' amounts are a listing's product cards ('Pay $416.99',
+    # 'Pay $469', 'Pay $649'...): five of them ended a run as DONE on a category page.
+    amounts = {a for a in actions if PAY_AMOUNT.match(a)}
+    if len(amounts) > 1:
+        actions -= amounts
     return CheckoutSignals(tuple(sorted(processors)), tuple(sorted(inputs)), tuple(sorted(actions)))
 
 

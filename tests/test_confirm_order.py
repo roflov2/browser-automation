@@ -74,3 +74,18 @@ def test_a_price_line_in_a_product_card_is_not_a_payment(text: str) -> None:
 @pytest.mark.parametrize("text", ["Pay $42.49", "PAY $4", "Pay $1,299.00 now", "Confirm and pay"])
 def test_a_pay_amount_button_still_brakes(text: str) -> None:
     assert final_purchase_match(text, strip_negations=False) is not None
+
+
+# A category page's product cards are buttons whose text carries prices: 'Don't Pay $499', 'SRP'. Five different
+# amounts counted as five payment actions and ended the run as DONE on a listing.
+def test_product_card_price_buttons_are_not_payment_actions() -> None:
+    cards = ["Air Conditioner $ 269 SRP $499.99 Don't Pay $499", "Heater $ 389 Pay $416.99", "Fan $ 49 Pay $469",
+             "Dehumidifier $ 199 Pay $649", "Purifier $ 299 Pay $699"]  # fmt: skip
+    controls = [{"tag": "button", "text": text} for text in cards]
+    signals = checkout_signals([], Observation(dom={"controls": controls}))
+    assert signals.action_signals == () and not signals.at_checkout, signals.summary()
+
+
+def test_one_pay_amount_button_is_still_a_payment_action() -> None:
+    signals = checkout_signals([], Observation(dom={"controls": [{"tag": "button", "text": "Pay $42.49"}]}))
+    assert signals.action_signals == ("pay $42.49",)
