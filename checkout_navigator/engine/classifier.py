@@ -154,6 +154,13 @@ def _is_payment_button(control: dict[str, Any]) -> bool:
             or str(control.get("type") or "").lower() in ("submit", "button"))  # fmt: skip
 
 
+# A payment action is a button that can be pressed. Not a disabled one: a guest-details step's 'CONFIRM & PAY' is a
+# <button disabled> until the form is done. Not a choice: a 'Pay Now | Instalments' radio toggle says when to pay.
+# Both ended a run as DONE on an empty details form. A choice in the element list reads "'Group' option 'Pay Now'" or
+# "'Pay Now' radio".
+CHOICE_HEAD = re.compile(r"'\s+(?:option|radio|checkbox)\b")
+
+
 def checkout_signals(frames: Sequence[str], observed: Observation, url: str = "") -> CheckoutSignals:
     """Pure function over the page's frames, DOM scan and observed elements."""
     processors = {m.group(0).lower() for f in frames if (m := PAYMENT_PROCESSORS.search(f))}
@@ -184,15 +191,19 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
         submit = str(control.get("type") or "").lower() in ("submit", "button", "image")
         if (control.get("tag") in ("input", "select", "textarea") and not submit) or control.get("role") == "combobox":
             inputs |= _card_kinds(label)
-        elif _is_payment_button(control) and (m := PAYMENT_ACTION.search(label)) is not None:
+        elif (_is_payment_button(control) and not control.get("disabled") and not control.get("unavailable")
+              and (m := PAYMENT_ACTION.search(label)) is not None):  # fmt: skip
             actions.add(" ".join(m.group(0).lower().split()))
-    for action in observed.actions:
+    for index, action in enumerate(observed.actions):
         description = str(getattr(action, "description", "") or "")
         method = str(getattr(action, "method", "") or "")
+        head = description.split("(", maxsplit=1)[0]
         if method in ("fill", "type"):
             inputs |= _card_kinds(description)
         elif (
-            "link" not in description.split("(", maxsplit=1)[0]
+            "link" not in head
+            and index not in observed.unavailable
+            and not CHOICE_HEAD.search(head)
             and (m := PAYMENT_ACTION.search(description)) is not None
         ):
             actions.add(" ".join(m.group(0).lower().split()))

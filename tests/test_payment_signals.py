@@ -11,6 +11,7 @@ from browser_page import needs_chrome, on_page
 
 from checkout_navigator.engine.cdp_guard import Observation, scan_dom
 from checkout_navigator.engine.classifier import PAYMENT_ACTION, checkout_signals
+from checkout_navigator.engine.dom_elements import dom_actions
 
 
 @pytest.mark.parametrize("text", ["Pay $42.49", "PAY $9.95 NOW", "Pay now", "Place order", "Confirm & pay"])
@@ -108,3 +109,37 @@ def test_three_kinds_of_payment_under_a_payment_heading_are_the_wall() -> None:
 )  # fmt: skip
 def test_express_buttons_or_two_kinds_alone_are_not(dom: dict[str, Any]) -> None:
     assert not checkout_signals([], Observation(dom=dom)).at_checkout
+
+
+# A guest-details step (EB Games): the order summary's 'CONFIRM & PAY' is a <button disabled> until the form is done,
+# and a 'Pay Now | Instalments' radio toggle sits further down. Counted as two payment actions, they ended the run as
+# DONE with every field empty and no payment form on the page.
+GUEST_DETAILS = [
+    {"tag": "input", "type": "text", "label": "First name", "required": True, "xpath": "/html[1]/body[1]/input[1]"},
+    {"tag": "button", "text": "DONE", "xpath": "/html[1]/body[1]/button[1]"},
+    {"tag": "input", "type": "radio", "text": "Pay Now", "label": "payment-when-toggle | Pay Now",
+     "choice": True, "group": "payment-when-toggle", "option": "Pay Now", "xpath": "/html[1]/body[1]/label[1]"},
+    {"tag": "input", "type": "radio", "text": "Instalments", "label": "payment-when-toggle | Instalments",
+     "choice": True, "group": "payment-when-toggle", "option": "Instalments", "xpath": "/html[1]/body[1]/label[2]"},
+    {"tag": "button", "text": "CONFIRM & PAY", "disabled": True, "unavailable": "disabled",
+     "xpath": "/html[1]/body[1]/button[2]"},
+]
+
+
+def test_a_disabled_pay_button_and_a_pay_now_choice_are_not_the_payment_wall() -> None:
+    dom = {"controls": GUEST_DETAILS}
+    signals = checkout_signals([], Observation(actions=dom_actions(dom), dom=dom))
+    assert not signals.action_signals and not signals.at_checkout
+
+
+def test_an_observed_pay_button_flagged_unavailable_is_not_a_payment_action() -> None:
+    actions = [SimpleNamespace(description="'Confirm & pay' button", method="click"),
+               SimpleNamespace(description="'Place order' button", method="click")]
+    observed = Observation(actions=actions, unavailable={0: "greyed out", 1: "disabled"})
+    assert not checkout_signals([], observed).action_signals
+
+
+def test_an_enabled_pay_button_still_counts() -> None:
+    controls = [{"tag": "input", "type": "text", "label": "Card number"}, {"tag": "button", "text": "Confirm & pay"}]
+    signals = checkout_signals([], Observation(dom={"controls": controls}))
+    assert signals.at_checkout and signals.action_signals == ("confirm & pay",)
