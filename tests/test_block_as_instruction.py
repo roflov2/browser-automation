@@ -10,7 +10,7 @@ from test_decision_call import NoStagehand, fake_llm, observation
 
 from checkout_navigator.engine.cdp_guard import SelfExplainedRefusal
 from checkout_navigator.engine.classifier import BLOCK_AS_INSTRUCTION, CREATE_ACCOUNT, determine_next_step
-from checkout_navigator.engine.navigator import refuse_account_creation
+from checkout_navigator.engine.navigator import refuse_account_creation, refuse_account_path
 
 
 @pytest.mark.parametrize(
@@ -129,3 +129,27 @@ def test_a_quoted_or_targeted_sign_up_is_still_refused() -> None:
                     arguments=[])  # fmt: skip
     with pytest.raises(SelfExplainedRefusal):
         refuse_account_creation("Click the button to continue", target)
+
+
+def _account_step(*labels: str) -> object:
+    from checkout_navigator.engine.cdp_guard import Observation  # noqa: PLC0415
+
+    return Observation(dom={"controls": [{"tag": "button", "text": label} for label in labels]})
+
+
+@pytest.mark.parametrize("label", ["Continue with Email", "Sign In", "Log in", "Continue with Google"])
+def test_the_account_path_is_refused_while_the_page_offers_a_guest_checkout(label: str) -> None:
+    """'We'll check if you have an account' over 'Continue with Email', with 'Checkout As Guest' below: the email path
+    opened a loyalty sign-up form, and the run ended BLOCKED as sign-in only."""
+    observed = _account_step("Continue with Email", "Sign In", "Checkout As Guest")
+    with pytest.raises(SelfExplainedRefusal, match="Checkout As Guest"):
+        refuse_account_path(f"Click the '{label}' button", None, observed)
+
+
+def test_the_guest_button_and_a_page_without_one_are_left_alone() -> None:
+    refuse_account_path("Click the 'Checkout As Guest' button", None, _account_step("Continue with Email", "Checkout As Guest"))
+    refuse_account_path("Click the 'Continue with Email' button", None, _account_step("Continue with Email"))
+    refuse_account_path("Click the 'Continue' button", None, _account_step("Continue", "Continue as guest"))
+    disabled = _account_step("Sign In")
+    disabled.dom["controls"].append({"tag": "button", "text": "Guest checkout", "disabled": True})
+    refuse_account_path("Click the 'Sign In' button", None, disabled)
