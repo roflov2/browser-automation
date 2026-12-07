@@ -282,7 +282,10 @@ BLOCK_AS_INSTRUCTION = re.compile(
 # Creating an account, joining or signing up is never a way to checkout (config.SYSTEM_PROMPT says so; this enforces it).
 CREATE_ACCOUNT = re.compile(
     r"create\s+(?:an?\s+|your\s+|my\s+)?account|\bsign\s*up\b|\bregister\b|\bjoin\s+(?:now|free|us|today)\b"
-    r"|open\s+an\s+account",
+    r"|open\s+an\s+account"
+    # 'JOIN ASOS & CHECKOUT', 'Join and checkout': joining on the way to checkout; 'Join ASOS': a label that is only
+    # 'Join' and the store's name.
+    r"|\bjoin\b[^|]{0,30}?(?:&|\band\b)\s*check\s*-?\s*out\b|(?:^|\|)\s*join\s+[\w.'-]+\s*(?:$|\|)",
     re.IGNORECASE,
 )
 
