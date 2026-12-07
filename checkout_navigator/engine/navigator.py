@@ -355,6 +355,88 @@ def refuse_closing_step_dialog(instruction: str, target: Any, observed: Observat
     raise SelfExplainedRefusal(f"this dialog is the next step: click '{(guest or steps)[0]}' instead of closing it")
 
 
+# The model's reason saying the payment step is on screen ('The payment step is showing on this page', 'reaching the
+# payment step goal'), not that it comes next ('continue to the payment step') or is not there yet.
+PAYMENT_CLAIM = re.compile(
+    r"\bpayment\s+(?:step|page|section|options?|methods?)\b(?!\s+(?:is|are)\s+not\b)[^.]{0,30}?"
+    r"\b(?:is|are)\s+(?:now\s+)?(?:showing|shown|visible|displayed|open)\b"
+    r"|\b(?:have|has)\s+reached\s+the\s+payment\b|\breaching\s+the\s+payment\s+step\s+goal\b"
+    r"|\b(?:is|are)\s+at\s+the\s+payment\b",
+    re.IGNORECASE,
+)
+
+
+def claims_payment_step(reason: str | None) -> bool:
+    """The model says the payment step is on screen: worth one more model-free look at the page."""
+    return bool(reason and PAYMENT_CLAIM.search(reason))
+
+
+PAYMENT_SETTLE_S = 2.5
+
+
+async def _second_look(
+    page: Any, step: int, decision: NextAction, elements: Observation, context: dict[str, Any], history: list[str],
+    entry: EntryClassification,
+) -> dict[str, Any] | None:
+    """When the model says the payment step is showing and the wall check said no, look once more after the page
+    settles (once per page): a checkout scanned 0.5 s after 'Continue' saw only its 'Edit' buttons, the payment section
+    rendered a moment later, and the run went on to edit its details and end BLOCKED. DONE only on real signals."""
+    said = f"{decision.reason or ''} {decision.blocked_reason or ''}"
+    if not claims_payment_step(said) or context.get("payment_second_look") == elements.url:
+        return None
+    context["payment_second_look"] = elements.url
+    await asyncio.sleep(PAYMENT_SETTLE_S)
+    again = Observation(dom=await scan_dom(page), url=await _url(page))
+    if await is_at_checkout(page, again):
+        log.info("  The model said the payment step shows; a second look %.1f s later confirms it", PAYMENT_SETTLE_S)
+        await snapshot(page, context, f"step-{step + 1:02d}_checkout-reached")
+        return _done("DONE", step, again.url or elements.url, history=history, entry=entry)
+    log.info("  The model said the payment step shows; a second look found no payment signals, going on")
+    return None
+
+
+# A field asking where to deliver, by its own name ('Enter your suburb or postcode', 'Suburb search').
+LOCATION_FIELD_NAME = re.compile(r"post\s*code|suburb|delivery\s+location|your\s+location", re.IGNORECASE)
+LOCATION_REFUSAL = "this panel asks where to deliver"
+ADDED_TO_CART_STEP = re.compile(r"\badd(?:ed)?\s+(?:\d+\s+items?\s+)?to\s+(?:cart|bag|basket|trolley)\b", re.IGNORECASE)
+
+
+def refuse_closing_location_panel(
+    instruction: str, target: Any, observed: Observation | None, context: dict[str, Any]
+) -> None:
+    """On a retail order, closing a panel that asks for a postcode or suburb is refused, naming its field: 'Add to
+    cart' opened a location dialog (and on another store a drawer the scan did not read as a dialog), the model closed
+    it and pressed 'Add to cart' again 13 times. The panel's field is an empty, clickable postcode or suburb field in
+    the open dialog, or anywhere in the page right after an add to cart; not one under the popup being closed, nor in
+    the header."""
+    if observed is None or context.get("archetype") not in RETAIL_ARCHETYPES or not CLICK_VERB.search(instruction):
+        return
+    labels = QUOTED_LABEL.findall(instruction)
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    own = OWN_NAME.match(target_text)
+    named = labels[0] if labels else (own.group("name") if own else instruction)
+    if not DISMISSES.search(named) or STEP_ACTION.search(named):
+        return
+    last = str(context.get("last_step") or "")
+    after_add = bool(ADDED_TO_CART_STEP.search(last)) or LOCATION_REFUSAL in last  # still, after its own refusal
+    fields = []
+    for index, action in enumerate(observed.actions):
+        description = str(getattr(action, "description", "") or "")
+        name = own.group("name") if (own := OWN_NAME.match(description)) else ""
+        notes = description[len(name) + 2:]
+        if (not name or not LOCATION_FIELD_NAME.search(name) or " field (empty" not in notes
+                or index in observed.blocked or index in observed.unavailable
+                or "header / navigation" in notes or "in the footer" in notes):
+            continue
+        if after_add or "in the open dialog" in notes:
+            fields.append(name)
+    if fields:
+        raise SelfExplainedRefusal(
+            f"{LOCATION_REFUSAL}: type %postcode% into the '{fields[0]}' field, choose the matching "
+            "suggestion, then its Save / Confirm button. Closing it leaves the item out of the cart"
+        )
+
+
 def refuse_newsletter(instruction: str, target: Any, observed: Observation | None) -> None:
     """A click on a newsletter / loyalty sign-up band's button, or typing into its field, is refused: it is not the
     checkout (an email typed into a footer band, then 'Go', opened a 'Join / Sign in' panel and ended the run)."""
@@ -768,6 +850,7 @@ async def do_step(
     instruction = decision.instruction or "Click the primary button that continues to the next step"
     refuse_closing_cart_panel(instruction, decision.target, observed)
     refuse_closing_step_dialog(instruction, decision.target, observed)
+    refuse_closing_location_panel(instruction, decision.target, observed, context)
     refuse_newsletter(instruction, decision.target, observed)
     refuse_account_creation(instruction, decision.target)
     refuse_account_path(instruction, decision.target, observed)
@@ -1100,6 +1183,7 @@ async def _act(
         log.info("  Refused: %s", message)
         history.append(f"step {step}: {decision.instruction} refused: {message}")
         return None
+    context["last_step"] = history[-1] if history else ""
     try:
         done = await do_step(stagehand, page, decision, context, elements)
         if await _url(page) != url_before:
@@ -1980,6 +2064,8 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         await snapshot(
             page, context, f"step-{step + 1:02d}_{decision.instruction or ('stuck' if decision.stuck else 'blocked')}"
         )
+        if (result := await _second_look(page, step, decision, elements, context, history, entry)) is not None:
+            return result
         if (result := _decision_end(decision, step, elements.url, history, entry)) is not None:
             return result
         if decision.stuck:
