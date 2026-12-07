@@ -890,7 +890,10 @@ JS_UNAVAILABLE = (
         }
         const own = el.tagName === 'SELECT' ? '' : (el.innerText || '');  // a <select>'s text is all its options
         if (SOLD_OUT.test((own + ' ' + (label ? label.innerText : '')).slice(0, 200))) return 'sold out';
-        const cls = n => typeof n.className === 'string' ? n.className : (n.getAttribute('class') || '');
+        // A utility class with a state variant ('disabled:cursor-not-allowed', 'disabled:bg-...-disabled') styles the
+        // element only while it is disabled: not a state. Every button on a page built that way read as greyed out.
+        const cls = n => (typeof n.className === 'string' ? n.className : (n.getAttribute('class') || ''))
+            .split(/\s+/).filter(t => !t.includes(':')).join(' ');
         if (nodes.some(n => UNAVAILABLE_CLASS.test(cls(n)))) return 'greyed out';
         let opacity = 1;
         for (let n = el, i = 0; n && n.nodeType === 1 && i < 4; n = n.parentElement, i++) opacity *= ownOpacity(n, view.getComputedStyle(n));
@@ -1426,8 +1429,12 @@ JS_SCAN = (
     // its options are other products', never this product's. Found as the nearest section, a few levels up, that
     // opens with a heading in that wording; '' when there is none.
     const CROSS_SELL = /^\s*(?:often|frequently)\s+bought\s+together|^\s*(?:you\s+(?:may|might)\s+also\s+(?:like|love)|complete\s+the\s+look|customers\s+(?:also|who)\s+(?:bought|viewed)|pairs?\s+(?:well\s+)?with|recommended\s+for\s+you|similar\s+(?:items|products)|related\s+products|shop\s+the\s+look)\b/i;
+    // The climb stops at a box holding the page's own title (<h1>): a grid whose left column (gallery, then 'You May
+    // Also Like') comes before the product's title and 'Add to Cart' opens with the recommendation's heading.
     const crossSell = el => {
         for (let n = el.parentElement, i = 0; n && n !== n.ownerDocument.body && i < 8; n = n.parentElement, i++) {
+            const title = n.querySelector('h1');
+            if (title && !CROSS_SELL.test(title.innerText || '')) return '';
             const head = n.querySelector('h1, h2, h3, h4, h5, [role="heading"], [class*="title" i], [class*="heading" i]');
             if (head && !head.contains(el) && CROSS_SELL.test(head.innerText || '')) return clean(head.innerText).slice(0, 40);
         }

@@ -32,3 +32,35 @@ def test_a_bundle_widgets_dropdown_is_not_the_products_size(tmp_path: Path) -> N
     assert first_size < dropdown
     assert "another product's option" in names[dropdown]
     assert "Select Size 5-8" not in form_state(dom, url="https://shop.example/p/socks")
+
+
+# Kogan's product page: a two-column grid whose left column (the gallery, then 'You May Also Like') comes before the
+# right column (the title and 'Add to Cart') in the page. The grid's first heading is 'You May Also Like', so the
+# product's own Add to Cart was called another product's, and refused, for 30 steps.
+TWO_COLUMNS = """<!doctype html><html><body><main><div class="grid">
+<div class="left"><div class="gallery"><img alt="fan" width="300" height="300"></div>
+<section><h2>You May Also Like</h2><div class="card"><p class="name">Neck Fan</p><p>$37</p>
+<button>Add to Cart</button></div></section></div>
+<div class="right"><h1>Handheld Portable Fan</h1><p>$34.99</p><form><button>Add to Cart</button></form></div>
+</div></main></body></html>"""
+
+
+@needs_chrome
+def test_the_products_own_button_beside_a_recommendation_column_is_its_own(tmp_path: Path) -> None:
+    controls = [c for c in on_page(TWO_COLUMNS, tmp_path, scan_dom)["controls"] if c.get("text") == "Add to Cart"]
+    assert sorted(c.get("cross_sell") or "" for c in controls) == ["", "You May Also Like"]
+
+
+# A utility-class button: 'disabled:cursor-not-allowed disabled:bg-...-disabled' style the button only while it is
+# disabled. Read as a 'disabled' class, every button on Kogan's page (Add to Cart, Cart, Sign in) was greyed out.
+UTILITY_CLASSES = """<!doctype html><html><body><main><h1>Fan</h1><p>$11.99</p>
+<button class="branded-button cursor-pointer transition disabled:cursor-not-allowed disabled:border-border-button-disabled
+ disabled:bg-bg-button-solid-disabled bg-bg-button-primary-solid">Add to Cart</button>
+<button class="btn disabled">Buy now</button></main></body></html>"""
+
+
+@needs_chrome
+def test_a_disabled_state_variant_class_is_not_a_greyed_out_button(tmp_path: Path) -> None:
+    controls = {c.get("text"): c for c in on_page(UTILITY_CLASSES, tmp_path, scan_dom)["controls"]}
+    assert not controls["Add to Cart"].get("unavailable")
+    assert controls["Buy now"].get("unavailable") == "greyed out"
