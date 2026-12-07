@@ -55,7 +55,10 @@ def test_giving_up_without_a_real_block_is_stuck() -> None:
 
 
 @pytest.mark.parametrize(
-    "label", ["Create an account", "Proceed to create an account", "Sign up", "Register", "Join now"]
+    "label",
+    ["Create an account", "Proceed to create an account", "Sign up", "Register", "Join now",
+     # ASOS offered no guest checkout: 'JOIN ASOS & CHECKOUT' opened its sign-up form, filled to the date of birth.
+     "JOIN ASOS & CHECKOUT", "Join ASOS", "Join and checkout"],
 )
 def test_account_creation_is_refused(label: str) -> None:
     assert CREATE_ACCOUNT.search(label)
