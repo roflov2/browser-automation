@@ -1936,6 +1936,17 @@ JS_SCAN = (
         out.overlay = true; out.overlay_text = popups[0].text; out.popup_controls = popups[0].controls.slice(0, 12);
         out.overlay_long = popups[0].long;
     }
+    // A checkout progress indicator ('1 Bag ● 2 Deliver/Collect ○ 3 Address ○ 4 Payment'): a short step list that
+    // names Payment and at least two other checkout steps. A checkout step whose address says nothing of checkout
+    // (a '/default.aspx?action=delivery' page) is still a checkout step.
+    const STEP_WORDS = [/\b(?:bag|cart|basket|trolley)\b/i, /\b(?:deliver(?:y)?|shipping|collect(?:ion)?)\b/i,
+        /\b(?:address|details|customer|contact|information)\b/i, /\b(?:review|confirm(?:ation)?)\b/i];
+    for (const el of document.querySelectorAll('ol, ul, nav, [class*="progress" i], [class*="stepper" i], [class*="steps" i], [aria-label*="progress" i], [aria-label*="step" i]')) {
+        if (!vis(el) || el.closest('footer, [class*="footer" i]')) continue;
+        const t = clean(el.innerText || '');
+        if (t.length < 12 || t.length > 160 || !/\bpayment\b/i.test(t)) continue;
+        if (STEP_WORDS.filter(w => w.test(t)).length >= 2) { out.checkout_progress = t.slice(0, 120); break; }
+    }
     const headings = Array.from(document.querySelectorAll('h1, h2, [role="heading"]')).filter(vis);
     out.headings = headings.map(h => clean(h.innerText).slice(0, 80)).filter(Boolean).slice(0, 8);
     out.headings_stable = headings.filter(h => !inCarousel(h)).map(h => clean(h.innerText).slice(0, 80))
