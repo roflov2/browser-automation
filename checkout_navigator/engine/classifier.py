@@ -1588,6 +1588,11 @@ def delivery_method_line(dom: dict[str, Any], archetype: Any) -> str:
     delivery is shown but unavailable for this bag, the way on is a different product, as for one out of stock."""
     if archetype not in RETAIL_ARCHETYPES:
         return ""
+    if said := _not_deliverable_text(dom):
+        return (
+            f"- Delivery: the page says '{_shown(said, 100)}'. This item can't be delivered: go back to the bag, remove "
+            "it, and choose a different product; never collect"
+        )
     if unavailable := _delivery_unavailable(dom):
         return (
             f"- Delivery method: '{unavailable}' is unavailable for this bag (the item is collect-only). Remove the "
@@ -1680,6 +1685,11 @@ def collection_refusal(instruction: str, target: Any, dom: dict[str, Any], arche
     None off retail, or when the step chooses no such thing."""
     if archetype not in RETAIL_ARCHETYPES or (picked := collection_choice(instruction, target)) is None:
         return None
+    if said := _not_deliverable_text(dom):
+        return (
+            f"home delivery only, and this item can't be delivered (the page says '{_shown(said, 80)}'): go back to "
+            "the bag, remove it, and choose a different product; never choose pickup"
+        )
     delivery, _ = delivery_options(dom)
     named = f"'{delivery[0]}'" if delivery else ""
     choose = f"the home delivery option ({named})" if named else "the home delivery option"
@@ -1715,14 +1725,18 @@ DELIVERY_TAB = re.compile(r"^\s*(?:home\s+)?deliver(?:y|\s+to\s+(?:me|my\s+addre
 NOT_DELIVERABLE = re.compile(
     r"not\s+(?:available|eligible)\s+for\s+(?:home\s+)?delivery|(?:cannot|can'?t)\s+be\s+(?:delivered|shipped)"
     r"|unavailable\s+for\s+(?:home\s+)?delivery|collect(?:ion)?[\s-]+only\b"
-    r"|unable\s+to\s+(?:deliver|ship)\s+(?:it\s+|this\s+(?:item|order)\s+)?to\s+(?:this|the|your)\b",
+    r"|unable\s+to\s+(?:deliver|ship)\s+(?:it\s+|this\s+(?:item|order)\s+)?to\s+(?:this|the|your)\b"
+    # 'All products in your bag are unavailable for Ship To Address'; a delivery tile's '1/1 items unavailable'
+    r"|unavailable\s+for\s+(?:ship(?:ping)?|deliver(?:y)?)\b|\b\d+\s*/\s*\d+\s+items?\s+unavailable\b",
     re.IGNORECASE,
 )
 
 
 def _not_deliverable_text(dom: dict[str, Any]) -> str:
-    """The page's own words that an item cannot be delivered, or ''."""
-    texts = [*(dom.get("page_errors") or []), str(dom.get("overlay_text") or "")]
+    """The page's own words that an item cannot be delivered, or ''. Read from the page's messages, an open popup,
+    and anywhere in the page's text (`undeliverable`, scan_dom): a red line under a saved address card was in no
+    list and the run re-added the same address twice."""
+    texts = [*(dom.get("page_errors") or []), str(dom.get("overlay_text") or ""), str(dom.get("undeliverable") or "")]
     return next((str(t) for t in texts if NOT_DELIVERABLE.search(str(t))), "")
 
 

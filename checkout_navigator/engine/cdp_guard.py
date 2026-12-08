@@ -1915,6 +1915,11 @@ JS_SCAN = (
     const RETRY = /[^.!?]{0,60}\b(?:refresh\s+(?:the\s+page\s+)?to\s+try\s+again|please\s+(?:refresh|retry|try\s+again)|went\s+wrong,?\s+please\s+(?:retry|try\s+again))\b[^.!?]{0,20}[.!?]?/i;
     const retry = bodyText.match(RETRY);
     if (retry) out.retry_message = retry[0].trim().slice(0, 120);
+    // A line saying the bag cannot be delivered, wherever it sits ('All products in your bag are unavailable for Ship
+    // To Address' in red under a saved address card; a delivery tile's '1/1 items unavailable').
+    const UNDELIVERABLE = /[^.!?\n]{0,60}(?:unavailable\s+for\s+(?:ship(?:ping)?|deliver(?:y)?)\b|not\s+available\s+for\s+(?:home\s+)?delivery|(?:cannot|can'?t)\s+be\s+(?:shipped|delivered)|\b\d+\s*\/\s*\d+\s+items?\s+unavailable\b)[^.!?\n]{0,40}/i;
+    const undeliverable = bodyText.match(UNDELIVERABLE);
+    if (undeliverable) out.undeliverable = undeliverable[0].trim().slice(0, 140);
     const minimum = bodyText.match(DELIVERY_MIN) || bodyText.match(SPEND_MIN);
     if (minimum) out.delivery_minimum = minimum[0];
     const subtotal = bodyText.match(/\bsub-?\s?total\b[^$\d]{0,40}\$\s?([\d,]+(?:\.\d{2})?)/i);
