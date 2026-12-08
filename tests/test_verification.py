@@ -26,13 +26,24 @@ LOGIN_OFFERING_OTP = """<!doctype html><html><body><h2>Login</h2><input type="em
 <input type="password" aria-label="Password"><a href="#">Forgot Password?</a><button>LOGIN</button>
 <p>OR</p><button>LOGIN WITH ONE TIME PASSCODE</button><p>Login via mobile number with one time passcode.</p>
 <p>Not a member? Continue as guest</p></body></html>"""
+# A guest checkout whose 'Apply discount code' opened the promo box: its wording reads like a code prompt.
+DISCOUNT_BOX = """<!doctype html><html><body><h2>Delivery details</h2>
+<input type="text" aria-label="First name"><input type="text" aria-label="Last name"><input type="tel" aria-label="Mobile">
+<div class="promo"><h3>Discount code</h3><p>Enter the code without any space between letters</p>
+<input type="text" name="discountCode" placeholder="Discount code"><button>Apply</button></div>
+<button>Continue to payment</button></body></html>"""
+# A real code page that also shows a gift-card box: the code was sent, so it is a prompt.
+CODE_BESIDE_GIFT_CARD = """<!doctype html><html><body><h1>Check your email</h1>
+<p>We've sent a 6-digit code to your email.</p><input autocomplete="one-time-code" aria-label="Code">
+<input type="text" aria-label="Gift card number"><button>Verify</button></body></html>"""
 GUEST_PAGE = """<!doctype html><html><body><h2>Contact details</h2>
 <input type="email" aria-label="Email"><input type="text" aria-label="First name"><button>Continue</button></body></html>"""
 
 
 @needs_chrome
 @pytest.mark.parametrize(("html", "asked"), [(CODE_PAGE, True), (AUTOCOMPLETE_PAGE, True), (CARD_PAGE, False),
-                                             (GUEST_PAGE, False), (LOGIN_OFFERING_OTP, False)])  # fmt: skip
+                                             (GUEST_PAGE, False), (LOGIN_OFFERING_OTP, False),
+                                             (DISCOUNT_BOX, False), (CODE_BESIDE_GIFT_CARD, True)])  # fmt: skip
 def test_a_code_prompt_is_detected(tmp_path: Path, html: str, asked: bool) -> None:
     assert bool(on_page(html, tmp_path, code_requested)) is asked
 
