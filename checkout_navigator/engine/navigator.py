@@ -1275,27 +1275,67 @@ def click_key(decision: NextAction | None) -> str:
     return "|".join(" ".join(label.lower().split()) for label in labels) or " ".join(instruction.lower().split())
 
 
+def label_key(decision: NextAction | None) -> str:
+    """A click's first quoted label, for counting presses whose page stayed the same; else its `click_key`."""
+    key = click_key(decision)
+    labels = QUOTED_LABEL.findall(decision.instruction or "") if key and decision is not None else []
+    return f"label:{' '.join(labels[0].lower().split())}" if labels else key
+
+
+def element_list(observed: Observation) -> tuple[str, ...]:
+    """What the page offers, to tell whether a step changed it: the observed elements, and the scanned controls with
+    their values and checked state (a quantity '+' changes only a value), and the subtotal."""
+    names = tuple(str(getattr(a, "description", "") or "") for a in observed.actions)
+    controls = [c for c in observed.dom.get("controls") or [] if isinstance(c, dict)]
+    states = tuple(f"{c.get('text') or ''}|{c.get('label') or ''}|{c.get('value') or ''}|{c.get('checked') or ''}"
+                   for c in controls)  # fmt: skip
+    return (*names, *states, str(observed.dom.get("subtotal") or ""))
+
+
 @dataclass
 class RepeatGuard:
     """A click that changed nothing `limit` times on one page is not pressed again until something else changes the
     page: the press cannot work, and repeating it only spends the step budget (JB clicked 'Continue to shipping' five
-    times past a postcode error)."""
+    times past a postcode error). A click noted '-> ok' whose next look found the same URL and the same elements
+    changed nothing too (`settle`): attempt 4 pressed one 'Continue' under a minimum-order banner seven times."""
 
     limit: int = 2
     url: str = ""
     misses: dict[str, int] = field(default_factory=dict)
     unchosen: set[str] = field(default_factory=set)  # keys whose miss was an option the page would not select
+    stuck: dict[str, int] = field(default_factory=dict)  # label keys whose presses left the page as it was
+    pending: tuple[str, str, tuple[str, ...]] | None = None  # the last click: (label key, URL, elements before)
 
     def refused(self, url: str, decision: NextAction | None) -> bool:
         key = click_key(decision)
-        return bool(key) and url == self.url and self.misses.get(key, 0) >= self.limit
+        if not key or url != self.url:
+            return False
+        return self.misses.get(key, 0) >= self.limit or self.stuck.get(label_key(decision), 0) >= self.limit
 
-    def record(self, url: str, decision: NextAction | None, history_line: str) -> None:
-        """After a step on `url`: count a click that changed nothing; any step that changed the page clears the
-        other clicks' counts (the form is not what it was)."""
+    def settle(self, observed: Observation) -> None:
+        """The look after a click: the same URL and elements count the click as one more that changed nothing; a
+        changed page clears those counts."""
+        if self.pending is None:
+            return
+        key, url, before = self.pending
+        self.pending = None
+        if observed.url == url and element_list(observed) == before:
+            self.stuck[key] = self.stuck.get(key, 0) + 1
+        else:
+            self.stuck = {}
+
+    def record(
+        self, url: str, decision: NextAction | None, history_line: str, observed: Observation | None = None
+    ) -> None:
+        """After a step on `url` (observed as `observed` before it): count a click that changed nothing; any step that
+        changed the page clears the other clicks' counts (the form is not what it was)."""
         if url != self.url:
-            self.url, self.misses, self.unchosen = url, {}, set()
+            self.url, self.misses, self.unchosen, self.stuck = url, {}, set(), {}
         key = click_key(decision)
+        if key and observed is not None:
+            self.pending = (label_key(decision), url, element_list(observed))
+        elif not key:
+            self.stuck = {}
         if NO_EFFECT_NOTE.search(history_line):
             if key:
                 self.misses[key] = self.misses.get(key, 0) + 1
@@ -1313,6 +1353,8 @@ def repeat_message(
     `unchosen`: the presses were on an option the page would not select (a size, a colour)."""
     blockers = form_blockers(observed.dom, bool(context.get("address_pending")))
     line = f"it was pressed {limit} times on this page with no effect; don't press it again"
+    if said := next((str(e).strip() for e in observed.dom.get("page_errors") or [] if str(e).strip()), ""):
+        line = f"{line}. The page says '{' '.join(said.split())[:160]}'"
     if unchosen:
         line = f"{line}. The page does not accept that option. Choose another option of that group, or another colour"
     if blockers:
@@ -1350,6 +1392,7 @@ async def _act(
     hints: dict[str, Any] = context.get("hints") or {}
     url_before = elements.url
     repeats: RepeatGuard = context.setdefault("repeats", RepeatGuard())
+    repeats.settle(elements)
     if repeats.refused(url_before, decision):
         message = repeat_message(
             decision, elements, context, repeats.limit, unchosen=click_key(decision) in repeats.unchosen
@@ -1395,7 +1438,7 @@ async def _act(
     if extra := context.pop("step_notes", None):
         note = f"{note}; {'; '.join(extra)}"
     history.append(f"step {step}: {decision.instruction} -> {note}")
-    repeats.record(url_before, decision, history[-1])
+    repeats.record(url_before, decision, history[-1], elements)
     quick.record(decision, history[-1], elements)
     return None
 
