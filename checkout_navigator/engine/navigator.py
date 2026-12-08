@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from stagehand import Action
 
@@ -848,6 +848,51 @@ def refuse_business_detail(instruction: str, target: Any, archetype: Any) -> Non
         raise SelfExplainedRefusal(BUSINESS_REFUSAL)
 
 
+# A link from a checkout's order summary or item list back to a product: its address reads as a product page, or
+# its words count items or show a price ('HOME DELIVERY Standard Delivery 1 item').
+PRODUCT_HREF = re.compile(r"/(?:p|product|products|item|items|dp|pd)/|[-_/]\d{5,}(?:\.html?)?$|/[\w-]+-p\d+", re.IGNORECASE)
+ITEM_WORDS = re.compile(r"\b\d+\s+items?\b|\$\s?\d", re.IGNORECASE)
+LEAVING_CHECKOUT = (
+    "that link leaves the checkout for the product page; the item is already in the bag. Stay on this page: finish "
+    "this step's fields and choices, then its Continue button"
+)
+# A field whose only name is a numbered section heading ('2. DELIVERY & COLLECTION'): the section, not a field.
+NUMBERED_HEADING = re.compile(r"^\s*\d+\.\s+\S")
+HEADING_REFUSAL = (
+    "'{name}' is a section heading, not a field: click that section to open it, then type into the fields it shows"
+)
+
+
+def refuse_leaving_checkout(instruction: str, target: Any, observed: Observation | None, archetype: Any) -> None:
+    """On a retail checkout page, a click on an order-summary or item-list link that leads to a product page is
+    refused."""
+    if archetype not in RETAIL_ARCHETYPES or observed is None or not CLICK_VERB.search(instruction):
+        return
+    if not on_checkout_page(observed.dom, observed.url):
+        return
+    for control in target_controls(instruction, target, observed):
+        href = str(control.get("href") or "")
+        if control.get("tag") != "a" or not href or href.startswith(("#", "javascript:")):
+            continue
+        path = urlparse(urljoin(observed.url, href)).path
+        if CHECKOUT_URL.search(path) or CART_PATH.search(path):
+            continue
+        if PRODUCT_HREF.search(path) or ITEM_WORDS.search(scanned_name(control)):
+            raise SelfExplainedRefusal(LEAVING_CHECKOUT)
+
+
+def refuse_typing_into_heading(instruction: str, target: Any, archetype: Any) -> None:
+    """On a retail order, typing into a 'field' whose only name is a numbered section heading is refused: the section
+    is clicked open."""
+    if archetype not in RETAIL_ARCHETYPES or not TYPE_VERB.search(instruction):
+        return
+    field_words = typed_field(instruction, target)
+    own = OWN_NAME.match(field_words)
+    name = (own.group("name") if own else field_words).strip()
+    if NUMBERED_HEADING.match(name):
+        raise SelfExplainedRefusal(HEADING_REFUSAL.format(name=name[:50]))
+
+
 # A field for a shopper detail the persona holds, and a literal that reads as one: the model typed '0491570101' (made
 # up) into Bunnings' 'Mobile number' after the placeholder was cut off.
 DETAIL_FIELDS = (
@@ -1110,6 +1155,8 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
     refuse_optional_field(instruction, target, observed, archetype)
     refuse_needless_deselect(instruction, target, observed, archetype)
     refuse_business_detail(instruction, target, archetype)
+    refuse_leaving_checkout(instruction, target, observed, archetype)
+    refuse_typing_into_heading(instruction, target, archetype)
     refuse_placeholder_value(instruction, target, observed)
 
 
