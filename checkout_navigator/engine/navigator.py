@@ -85,6 +85,7 @@ from checkout_navigator.engine.classifier import (
     address_part_refusal,
     canonical_placeholders,
     cart_is_empty,
+    clicked_labels,
     collection_refusal,
     described_cart_button,
     determine_next_step,
@@ -484,8 +485,10 @@ def refuse_account_creation(instruction: str, target: Any) -> None:
     if own := OWN_NAME.match(target_text):
         target_text = own.group("name")
     # What is clicked, not why: the quoted labels when the instruction names any (Best & Less: "Click size '13-3',
-    # since '5-8' did not register as selected" was refused for 'register').
-    labels = QUOTED_LABEL.findall(instruction)
+    # since '5-8' did not register as selected" was refused for 'register'). Of an element list entry, only its first
+    # label: "Click the 'Checkout' button for 'sign up $18.99'" names the cart's sign-up offer beside 'Checkout', and
+    # was refused five times until the run ended BLOCKED.
+    labels = clicked_labels(instruction)
     named = " | ".join(labels) if labels else instruction
     # Closing a sign-up popup is not signing up: "Click the 'Close' button in the 'Sign up to get first dibs' popup"
     # was refused four times. The first quoted label, or the target's own name, is what is clicked.
