@@ -318,10 +318,14 @@ Choose city or suburb</span></span>
 
 @needs_chrome
 def test_a_styled_dropdown_hidden_from_accessibility_but_on_screen_is_listed(tmp_path: Path) -> None:
-    async def check(page: Any) -> list[str]:
-        return [a.description for a in dom_actions(await scan_dom(page))]
+    """Its select is hidden and the box beside it is focusable: listed as the dropdown, at the box (18a)."""
 
-    assert any(d.startswith("'Choose city or suburb' button") for d in on_page(STYLED_DROPDOWN, tmp_path, check))
+    async def check(page: Any) -> list[tuple[str, str, str]]:
+        return [(a.description, str(a.method), str(a.selector)) for a in dom_actions(await scan_dom(page))]
+
+    listed = on_page(STYLED_DROPDOWN, tmp_path, check)
+    assert any(d.startswith("'Choose city or suburb") and " dropdown (empty" in d and m == "selectOptionFromDropdown"
+               and s == "xpath=/html[1]/body[1]/div[1]/span[1]/span[1]" for d, m, s in listed), listed
 
 
 TRANSPARENT_SELECT = """<!doctype html><html><body><label for="city">City/Suburb</label>
