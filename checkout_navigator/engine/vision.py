@@ -49,6 +49,12 @@ class PaymentVerdict(BaseModel):
     page_is: Literal["payment", "login", "contact_or_delivery", "cart", "product_or_listing", "other"] = Field(
         description="What the page is"
     )
+    fulfilment: Literal["delivery", "pickup", "unknown"] = Field(
+        default="unknown",
+        description="How the order is set to reach the shopper: 'pickup' when the checkout shows it is being "
+        "collected from a store (Click & Collect, pickup, collection details), 'delivery' for home delivery or "
+        "shipping, 'unknown' when the screenshot does not show it",
+    )
     reason: str = Field(description="One short sentence: what the screenshot shows")
 
 
@@ -65,6 +71,8 @@ VISION_SYSTEM = (
     "checkout, a visible, open card section (card number, expiry, security code, or a card frame) IS the payment "
     "step, whatever contact or address fields above it are still empty. A card's billing address shown right under "
     "the card fields is part of the payment step, not a delivery step.\n"
+    "If the checkout shows the order is being collected from a store (Click & Collect, pickup, collection "
+    "details), say pickup in `fulfilment`.\n"
     "Quote in `evidence` only the payment elements you can actually see. Answer in English, in the JSON schema given."
 )
 # Evidence that names a card field or a payment-method choice; a 'yes' without it is read as no.
@@ -211,6 +219,8 @@ class PaymentGate:
         record: dict[str, Any] = {"step": step + 1, "source": source, "answer": answer}
         if verdict is not None:
             record |= {"page_is": verdict.page_is, "evidence": verdict.evidence[:6], "reason": verdict.reason[:200]}
+            if verdict.fulfilment != "unknown":
+                record["fulfilment"] = verdict.fulfilment
             log.info("  Payment check (%s): %s, %s: %s", source, answer, verdict.page_is, verdict.reason[:120])
         self.checks.append(record)
         return answer

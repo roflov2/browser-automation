@@ -547,6 +547,13 @@ async def _second_look(
     if (gate := _gate(context)) is not None:
         answer = await gate.judge(page, _state_key(again), again.url, "model_claim", step,
                                   "the model says the payment step shows; the page's own signals did not fire")  # fmt: skip
+        verdict = gate.details.get(_state_key(again))
+        if context.get("archetype") in RETAIL_ARCHETYPES and (
+            (verdict is not None and verdict.fulfilment == "pickup") or (said := await _pickup_chosen(page))
+        ):
+            _pickup_veto(context, again, step, "" if verdict is not None and verdict.fulfilment == "pickup" else said,
+                         history)  # fmt: skip
+            return None
         if answer == "open":
             log.info("  The model said the payment step shows; the screenshot confirms it (no page signal fired)")
             await snapshot(page, context, f"step-{step + 1:02d}_checkout-reached")
@@ -658,6 +665,69 @@ async def _payment_shot(page: Any, observed: Observation) -> bytes | None:
     return jpeg
 
 
+# A checkout set to store pickup: a chosen option that says collect / pick up, a 'Collection details' heading, or an
+# order summary's 'Click and collect $5'. The site can choose it itself, so this reads the page, not the clicks.
+JS_PICKUP_CHOSEN = r"""(() => {
+    const COLLECT = /click\s*(?:&|and|\+|'?n'?)\s*collect|\bpick\s*-?\s*up\b|\bcollect(?:ion)?\s+(?:from|at|in)\b|\bin[\s-]*store\s+(?:pick|collect)|reserve\s*(?:&|and)\s*collect/i;
+    const DELIVER = /\bdeliver(?:y|ed)?\b|\bship(?:ping)?\b|\bcourier\b/i;
+    const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+    const shown = el => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    const SELECTED_CLASS = /(?:^|[\s_-])(?:selected|active|checked|is-selected|is-active|is-checked)(?:$|[\s_-])/i;
+    const textOf = el => {
+        if (el.tagName === 'INPUT') {
+            const label = (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label')
+                || el.parentElement;
+            return clean(label ? label.innerText : '');
+        }
+        return clean(el.innerText || el.textContent || '');
+    };
+    const chosen = Array.from(document.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked, '
+        + '[aria-checked="true"], [aria-selected="true"], [aria-pressed="true"], option:checked, [class]'))
+        .filter(el => el.tagName === 'INPUT' || el.tagName === 'OPTION' || el.hasAttribute('aria-checked')
+            || el.hasAttribute('aria-selected') || el.hasAttribute('aria-pressed') || SELECTED_CLASS.test(el.className || ''));
+    for (const el of chosen) {
+        if (el.tagName !== 'OPTION' && !shown(el) && !(el.tagName === 'INPUT' && el.parentElement && shown(el.parentElement))) continue;
+        const t = textOf(el);
+        if (t && t.length <= 160 && COLLECT.test(t) && !DELIVER.test(t)) return t.slice(0, 100);
+    }
+    for (const h of document.querySelectorAll('h1, h2, h3, h4, h5, legend, strong, [role="heading"]')) {
+        const t = clean(h.innerText);
+        if (shown(h) && /^(?:collection\s+details|collect(?:ing)?\s+from\b|pick\s*-?\s*up\s+(?:details|location)\b)/i.test(t)) return t.slice(0, 100);
+    }
+    for (const el of document.querySelectorAll('aside, [class*="summary" i]')) {
+        const m = shown(el) && clean(el.innerText).match(/click\s*(?:&|and)\s*collect\s*(?:\$\s?\d[\d.]*|free)/i);
+        if (m) return m[0];
+    }
+    return '';
+})()"""
+PICKUP_NOTE = (
+    "this checkout is set to store pickup ('{said}'), which isn't allowed. Go back to the bag and choose home "
+    "delivery; if the bag says delivery is unavailable for this item, remove it and choose a different product"
+)
+
+
+async def _pickup_chosen(page: Any) -> str:
+    """The words of a chosen store pickup on this page, or ''."""
+    try:
+        said = await safe_evaluate(page, JS_PICKUP_CHOSEN, default="")
+    except Exception as error:  # noqa: BLE001 - a page that cannot be read is judged as before
+        log.debug("  Could not read the delivery method: %r", error)
+        return ""
+    return said if isinstance(said, str) else ""
+
+
+def _pickup_veto(context: dict[str, Any], observed: Observation, step: int, said: str, history: list[str]) -> None:
+    """A DONE refused because the checkout is set to pickup: one history line per page, and remembered for the run's
+    result."""
+    context["pickup_seen"] = said or "store pickup"
+    noted: set[str] = context.setdefault("pickup_noted", set())
+    if (page := _page_key(observed)) not in noted:
+        noted.add(page)
+        history.append(f"step {step}: {PICKUP_NOTE.format(said=(said or 'pickup')[:60])}")
+    log.info("  Not DONE: the checkout is set to store pickup (%s)", (said or "screenshot")[:60])
+
+
 async def _vision_vetoes(
     page: Any, context: dict[str, Any], observed: Observation, source: str, step: int, why: str, history: list[str]
 ) -> tuple[bool, str]:
@@ -668,6 +738,10 @@ async def _vision_vetoes(
     asked again only when the payment signals change. A 'no' that still says the page is the payment page, or quotes
     a payment element, does not veto card fields or payment choices beside a pay button. With no check, a failed one,
     or no vetoes left, the DONE stands ('dom')."""
+    retail = context.get("archetype") in RETAIL_ARCHETYPES
+    if retail and (said := await _pickup_chosen(page)):
+        _pickup_veto(context, observed, step, said, history)  # home delivery only: a pickup order is never DONE
+        return True, ""
     gate = _gate(context)
     if gate is None:
         return False, "dom"
@@ -680,6 +754,9 @@ async def _vision_vetoes(
         if jpeg is None and source == "wall":
             jpeg = context.get("step_jpeg")  # the step's own screenshot, same moment
     answer = await gate.judge(page, key, observed.url, source, step, why, jpeg, _found_text(observed))
+    if retail and (verdict := gate.details.get(key)) is not None and verdict.fulfilment == "pickup":
+        _pickup_veto(context, observed, step, "", history)  # a veto that spends none of the cap
+        return True, ""
     if answer == "open":
         return False, "dom+vision"
     if answer == "unknown":
@@ -3068,8 +3145,14 @@ async def _final_look(
                                           "the page's payment signals fired after the last step", history)  # fmt: skip
         if not vetoed:
             return _done("DONE", steps, final.url, history=history, entry=entry, confirmed_by=by)
-        return _done("MAX_STEPS_EXCEEDED", steps, final.url, history=history, entry=entry, vision_overruled=True)
-    return _done("MAX_STEPS_EXCEEDED", steps, final.url, history=history, entry=entry)
+        return _done("MAX_STEPS_EXCEEDED", steps, final.url, history=history, entry=entry, vision_overruled=True,
+                     **_pickup_stop(context))  # fmt: skip
+    return _done("MAX_STEPS_EXCEEDED", steps, final.url, history=history, entry=entry, **_pickup_stop(context))
+
+
+def _pickup_stop(context: dict[str, Any]) -> dict[str, Any]:
+    """For a run that ends without a delivery checkout after a payment step set to pickup was refused."""
+    return {"stopped_by": "pickup_only"} if context.get("pickup_seen") else {}
 
 
 async def _brake_end(
