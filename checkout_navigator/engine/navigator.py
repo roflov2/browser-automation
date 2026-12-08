@@ -786,6 +786,61 @@ def refuse_optional_field(instruction: str, target: Any, observed: Observation |
     raise SelfExplainedRefusal(OPTIONAL_REFUSAL.format(name=name[:40]))
 
 
+# A click meant to clear a choice, and the controls a step names: by the target's xpath, else by its quoted label.
+DESELECT = re.compile(r"\b(?:de-?select|un-?check|un-?tick|turn\s+off|switch\s+off)\b", re.IGNORECASE)
+NOT_SELECTED_REFUSAL = "'{name}' is not selected; leave it and go on with the next step"
+
+
+def target_controls(instruction: str, target: Any, observed: Observation | None) -> list[dict[str, Any]]:
+    """The scanned controls a step acts on: the one at the target's xpath, else those named by its first quoted
+    label (case and spacing ignored)."""
+    controls = [c for c in (observed.controls if observed is not None else []) if isinstance(c, dict)]
+    xpath = str(getattr(target, "selector", "") or "").removeprefix("xpath=") if target is not None else ""
+    if xpath and (at := [c for c in controls if c.get("xpath") == xpath]):
+        return at
+    labels = QUOTED_LABEL.findall(instruction or "")
+    wanted = " ".join(labels[0].lower().split()) if labels else ""
+    return [c for c in controls if wanted and wanted in _control_names(c)]
+
+
+def _control_names(control: dict[str, Any]) -> set[str]:
+    return {" ".join(str(n or "").lower().split()) for n in (scanned_name(control), control.get("option"),
+                                                              control.get("text"))}  # fmt: skip
+
+
+def refuse_needless_deselect(instruction: str, target: Any, observed: Observation | None, archetype: Any) -> None:
+    """On a retail order, a 'deselect / uncheck / untick / turn off' click on a choice the scan shows is not selected
+    is refused: the click would select it."""
+    if archetype not in RETAIL_ARCHETYPES or not CLICK_VERB.search(instruction) or not DESELECT.search(instruction):
+        return
+    choices = [c for c in target_controls(instruction, target, observed)
+               if "checked" in c and (c.get("choice") or str(c.get("type") or "") in ("checkbox", "radio"))]  # fmt: skip
+    if choices and not any(c.get("checked") for c in choices):
+        raise SelfExplainedRefusal(NOT_SELECTED_REFUSAL.format(name=scanned_name(choices[0])[:60]))
+
+
+# A field for business details: the test data has none, so a literal typed there is made up.
+BUSINESS_FIELD = re.compile(
+    r"\bA[BC]N\b|\bbusiness\b|\bcompany\s+name\b|\bentity\s+name\b|\blicen[cs]e\b|\btax\b|\bTFN\b|\bGST\b",
+    re.IGNORECASE,
+)
+BUSINESS_REFUSAL = (
+    "the test data has no business details; choose the personal / not-a-business option (or leave an optional field "
+    "empty), never an ABN, company or licence of your own"
+)
+
+
+def refuse_business_detail(instruction: str, target: Any, archetype: Any) -> None:
+    """On a retail order, a quoted literal typed into an ABN / ACN / business, company or entity name / licence /
+    tax / TFN field is refused."""
+    if archetype not in RETAIL_ARCHETYPES or not TYPE_VERB.search(instruction):
+        return
+    if (text := typed_text(instruction)) is None or PLACEHOLDER.fullmatch(text):
+        return
+    if BUSINESS_FIELD.search(typed_field(instruction, target)):
+        raise SelfExplainedRefusal(BUSINESS_REFUSAL)
+
+
 # A field for a shopper detail the persona holds, and a literal that reads as one: the model typed '0491570101' (made
 # up) into Bunnings' 'Mobile number' after the placeholder was cut off.
 DETAIL_FIELDS = (
@@ -1042,6 +1097,8 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
     if street := street_part_refusal(instruction, target, persona):
         raise SelfExplainedRefusal(street)
     refuse_optional_field(instruction, target, observed, archetype)
+    refuse_needless_deselect(instruction, target, observed, archetype)
+    refuse_business_detail(instruction, target, archetype)
     refuse_placeholder_value(instruction, target, observed)
 
 
