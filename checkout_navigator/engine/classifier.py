@@ -14,7 +14,7 @@ import logging
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 from urllib.parse import urlsplit
@@ -1126,7 +1126,9 @@ def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
     lines = [line for line in ("" if on_product else delivery_method_line(observed.dom, context.get("archetype")),
                                delivery_minimum_line(observed.dom, context.get("archetype"),
                                                      str(context.get("delivery_minimum") or "")),
-                               location_way_line(observed.dom)) if line]  # fmt: skip
+                               location_way_line(observed.dom),
+                               (context.get("undeliverable") or Undeliverable()).line(context.get("archetype")))
+             if line]  # fmt: skip
     if lines:
         return "\n".join(lines if state == NOTHING_FOUND else [state, *lines])
     return state
@@ -1561,10 +1563,7 @@ def repeat_add_refusal(instruction: str, target: Any, dom: dict[str, Any], arche
     the add, and for any other step."""
     if archetype not in RETAIL_ARCHETYPES or not (evidence := added_to_cart(dom)):
         return None
-    labels = QUOTED_LABEL.findall(instruction or "")
-    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
-    own = OWN_NAME.match(target_text)
-    named = labels[0] if labels else (own.group("name") if own else target_text or instruction or "")
+    named = _clicked_name(instruction, target)
     if not CLICK_VERB.search(instruction or "") or not ADD_TO_CART.search(named) or ADDED_BUTTON.search(named):
         return None
     ways = [_control_name(c) for c in dom.get("controls") or [] if isinstance(c, dict) and is_cart_way(c)]
@@ -1583,14 +1582,97 @@ DELIVERY_TAB = re.compile(r"^\s*(?:home\s+)?deliver(?:y|\s+to\s+(?:me|my\s+addre
 # Please remove them below or select Click & Collect'): removing it is the way on.
 NOT_DELIVERABLE = re.compile(
     r"not\s+(?:available|eligible)\s+for\s+(?:home\s+)?delivery|(?:cannot|can'?t)\s+be\s+(?:delivered|shipped)"
-    r"|unavailable\s+for\s+(?:home\s+)?delivery|collect(?:ion)?[\s-]+only\b",
+    r"|unavailable\s+for\s+(?:home\s+)?delivery|collect(?:ion)?[\s-]+only\b"
+    r"|unable\s+to\s+(?:deliver|ship)\s+(?:it\s+|this\s+(?:item|order)\s+)?to\s+(?:this|the|your)\b",
     re.IGNORECASE,
 )
 
 
-def _says_not_deliverable(dom: dict[str, Any]) -> bool:
+def _not_deliverable_text(dom: dict[str, Any]) -> str:
+    """The page's own words that an item cannot be delivered, or ''."""
     texts = [*(dom.get("page_errors") or []), str(dom.get("overlay_text") or "")]
-    return any(NOT_DELIVERABLE.search(str(t)) for t in texts)
+    return next((str(t) for t in texts if NOT_DELIVERABLE.search(str(t))), "")
+
+
+def _says_not_deliverable(dom: dict[str, Any]) -> bool:
+    return bool(_not_deliverable_text(dom))
+
+
+UNDELIVERABLE_STEER = (
+    "remove it and choose a different kind of product priced over about $10; small cheap items are often collect-only"
+)
+# Typing the delivery address or its parts, and the clicks that choose the address or the delivery method again.
+ADDRESS_TYPED = re.compile(r"%(?:address|street_address|street_number|street_name|suburb|postcode|state)%", re.IGNORECASE)
+ADDRESS_CHOICE = re.compile(
+    r"\b(?:use|deliver\s+to|ship\s+to|save)\s+(?:this\s+)?address\b|\bhome\s+delivery\b"
+    r"|\b(?:standard|express|regular|economy)\s+(?:shipping|delivery)\b|^\s*deliver(?:y)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _clicked_name(instruction: str, target: Any) -> str:
+    """What a click names: its first quoted label, else the target's own name, else the instruction."""
+    labels = QUOTED_LABEL.findall(instruction or "")
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    own = OWN_NAME.match(target_text)
+    return str(labels[0]) if labels else (own.group("name") if own else target_text or instruction or "")
+
+
+def _bare_url(url: str) -> str:
+    parts = urlsplit(url or "")
+    return f"{parts.netloc}{parts.path}".rstrip("/").lower()
+
+
+@dataclass
+class Undeliverable:
+    """The products a page said cannot be delivered, by product URL. One checkout said 'we are unable to deliver to
+    this address' and the run re-entered the address to the step limit; another run picked three cheap collect-only
+    items in a row; a third site would not ship a $4 item: the item has to change, not the address."""
+
+    names: dict[str, str] = field(default_factory=dict)  # product URL -> the product page's first heading
+    items: dict[str, str] = field(default_factory=dict)  # product URL -> name, of items that cannot be delivered
+    said: str = ""
+
+    def see(self, dom: dict[str, Any], url: str, product_url: str) -> None:
+        """One observed page: a product page's name is remembered; a page saying an item cannot be delivered marks
+        the last product seen."""
+        headings = [str(h).strip() for h in dom.get("headings") or [] if str(h).strip()]
+        if url and headings and is_product_page(dom, url):
+            self.names[_bare_url(url)] = headings[0]
+        if (said := _not_deliverable_text(dom)) and product_url:
+            self.items[_bare_url(product_url)] = self.names.get(_bare_url(product_url), "")
+            self.said = said
+
+    def _item(self) -> str:
+        key, name = next(reversed(self.items.items()))
+        return f"'{name}' ({key})" if name else key
+
+    def line(self, archetype: Any) -> str:
+        """The prompt line once an item could not be delivered; '' before, and off retail."""
+        if archetype not in RETAIL_ARCHETYPES or not self.items:
+            return ""
+        return f"- Not deliverable: the page said '{_shown(self.said, 80)}' for {self._item()}; {UNDELIVERABLE_STEER}"
+
+    def refusal(self, instruction: str, target: Any, dom: dict[str, Any], url: str, archetype: Any) -> str | None:
+        """The refusal for delivering the same item again: adding it again, re-entering the address while the page
+        still says it cannot be delivered, or choosing the address or delivery method again. None otherwise."""
+        if archetype not in RETAIL_ARCHETYPES or not self.items:
+            return None
+        clicking = bool(CLICK_VERB.search(instruction or ""))
+        name = _clicked_name(instruction, target)
+        here = self.names.get(_bare_url(url), "")
+        same_product = _bare_url(url) in self.items or (bool(here) and here in self.items.values())
+        if clicking and same_product and ADD_TO_CART.search(name) and not REMOVE_ITEM.search(name):
+            why = "adding it again will not change that"
+        elif not _says_not_deliverable(dom) or REMOVE_ITEM.search(f"{instruction} {name}"):
+            return None
+        elif TYPE_VERB.search(instruction or "") and ADDRESS_TYPED.search(instruction or ""):
+            why = "entering the address again will not change that"
+        elif clicking and ADDRESS_CHOICE.search(name):
+            why = "choosing the same address or delivery method again will not change that"
+        else:
+            return None
+        return f"{self._item()} cannot be delivered (the page said '{_shown(self.said, 80)}'); {why}: {UNDELIVERABLE_STEER}"
 
 
 def removal_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:

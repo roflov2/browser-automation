@@ -83,6 +83,7 @@ from checkout_navigator.engine.classifier import (
     SEPARATORS,
     TYPE_VERB,
     NextAction,
+    Undeliverable,
     address_part_refusal,
     canonical_placeholders,
     cart_is_empty,
@@ -1026,8 +1027,10 @@ async def do_step(
     refuse_account_path(instruction, decision.target, observed)
     dom = observed.dom if observed is not None else {}
     archetype = context.get("archetype")
+    undeliverable: Undeliverable = context.get("undeliverable") or Undeliverable()
     if refusal := (
         collection_refusal(instruction, decision.target, dom, archetype)
+        or undeliverable.refusal(instruction, decision.target, dom, observed.url if observed else "", archetype)
         or removal_refusal(instruction, decision.target, dom, archetype)
         or repeat_add_refusal(instruction, decision.target, dom, archetype)
     ):
@@ -2161,6 +2164,9 @@ async def _observe(
     )
     tracker: StageTracker = context["stages"]
     tracker.see(page_stage(elements.dom, elements.url), elements.url)
+    if entry.archetype in RETAIL_ARCHETYPES:
+        undeliverable: Undeliverable = context.setdefault("undeliverable", Undeliverable())
+        undeliverable.see(elements.dom, elements.url, tracker.product_url)
     profile = entry.profile
     hint = profile.fallback(tracker.current, tracker.steps_in_current) if profile is not None else ""
     if hint and not context.get("stage_hint"):
