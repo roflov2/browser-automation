@@ -14,7 +14,7 @@ import logging
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
 from urllib.parse import urlsplit
@@ -374,6 +374,28 @@ HUMAN_CHECK = re.compile(
 
 def names_human_check(reason: str | None) -> bool:
     return bool(reason and HUMAN_CHECK.search(reason))
+
+
+# An action on a bot challenge itself ('Click the Press & Hold button', 'Tick I'm not a robot'): trying to solve it.
+# The run never does that; it waits for the operator (headed) or stops BLOCKED.
+CHALLENGE_TARGET = re.compile(
+    r"press\s*(?:&|and)\s*hold|human\s+verification|verify\s+(?:that\s+)?(?:you\s+are|you'?re)\s+(?:a\s+)?human"
+    r"|i'?\s*a?m\s+not\s+a\s+robot|captcha|security\s+check\b|bot\s+(?:check|verification)",
+    re.IGNORECASE,
+)
+
+
+def challenge_as_block(decision: NextAction) -> NextAction:
+    """A decision that would act on a bot challenge (its instruction or its chosen element names one) becomes a
+    reported block naming the human check, so it goes to the operator wait (headed) or ends the run BLOCKED."""
+    if decision.blocked_reason or not decision.instruction:
+        return decision
+    target = str(getattr(decision.target, "description", "") or "")
+    if not (CHALLENGE_TARGET.search(decision.instruction) or CHALLENGE_TARGET.search(target)):
+        return decision
+    log.info("  Refused: %r acts on a bot challenge; the run does not solve it", decision.instruction[:80])
+    reason = f"bot check: the page asks for human verification; the run does not touch it ({decision.instruction[:80]})"
+    return replace(decision, instruction=None, target=None, blocked_reason=reason)
 
 
 def is_real_block(reason: str | None) -> bool:
