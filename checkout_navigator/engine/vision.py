@@ -59,6 +59,12 @@ VISION_SYSTEM = (
     "It is NOT open on: a login, sign-in, contact, delivery or shipping step, even when express-pay buttons (Apple "
     "Pay, Google Pay, PayPal, Shop Pay, Afterpay) are shown above it; payment logos in a footer, banner or product "
     "page; a cart or bag page; a product page or a product listing; a later step that is still closed or greyed out.\n"
+    "It IS open on: a page whose current step or heading is 'Payment' and that lists payment methods to choose from "
+    "(radio buttons or tiles such as Credit Card, PayPal, Afterpay), even if no method is selected yet and no card "
+    "fields are showing; a checkout progress bar whose current step is Payment is strong evidence. On a single-page "
+    "checkout, a visible, open card section (card number, expiry, security code, or a card frame) IS the payment "
+    "step, whatever contact or address fields above it are still empty. A card's billing address shown right under "
+    "the card fields is part of the payment step, not a delivery step.\n"
     "Quote in `evidence` only the payment elements you can actually see. Answer in English, in the JSON schema given."
 )
 # Evidence that names a card field or a payment-method choice; a 'yes' without it is read as no.
@@ -117,9 +123,15 @@ def image_part(jpeg: bytes, detail: str = "high") -> dict[str, Any]:
     return {"type": "image_url", "image_url": {"url": url, "detail": detail}}
 
 
-async def check_payment_page(llm: Any, jpeg: bytes, url: str, why: str, timeout_ms: int) -> PaymentVerdict | None:
-    """One model call on the screenshot. None when the call fails."""
-    text = f"Page address: {url}\nWhy we ask: {why}\nIs the checkout's payment step open in this screenshot?"
+async def check_payment_page(
+    llm: Any, jpeg: bytes, url: str, why: str, timeout_ms: int, found: str = ""
+) -> PaymentVerdict | None:
+    """One model call on the screenshot. None when the call fails. `found`: what the page's own fields include, as a
+    hint of where to look (the answer must still come from what the screenshot shows)."""
+    text = f"Page address: {url}\nWhy we ask: {why}\n"
+    if found:
+        text += f"The page's own fields include: {found}. Answer from what you see in the screenshot.\n"
+    text += "Is the checkout's payment step open in this screenshot?"
     try:
         verdict: PaymentVerdict = await asyncio.wait_for(
             llm.structured(VISION_SYSTEM, [{"type": "text", "text": text}, image_part(jpeg)], PaymentVerdict, "check"),
@@ -132,9 +144,29 @@ async def check_payment_page(llm: Any, jpeg: bytes, url: str, why: str, timeout_
     return verdict
 
 
+def payment_evidence(verdict: PaymentVerdict) -> bool:
+    """The verdict quotes a card field or a payment-method choice it can see."""
+    return any(PAYMENT_EVIDENCE.search(str(e)) for e in verdict.evidence)
+
+
 def confirms(verdict: PaymentVerdict) -> bool:
-    """A 'yes' that names a card field or payment choice it can see; a bare 'yes' is read as no."""
-    return verdict.payment_step_open and any(PAYMENT_EVIDENCE.search(str(e)) for e in verdict.evidence)
+    """A 'yes' that names a card field or payment choice it can see; a bare 'yes' is read as no. A 'no' that
+    contradicts itself (the page is the payment page, and it quotes a payment choice or card field) is read as yes:
+    the model took 'open' to mean 'card fields are showing'."""
+    if not payment_evidence(verdict):
+        return False
+    if verdict.payment_step_open:
+        return True
+    if verdict.page_is == "payment":
+        log.info("  vision: page_is=payment with evidence; read as open")
+        return True
+    return False
+
+
+def weak_no(verdict: PaymentVerdict | None) -> bool:
+    """A 'not open' that still says the page is the payment page or quotes payment elements: not enough to veto
+    strong page signals (card fields, or payment choices beside a pay button)."""
+    return verdict is not None and (verdict.page_is == "payment" or payment_evidence(verdict))
 
 
 Answer = Literal["open", "not_open", "unknown"]
@@ -142,28 +174,40 @@ Answer = Literal["open", "not_open", "unknown"]
 
 @dataclass
 class PaymentGate:
-    """One run's payment checks: what each page state was judged, the vetoes, and what to report."""
+    """One run's payment checks: what each page state was judged, the vetoes, and what to report.
+
+    A verdict is kept per page state (`key`: in practice the page and its payment signals), so typing into a field
+    does not ask again. A veto is spent per page (`veto(page)`: the address and the page's structure without field
+    values), so a contact form filled one field at a time is one veto, not one per field; at most `MAX_VETOES` pages
+    are vetoed in a run."""
 
     llm: Any
     timeout_ms: int = 90_000
     verdicts: dict[str, Answer] = field(default_factory=dict)
-    vetoes: int = 0
+    details: dict[str, PaymentVerdict] = field(default_factory=dict)
+    vetoed_pages: list[str] = field(default_factory=list)
     checks: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def vetoes(self) -> int:
+        return len(self.vetoed_pages)
 
     @property
     def vetoes_left(self) -> bool:
         return self.vetoes < MAX_VETOES
 
     async def judge(self, page: Any, key: str, url: str, source: str, step: int, why: str,
-                    jpeg: bytes | None = None) -> Answer:  # fmt: skip
+                    jpeg: bytes | None = None, found: str = "") -> Answer:  # fmt: skip
         """'open', 'not_open', or 'unknown' (no screenshot or no answer). A page state judged before (`key`) is not
         asked again."""
         if key in self.verdicts:
             return self.verdicts[key]
         jpeg = jpeg or await capture(page)
-        verdict = await check_payment_page(self.llm, jpeg, url, why, self.timeout_ms) if jpeg else None
+        verdict = await check_payment_page(self.llm, jpeg, url, why, self.timeout_ms, found) if jpeg else None
         answer: Answer = "unknown" if verdict is None else ("open" if confirms(verdict) else "not_open")
         self.verdicts[key] = answer
+        if verdict is not None:
+            self.details[key] = verdict
         record: dict[str, Any] = {"step": step + 1, "source": source, "answer": answer}
         if verdict is not None:
             record |= {"page_is": verdict.page_is, "evidence": verdict.evidence[:6], "reason": verdict.reason[:200]}
@@ -171,11 +215,14 @@ class PaymentGate:
         self.checks.append(record)
         return answer
 
-    def veto(self) -> bool:
-        """Spend one veto; False when none are left (the DOM signals then decide alone)."""
+    def veto(self, page: str = "") -> bool:
+        """Veto on `page`: free on a page vetoed before, else one of the run's `MAX_VETOES`. False when none are left
+        (the DOM signals then decide alone)."""
+        if page and page in self.vetoed_pages:
+            return True
         if not self.vetoes_left:
             return False
-        self.vetoes += 1
+        self.vetoed_pages.append(page or f"page-{len(self.vetoed_pages)}")
         return True
 
     def report(self) -> dict[str, Any]:
