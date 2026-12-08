@@ -85,9 +85,11 @@ from checkout_navigator.engine.classifier import (
     NextAction,
     Undeliverable,
     address_part_refusal,
+    bare_url,
     canonical_placeholders,
     cart_is_empty,
     clicked_labels,
+    clicked_name,
     collection_refusal,
     described_cart_button,
     determine_next_step,
@@ -106,13 +108,14 @@ from checkout_navigator.engine.classifier import (
     unknown_placeholder_message,
     unknown_placeholders,
 )
-from checkout_navigator.engine.dom_elements import _name as scanned_name
 from checkout_navigator.engine.dom_elements import (
+    ADDED_BUTTON,
     added_to_cart,
     cart_fallback_href,
     checkout_fallback_href,
     in_open_dialog,
 )
+from checkout_navigator.engine.dom_elements import _name as scanned_name
 from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import StageTracker, has_checkout_form, is_aside, page_stage
 from checkout_navigator.engine.verification import code_requested, remembered, wait_for_code
@@ -1082,9 +1085,13 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
     archetype = context.get("archetype")
     undeliverable: Undeliverable = context.get("undeliverable") or Undeliverable()
     persona: dict[str, str] = context.get("persona") or {}
+    url = observed.url if observed is not None else ""
+    minimum = bool(dom.get("delivery_minimum") or context.get("delivery_minimum"))
+    adds: CartAdds = context.get("cart_adds") or CartAdds()
     if refusal := (
         collection_refusal(instruction, target, dom, archetype)
-        or undeliverable.refusal(instruction, target, dom, observed.url if observed else "", archetype)
+        or undeliverable.refusal(instruction, target, dom, url, archetype)
+        or (adds.refusal(instruction, target, dom, url, minimum) if archetype in RETAIL_ARCHETYPES else None)
         or removal_refusal(instruction, target, dom, archetype)
         or repeat_add_refusal(instruction, target, dom, archetype)
     ):
@@ -1431,6 +1438,94 @@ def repeat_message(
     return f"{line}. Choose a different element, or scroll to find what the page still needs"
 
 
+# A page message that an add to cart did not take, and the steps that change an item's quantity.
+ADD_FAILED = re.compile(
+    r"\b(?:could\s*n[o']?t|unable\s+to|failed\s+to|went\s+wrong|error)\b|\bplease\s+(?:select|choose)\b"
+    r"|\bout\s+of\s+stock\b|\btry\s+again\b",
+    re.IGNORECASE,
+)
+QUANTITY = re.compile(r"\b(?:qty|quantity)\b", re.IGNORECASE)
+RAISE_QUANTITY = re.compile(r"^\s*\+\s*$|\bincrease\b|\badd\s+one\b|\bone\s+more\b", re.IGNORECASE)
+ALREADY_ADDED = (
+    "this product is already in the bag (added earlier{count}): don't add it again, in this or another size or "
+    "colour. Open the cart / bag and go on to checkout"
+)
+ADD_AT_CHECKOUT = (
+    "the run has reached checkout with the item in the bag: don't add anything more. Go on with the checkout's next "
+    "field or its Continue button"
+)
+QUANTITY_REFUSAL = (
+    "the task needs one of this item: leave the quantity at 1 (a size such as '2' is not a quantity). Only a delivery "
+    "minimum the page states is a reason to raise it"
+)
+
+
+def is_add_click(instruction: str, target: Any) -> bool:
+    """A click on an add-to-cart button (not one already marked as added)."""
+    name = clicked_name(instruction, target)
+    return bool(CLICK_VERB.search(instruction or "")) and bool(ADD_TO_CART.search(name)) and not ADDED_BUTTON.search(name)
+
+
+def raises_quantity(instruction: str, target: Any) -> bool:
+    """A step that raises an item's quantity: a '+' / increase click, or a quantity field typed or set above 1."""
+    name = clicked_name(instruction, target)
+    if CLICK_VERB.search(instruction or ""):
+        return bool(RAISE_QUANTITY.search(name)) or (bool(QUANTITY.search(name)) and bool(RAISE_QUANTITY.search(instruction)))
+    if not (TYPE_VERB.search(instruction or "") or SELECT_VERB.search(instruction or "")):
+        return False
+    if not QUANTITY.search(f"{typed_field(instruction, target)} {instruction}"):
+        return False
+    value = typed_text(instruction) if TYPE_VERB.search(instruction) else (QUOTED_LABEL.findall(instruction) or [""])[0]
+    return bool(value) and re.fullmatch(r"\s*0*1\s*", str(value)) is None and bool(re.search(r"\d", str(value)))
+
+
+@dataclass
+class CartAdds:
+    """The add to cart that took, so it is not made again. One run added a product a second time from its checkout's
+    order summary; another added four sizes of one product after each add seemed to do nothing; a third set a
+    quantity of 2 from a size labelled '2'."""
+
+    url: str = ""  # the product page of the last add that took
+    count: int | None = None  # the header cart's count after it
+    at_checkout: bool = False  # a checkout page was reached since
+    badge: int | None = None  # the last count the header showed
+    adding: str = ""  # an add click's product page, until the next look
+
+    def clicked(self, decision: NextAction, url: str) -> None:
+        if is_add_click(decision.instruction or "", decision.target):
+            self.adding = bare_url(url)
+
+    def see(self, dom: dict[str, Any], url: str, product_url: str) -> None:
+        """One observed page: an add is noted by the page's own word ('Added to bag') or a higher header count after
+        the click; an empty cart forgets it."""
+        badge = cart_badge(dom)
+        count = badge[0] if badge else None
+        if cart_is_empty(dom, url) or count == 0:
+            self.url, self.count, self.at_checkout = "", None, False
+        else:
+            rose = count is not None and self.badge is not None and count > self.badge
+            if (self.adding and rose) or (added_to_cart(dom) and (self.adding or product_url)):
+                self.url, self.count = self.adding or bare_url(product_url), count
+            self.at_checkout = self.at_checkout or (bool(self.url) and on_checkout_page(dom, url))
+        self.adding = ""
+        if count is not None:
+            self.badge = count
+
+    def refusal(self, instruction: str, target: Any, dom: dict[str, Any], url: str, minimum: bool) -> str | None:
+        """The refusal for adding again (on the same product page, unless the page says the add failed; anywhere once
+        at checkout) and for raising a quantity no delivery minimum asks for. None otherwise."""
+        if is_add_click(instruction, target):
+            if self.at_checkout:
+                return ADD_AT_CHECKOUT
+            failed = any(ADD_FAILED.search(str(e)) for e in dom.get("page_errors") or [])
+            if self.url and bare_url(url) == self.url and not failed:
+                return ALREADY_ADDED.format(count=f"; the cart shows {self.count}" if self.count else "")
+            return None
+        if not minimum and raises_quantity(instruction, target):
+            return QUANTITY_REFUSAL
+        return None
+
+
 async def _step_zero(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> EntryClassification:
     """Classify the landing page and bind its strategy into `context` for the rest of the run."""
     await snapshot(page, context, "step-00_landing")
@@ -1505,9 +1600,20 @@ async def _act(
     if extra := context.pop("step_notes", None):
         note = f"{note}; {'; '.join(extra)}"
     history.append(f"step {step}: {decision.instruction} -> {note}")
-    repeats.record(url_before, decision, history[-1], elements)
-    quick.record(decision, history[-1], elements)
+    _record_step(context, url_before, decision, history[-1], elements)
     return None
+
+
+def _record_step(
+    context: dict[str, Any], url: str, decision: NextAction, history_line: str, elements: Observation
+) -> None:
+    """After a step on `url`: the guards that remember what was pressed note it."""
+    repeats: RepeatGuard = context.setdefault("repeats", RepeatGuard())
+    repeats.record(url, decision, history_line, elements)
+    quick: QuickViews = context.setdefault("quick_views", QuickViews())
+    quick.record(decision, history_line, elements)
+    if isinstance(adds := context.get("cart_adds"), CartAdds):
+        adds.clicked(decision, url)
 
 
 LATE_RENDER_S = 2.0
@@ -2300,6 +2406,8 @@ async def _observe(
         retry_as_page_error(elements.dom, elements.url)
         undeliverable: Undeliverable = context.setdefault("undeliverable", Undeliverable())
         undeliverable.see(elements.dom, elements.url, tracker.product_url)
+        adds: CartAdds = context.setdefault("cart_adds", CartAdds())
+        adds.see(elements.dom, elements.url, tracker.product_url)
     profile = entry.profile
     hint = profile.fallback(tracker.current, tracker.steps_in_current) if profile is not None else ""
     if hint and not context.get("stage_hint"):
