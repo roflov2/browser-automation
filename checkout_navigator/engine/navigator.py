@@ -651,6 +651,45 @@ def refuse_placeholder_value(instruction: str, target: Any, observed: Observatio
         )
 
 
+# An optional field that only holds a second line of something already given: an alternative phone, an address's
+# second line or unit, a company. A checkout's 'Alternative phone' and 'Address line 2' (given %street_address% a
+# second time) cost two steps each in a run that ended on the step limit.
+SECONDARY_FIELD = re.compile(
+    r"\b(?:alternat(?:iv)?e|secondary|other|additional|second)\s+(?:phone|mobile|contact|number|tel)"
+    r"|\baddress\s*(?:line\s*)?2\b|\bline\s*2\b|\bapartment\b|\bapt\b|\bsuite\b|\bunit\b|\bcompany\b",
+    re.IGNORECASE,
+)
+STREET_PART = re.compile(r"\bstreet\b|\bhouse\b|\bbuilding\b", re.IGNORECASE)  # 'Unit / street number' is not secondary
+OPTIONAL_REFUSAL = (
+    "'{name}' is an optional field for a second line of the shopper's details, which has none: leave it empty and go "
+    "on with the next required field or the form's Continue button"
+)
+
+
+def _field_controls(name: str, observed: Observation | None) -> list[dict[str, Any]]:
+    """The scanned fields whose name is `name` (case and spacing ignored)."""
+    wanted = " ".join(name.lower().split())
+    return [c for c in (observed.controls if observed is not None else [])
+            if isinstance(c, dict) and c.get("tag") in ("input", "textarea", "select")
+            and " ".join(scanned_name(c).lower().split()) == wanted]  # fmt: skip
+
+
+def refuse_optional_field(instruction: str, target: Any, observed: Observation | None, archetype: Any) -> None:
+    """On a retail order, typing into an optional field that only holds a second line of a detail (`SECONDARY_FIELD`)
+    is refused. Never a required one: by the target's own 'required' note, or by a scanned field of that name."""
+    if archetype not in RETAIL_ARCHETYPES or not TYPE_VERB.search(instruction):
+        return
+    field_words = typed_field(instruction, target)
+    own = OWN_NAME.match(field_words)
+    name = own.group("name") if own else field_words
+    if not SECONDARY_FIELD.search(name) or (STREET_PART.search(name) and not re.search(r"\b2\b", name)):
+        return
+    notes = field_words[len(own.group(0)):] if own else ""
+    if "required" in notes or any(c.get("required") for c in _field_controls(name, observed)):
+        return
+    raise SelfExplainedRefusal(OPTIONAL_REFUSAL.format(name=name[:40]))
+
+
 # A field for a shopper detail the persona holds, and a literal that reads as one: the model typed '0491570101' (made
 # up) into Bunnings' 'Mobile number' after the placeholder was cut off.
 DETAIL_FIELDS = (
@@ -904,6 +943,7 @@ async def do_step(
         raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
     refuse_bad_typing(instruction, decision.target, observed, bool(context.get("address_manual")))
     refuse_made_up_detail(instruction, decision.target, persona)
+    refuse_optional_field(instruction, decision.target, observed, archetype)
     refuse_placeholder_value(instruction, decision.target, observed)
     instruction = canonical_placeholders(instruction, persona)  # %EMAIL% -> %email%: Stagehand matches exact case
     variables = persona_variables(instruction, persona)
