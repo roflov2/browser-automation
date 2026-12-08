@@ -1446,6 +1446,12 @@ JS_SCAN = (
     // join / subscribe / newsletter / rewards / sign up. Not part of the checkout.
     const SIGNUP_WORDS = /\b(?:join|subscribe|subscription|newsletter|rewards?|sign\s*up|loyalty|membership|offers\s+and\s+news|latest\s+news)\b/i;
     const CHECKOUT_WORDS = /\border\s+summary\b|\bsub-?total\b|\bpayment\b|\bcheck\s*out\b/i;
+    // An email the order is sent to ('A confirmation email and tax invoice will be sent to this address', under a
+    // checkout's 'Email address*' beside a 'join our rewards' tick box): the checkout's own field, never a sign-up.
+    const ORDER_WORDS = /\b(?:confirmation|invoice|receipt|order\s+(?:updates?|status|details|information)|tracking|track\s+(?:your|the)\s+order)\b/i;
+    const isRequired = f => !!(f.required || f.getAttribute('aria-required') === 'true');
+    // A band's own button sends the sign-up ('Go', 'Subscribe'); a checkout step's button moves the order on.
+    const STEP_BUTTON = /^\s*(?:continue|next|proceed|check\s*out|checkout|save|confirm|deliver|ship|use\s+this)/i;
     const signupBlocks = new Map();
     const signupBlock = el => {
         if (!el.closest('form, section, div, footer, aside') || el.closest('[role="dialog"], [aria-modal="true"]')) return null;
@@ -1459,7 +1465,16 @@ JS_SCAN = (
             // [Continue]' beside an order summary that says 'Log in during checkout or sign up') fits in 400 characters
             // and its sign-up line is not the email field's.
             if (CHECKOUT_WORDS.test(text)) return null;
-            if (emails.length && text.length <= 400 && SIGNUP_WORDS.test(text)) { signupBlocks.set(n, n); return n; }
+            if (emails.length && text.length <= 400 && SIGNUP_WORDS.test(text)) {
+                if (emails.some(f => ORDER_WORDS.test(labelOf(f, document))) || ORDER_WORDS.test(text)) return null;
+                // A required email is the form's own, unless it is a band's one field beside the band's own button
+                // (a loyalty band's '<input required>' and 'Go').
+                const buttons = Array.from(n.querySelectorAll('button, input[type="submit"], [role="button"]'));
+                const band = fields.length === 1 && buttons.length > 0
+                    && !buttons.some(b => STEP_BUTTON.test(b.innerText || b.value || ''));
+                if (emails.some(isRequired) && !band) return null;
+                signupBlocks.set(n, n); return n;
+            }
             if (text.length > 400) return null;
         }
         return null;
