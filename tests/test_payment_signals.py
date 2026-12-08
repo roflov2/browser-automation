@@ -174,3 +174,39 @@ def test_card_fields_beside_a_guest_link_still_are() -> None:
                 {"tag": "input", "type": "text", "label": "Expiry date (MM/YY)"},
                 {"tag": "input", "type": "text", "label": "Security code (CVV)"}]  # fmt: skip
     assert checkout_signals([], Observation(dom={**CONTACT_GATE, "controls": controls})).at_checkout
+
+
+# A checkout's login step (Cotton On, twice): 'Log in to get started', 'Continue as guest', and the payment step's
+# Adyen card frames already loaded but hidden ('Iframe for card number', 'Iframe for expiry date', 'Iframe for security
+# code'). Their titles read as card fields and ended both runs as DONE before any detail was given.
+HIDDEN_CARD_FRAMES = """<!doctype html><html><body>
+<h1>Checkout</h1><p>Log in to get started.</p>
+<input type="email" aria-label="Email"><button>Log in</button><button>Continue as guest</button>
+<div id="payment" style="display:none">
+  <iframe title="Iframe for card number" src="about:blank#checkoutshopper-live.adyen.com"></iframe>
+  <iframe title="Iframe for expiry date" src="about:blank#checkoutshopper-live.adyen.com"></iframe>
+  <iframe title="Iframe for security code" src="about:blank#checkoutshopper-live.adyen.com"></iframe>
+</div>
+<div style="visibility:hidden"><iframe title="Iframe for card number" src="about:blank#adyen"></iframe></div>
+</body></html>"""
+
+SHOWN_CARD_FRAMES = HIDDEN_CARD_FRAMES.replace('style="display:none"', "")
+
+
+async def _signals(page: Any) -> Any:
+    from checkout_navigator.engine.classifier import page_frames
+
+    dom = await scan_dom(page)
+    return checkout_signals(await page_frames(page, dom), Observation(dom=dom))
+
+
+@needs_chrome
+def test_hidden_card_frames_are_not_the_payment_wall(tmp_path: Path) -> None:
+    signals = on_page(HIDDEN_CARD_FRAMES, tmp_path, _signals)
+    assert not signals.at_checkout, signals.summary()
+
+
+@needs_chrome
+def test_shown_card_frames_still_are(tmp_path: Path) -> None:
+    signals = on_page(SHOWN_CARD_FRAMES, tmp_path, _signals)
+    assert signals.at_checkout, signals.summary()
