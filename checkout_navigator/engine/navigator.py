@@ -125,7 +125,15 @@ from checkout_navigator.engine.dom_elements import (
 )
 from checkout_navigator.engine.dom_elements import _name as scanned_name
 from checkout_navigator.engine.run_guard import RunGuard
-from checkout_navigator.engine.stages import StageTracker, has_checkout_form, is_aside, page_stage
+from checkout_navigator.engine.stages import (
+    PRODUCT_HREF,
+    StageTracker,
+    has_checkout_form,
+    is_aside,
+    is_listing,
+    page_stage,
+    stage_index,
+)
 from checkout_navigator.engine.verification import code_requested, remembered, wait_for_code
 from checkout_navigator.engine.vision import (
     MAX_VETOES,
@@ -1015,7 +1023,6 @@ def refuse_business_detail(instruction: str, target: Any, archetype: Any) -> Non
 
 # A link from a checkout's order summary or item list back to a product: its address reads as a product page, or
 # its words count items or show a price ('HOME DELIVERY Standard Delivery 1 item').
-PRODUCT_HREF = re.compile(r"/(?:p|product|products|item|items|dp|pd)/|[-_/]\d{5,}(?:\.html?)?$|/[\w-]+-p\d+", re.IGNORECASE)
 ITEM_WORDS = re.compile(r"\b\d+\s+items?\b|\$\s?\d", re.IGNORECASE)
 # A link on to the checkout's next step, which may carry the total ('Continue to payment - $59.95').
 FORWARD_LINK = re.compile(r"^\W*(?:continue|proceed|next)\b|\b(?:to|go\s+to)\s+(?:payment|pay|review|shipping|delivery)\b",
@@ -1031,12 +1038,26 @@ HEADING_REFUSAL = (
 )
 
 
-def refuse_leaving_checkout(instruction: str, target: Any, observed: Observation | None, archetype: Any) -> None:
+def bag_has_item(context: dict[str, Any], dom: dict[str, Any]) -> bool:
+    """Evidence that something is in the bag: an add that took in this run, a header cart count above 0, or a cart or
+    checkout page already reached."""
+    adds = context.get("cart_adds")
+    if isinstance(adds, CartAdds) and (adds.url or adds.at_checkout):
+        return True
+    if (badge := cart_badge(dom)) is not None and badge[0] > 0:
+        return True
+    tracker = context.get("stages")
+    return isinstance(tracker, StageTracker) and stage_index(tracker.furthest) >= stage_index("cart")
+
+
+def refuse_leaving_checkout(
+    instruction: str, target: Any, observed: Observation | None, archetype: Any, in_bag: bool = True
+) -> None:
     """On a retail checkout page, a click on an order-summary or item-list link that leads to a product page is
-    refused."""
-    if archetype not in RETAIL_ARCHETYPES or observed is None or not CLICK_VERB.search(instruction):
+    refused, once something is in the bag (`in_bag`). A product listing is never a checkout page."""
+    if archetype not in RETAIL_ARCHETYPES or observed is None or not CLICK_VERB.search(instruction) or not in_bag:
         return
-    if not on_checkout_page(observed.dom, observed.url):
+    if not on_checkout_page(observed.dom, observed.url) or is_listing(observed.dom):
         return
     for control in target_controls(instruction, target, observed):
         href = str(control.get("href") or "")
@@ -1326,7 +1347,7 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
     refuse_needless_deselect(instruction, target, observed, archetype)
     refuse_marketing_opt_in(instruction, target, observed, archetype)
     refuse_business_detail(instruction, target, archetype)
-    refuse_leaving_checkout(instruction, target, observed, archetype)
+    refuse_leaving_checkout(instruction, target, observed, archetype, bag_has_item(context, dom))
     refuse_typing_into_heading(instruction, target, archetype)
     refuse_placeholder_value(instruction, target, observed)
 
@@ -1976,6 +1997,9 @@ class Stagnation:
                 return f"{line} A cart panel is open{shown}: click its Checkout / View cart button."
             return f"{line} A popup is open{shown}: close it with its own close button first."
         blockers = form_blockers(dom, bool((context or {}).get("address_pending")))
+        if observed is not None and not on_checkout_page(dom, observed.url):
+            # Empty fields on a page that is no checkout are a sign-up or search form: never the way on.
+            blockers = [b for b in blockers if not b.startswith(("required but empty", "empty fields"))]
         if blockers:
             return f"{line} The form is not finished: {'; '.join(blockers)}. Fix those before pressing a submit button."
         if (usable := first_unflagged(observed)) is not None:
