@@ -34,20 +34,28 @@ JS_CODE_PROMPT = r"""(() => {
         && /^(|text|tel|number|password)$/i.test(el.getAttribute('type') || ''));
     const name = el => [el.getAttribute('autocomplete'), el.getAttribute('name'), el.id, el.getAttribute('aria-label'),
                         el.getAttribute('placeholder')].join(' ');
-    if (fields.some(el => /cc-number|card.?number|cardnumber/i.test(name(el)))) return '';
     // A field named for the code itself ('Enter passcode', name="passcode", 'Verification code') is one, whatever the
     // page says around it: a 'Sign in with passcode' step was handed to the model, which cannot read the email.
     const CODE_FIELD = /pass\s*code|one[\s-]?time[\s-]?(?:code|password|pin)|verification[\s_-]?code|\botp\b/i;
     const label = el => { const l = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
         return `${name(el)} ${l ? l.innerText : ''} ${el.closest('label') ? el.closest('label').innerText : ''}`; };
-    const otp = fields.find(el => /one-time-code/i.test(el.getAttribute('autocomplete') || ''))
-        || fields.find(el => (el.getAttribute('type') || '').toLowerCase() !== 'password' && CODE_FIELD.test(label(el)));
+    // A discount or gift-card box ('Apply discount code' opened 'Enter the code without any space between letters') is
+    // the shopper's own code, never one the site sent: its field is not a code field, and while one shows, the generic
+    // 'enter the code' wording is its own (a checkout waited 300 s for an operator, then ended BLOCKED).
+    const PROMO = /discount|promo|voucher|coupon|gift\s*-?\s*card|reward\s*code|redeem/i;
+    const promo = fields.filter(el => PROMO.test(label(el)));
+    const own = fields.filter(el => !promo.includes(el));
+    if (own.some(el => /cc-number|card.?number|cardnumber/i.test(name(el)))) return '';
+    const otp = own.find(el => /one-time-code/i.test(el.getAttribute('autocomplete') || ''))
+        || own.find(el => (el.getAttribute('type') || '').toLowerCase() !== 'password' && CODE_FIELD.test(label(el)));
     // A login form that only offers a one-time passcode as another way in ('LOGIN WITH ONE TIME PASSCODE', BCF) has a
     // password field and no code was sent: not a prompt.
-    if (!otp && fields.some(el => (el.getAttribute('type') || '').toLowerCase() === 'password')) return '';
+    if (!otp && own.some(el => (el.getAttribute('type') || '').toLowerCase() === 'password')) return '';
     const text = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').slice(0, 4000);
-    const asks = /\bOTP\b|verification code|we(?:'ve| have)? (?:just )?(?:sent|emailed|texted) (?:a|an|the|you a)\b[^.]{0,40}\b(?:code|passcode|password)|enter the (?:security |verification |one[- ]time )?(?:code|passcode)|authentication required/i;
-    if (!otp && !(fields.length && asks.test(text))) return '';
+    const SENT = /\bOTP\b|verification code|we(?:'ve| have)? (?:just )?(?:sent|emailed|texted) (?:a|an|the|you a)\b[^.]{0,40}\b(?:code|passcode|password)|enter the (?:security |verification |one[- ]time )(?:code|passcode)|authentication required/i;
+    const GENERIC = /enter the (?:code|passcode)/i;
+    const asks = promo.length ? SENT : new RegExp(`${SENT.source}|${GENERIC.source}`, 'i');
+    if (!otp && !(own.length && asks.test(text))) return '';
     const match = text.match(asks);
     return (match ? text.slice(Math.max(0, match.index - 60), match.index + 140) : 'one-time code field').trim();
 })()"""

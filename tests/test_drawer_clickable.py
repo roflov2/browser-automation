@@ -41,7 +41,7 @@ def test_a_drawer_in_place(tmp_path: Path) -> None:
         return await actions_checked(page, [action(i) for i in IDS])
 
     _, blocked, _ = on_page(DRAWER.format(extra="", opened="open"), tmp_path, check, viewport=(1424, 800))
-    assert blocked == {2: "covered by 'Item added to your cart! Dell 15 × Revie'"}
+    assert blocked == {2: "covered by 'Item added to your cart! Dell 15 × Revie' (its close: 'Close')"}
 
 
 @needs_chrome

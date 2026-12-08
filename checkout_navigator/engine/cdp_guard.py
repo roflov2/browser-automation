@@ -496,13 +496,77 @@ async def _clear_in_session(call: CDPCall, origins: list[str]) -> int:
     return cleared
 
 
-async def _clear_origins(cdp_url: str, origins: list[str]) -> int:
-    """`_clear_in_session` over a DevTools websocket of our own (Stagehand's page objects send no raw CDP)."""
+# The fields a cross-origin frame shows (a hosted checkout's card form), read in the frame's own process: each visible
+# field's label, placeholder, name and autocomplete, which classifier.checkout_signals reads as it reads frame titles.
+JS_FRAME_FIELDS = r"""(() => {
+    const clean = s => String(s || '').replace(/\s+/g, ' ').trim();
+    const vis = el => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    const fields = [];
+    for (const el of document.querySelectorAll('input, select, textarea')) {
+        if (fields.length >= 30) break;
+        if (/^(hidden|submit|button|image|checkbox|radio)$/i.test(el.type || '') || !vis(el)) continue;
+        const label = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
+        const words = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'),
+                       el.getAttribute('autocomplete'), label && label.innerText, el.closest('label') && el.closest('label').innerText];
+        const name = clean(words.filter(Boolean).join(' ')).slice(0, 80);
+        if (name) fields.push(name);
+    }
+    return { url: location.href, fields };
+})()"""
+MAX_FRAME_TARGETS = 8
+
+
+def _no_fragment(url: str) -> str:
+    return str(url or "").split("#", 1)[0]
+
+
+async def _frame_fields_in_session(
+    call: CDPCall, page_url: str, shown: Sequence[str] | None = None
+) -> list[dict[str, Any]]:
+    """The fields of each cross-origin frame of the page at `page_url`: its iframe targets (Chrome runs each in its
+    own process and lists it with the parentId of the page, or of the frame holding it), attached one at a time. With
+    `shown`, the page's own frames are only those whose address is in it (a frame hidden in the page still lays out
+    its fields, so they read as shown inside it); the frames inside them are all read."""
+    targets = (await call("Target.getTargets", {"filter": [{}]})).get("targetInfos") or []
+    page_ids = {t.get("targetId") for t in targets if t.get("type") == "page" and t.get("url") == page_url}
+    allowed = {_no_fragment(u) for u in shown} if shown is not None else None
+    owners = set(page_ids)
+    frames: list[dict[str, Any]] = []
+    for _ in range(4):  # frames in frames: each round takes the next level down
+        found = [t for t in targets if t.get("type") == "iframe" and t.get("parentId") in owners
+                 and t.get("targetId") not in owners
+                 and (allowed is None or t.get("parentId") not in page_ids
+                      or _no_fragment(str(t.get("url") or "")) in allowed)]  # fmt: skip
+        owners |= {t.get("targetId") for t in found}
+        frames += found
+    results = []
+    for frame in frames[:MAX_FRAME_TARGETS]:
+        try:
+            session = (await call("Target.attachToTarget", {"targetId": frame["targetId"], "flatten": True}))["sessionId"]
+        except RuntimeError as error:
+            log.debug("  Could not attach to frame %s: %s", str(frame.get("url"))[:80], error)
+            continue
+        try:
+            reply = await call("Runtime.evaluate", {"expression": JS_FRAME_FIELDS, "returnByValue": True}, session)
+            value = (reply.get("result") or {}).get("value")
+            if isinstance(value, dict):
+                results.append(value)
+        except RuntimeError as error:
+            log.debug("  Could not read frame %s: %s", str(frame.get("url"))[:80], error)
+        finally:
+            with contextlib.suppress(Exception):
+                await call("Target.detachFromTarget", {"sessionId": session})
+    return results
+
+
+async def _over_cdp(cdp_url: str, work: Callable[[CDPCall], Awaitable[T]]) -> T:
+    """`work` over a DevTools websocket of our own (Stagehand's page objects send no raw CDP)."""
     import websockets  # noqa: PLC0415 - Stagehand's own dependency, only needed here
 
     ws_url = await asyncio.to_thread(_websocket_url, cdp_url)
     async with websockets.connect(ws_url, max_size=None, proxy=None) as socket_:
-        ids = iter(range(1, 1_000))
+        ids = iter(range(1, 10_000))
 
         async def call(method: str, params: dict[str, Any], session: str | None = None) -> dict[str, Any]:
             message: dict[str, Any] = {"id": next(ids), "method": method, "params": params}
@@ -516,7 +580,28 @@ async def _clear_origins(cdp_url: str, origins: list[str]) -> int:
                         raise RuntimeError(f"{method}: {reply['error'].get('message')}")
                     return dict(reply.get("result") or {})
 
-        return await _clear_in_session(call, origins)
+        return await work(call)
+
+
+async def cross_origin_frame_fields(stagehand: Any, page_url: str, shown: Sequence[str] | None = None) -> list[str]:
+    """The fields shown in the page's cross-origin frames (with `shown`, only frames at those addresses and the frames
+    inside them), one string per frame ('<url> | Card number | MM / YY'), for checkout_signals. [] when the browser
+    has no DevTools endpoint or the frames cannot be read."""
+    cdp_url = getattr(getattr(stagehand, "browser", None), "cdp_url", None)
+    if not cdp_url or not page_url:
+        return []
+    try:
+        found = await _over_cdp(str(cdp_url), lambda call: _frame_fields_in_session(call, page_url, shown))
+    except Exception as error:  # noqa: BLE001 - best effort: the page's own signals still stand
+        log.debug("  Cross-origin frames not read: %s", str(error)[:160])
+        return []
+    return [" | ".join([str(f.get("url") or ""), *(str(x) for x in f.get("fields") or [])])
+            for f in found if f.get("fields")]  # fmt: skip
+
+
+async def _clear_origins(cdp_url: str, origins: list[str]) -> int:
+    """`_clear_in_session` over a DevTools websocket of our own (Stagehand's page objects send no raw CDP)."""
+    return await _over_cdp(cdp_url, lambda call: _clear_in_session(call, origins))
 
 
 async def clear_site_data(stagehand: Any, url: str) -> None:
@@ -978,11 +1063,33 @@ JS_CHOICE = r"""
         && el.getAttribute('role') !== 'checkbox';
     // A native radio or checkbox knows its own state: Priceline hard-codes aria-checked="true" on all three
     // unchosen delivery radios, so the model was told Standard Delivery was already selected.
+    // A size or colour box drawn as a link or button says it is chosen in other ways: aria-current, a whole class token
+    // ('selected', 'active', 'is-selected', 'checked'), the input of the label it is, or the group's own 'Size: 8' /
+    // 'Colour: Black' line naming it. (Every size listed '(not selected)' after it was chosen, and the run re-picked
+    // sizes for 29 steps.)
+    const SELECTED_CLASS = /(?:^|\s)(?:selected|active|is-selected|checked)(?:\s|$)/;
+    const CHOSEN_LINE = /\b(?:size|colou?r)\s*:\s*([^\n:]{1,24})/i;
+    const namedAsChosen = el => {
+        const own = (el.innerText || el.getAttribute('aria-label') || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!own || own.length > 24) return false;
+        for (let n = el.parentElement, i = 0; n && i < 4; n = n.parentElement, i++) {
+            const m = (n.innerText || '').slice(0, 400).match(CHOSEN_LINE);
+            if (m) return m[1].replace(/\s+/g, ' ').trim().toLowerCase() === own;
+        }
+        return false;
+    };
+    const otherwiseChosen = el => {
+        if (el.getAttribute('aria-current') === 'true' || SELECTED_CLASS.test(el.getAttribute('class') || '')) return true;
+        const label = el.tagName === 'LABEL' ? el : el.closest('label');
+        if (label && label.control && label.control.checked) return true;
+        try { if (el.matches(':checked')) return true; } catch (e) {}
+        return namedAsChosen(el);
+    };
     const isChecked = el => (el.tagName === 'INPUT' && /^(radio|checkbox)$/i.test(el.type)) ? el.checked
         : isForward(el) ? false
         : !!(el.checked || el.getAttribute('aria-checked') === 'true'
         || el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true'
-        || ['checked', 'on'].includes(el.getAttribute('data-state') || ''));
+        || ['checked', 'on'].includes(el.getAttribute('data-state') || '') || otherwiseChosen(el));
     const choiceOf = el => {
         if (!el || el.nodeType !== 1) return null;
         if (isChoice(el)) return el;
@@ -997,7 +1104,7 @@ JS_CHOICE = r"""
         return label && label.control && isChoice(label.control) ? label.control : null;
     };
 """
-JS_POPUP = r"""
+JS_CLOSE_CONTROL = r"""
     const CLOSE_TEXT = /^(×|✕|✖|x|close|dismiss|no thanks|not now|maybe later)$/i;
     // 'close' or 'dismiss' as a word of an id, class, name or data-* value: slide-panel-close-button, btnClose,
     // closeIcon. Not 'closed', 'disclose' or 'enclosure'.
@@ -1019,6 +1126,10 @@ JS_POPUP = r"""
         return Array.from(el.attributes).some(a =>
             (a.name === 'id' || a.name === 'class' || a.name === 'name' || a.name.startsWith('data-')) && CLOSE_ATTR.test(a.value));
     };
+"""
+JS_POPUP = (
+    JS_CLOSE_CONTROL
+    + r"""
     const SEARCH_BOX = 'input[type="search"], [role="search"], [role="searchbox"], input[name*="search" i], input[placeholder*="search" i]';
     const CART_LINK = /\b(cart|bag|basket|trolley)\b/i;
     const POPUP_BUTTONS = 'button, a, [role="button"]';
@@ -1185,6 +1296,7 @@ JS_POPUP = r"""
         return found;
     };
 """
+)
 
 # Everything the classifier and the stagnation guard need, read in one evaluate. Iframes are read from their
 # parent (src/name/title work across origins); same-origin frames are descended into for controls.
@@ -1318,10 +1430,10 @@ JS_SCAN = (
                   headings: [], text_len: 0, a11y_hidden_count: 0 };
     const docs = [document];
     for (const f of document.querySelectorAll('iframe, frame')) {
-        out.iframes.push({ src: f.src || f.getAttribute('src') || '', name: f.name || '', title: f.title || '',
-                           visible: vis(f) });
         let readable = false;
         try { if (f.contentDocument && f.contentDocument.body) { docs.push(f.contentDocument); readable = true; } } catch (e) {}
+        out.iframes.push({ src: f.src || f.getAttribute('src') || '', name: f.name || '', title: f.title || '',
+                           visible: vis(f), readable });
         // A large frame the scan cannot read (another site's hosted checkout form filling the page): its controls
         // are not in the scan, so cdp_observe asks observe(), which reads frames, when the scan has little else.
         const fr = f.getBoundingClientRect();
@@ -1383,13 +1495,18 @@ JS_SCAN = (
     // Controls inside open shadow roots (a size picker or buy box drawn by a web component): listed like the others,
     // with a shadow-hop xpath ('/html[1]/body[1]/hp-product[1]//div[1]/button[1]': '//' enters the host's shadow
     // root), the form Stagehand resolves and SHADOW_XPATH below resolves for the page scripts.
+    // Past 300, the walk goes on for add to cart / buy now buttons only: a header component of hundreds of links came
+    // before the buy box.
+    const BUY_WORDS = /\badd(?:ed)?\s+to\s+(?:my\s+|your\s+|the\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)\b|\bbuy\s+(?:it\s+)?now\b/i;
+    const isBuy = el => BUY_WORDS.test(`${el.innerText || el.value || ''} ${el.getAttribute('aria-label') || ''}`);
     const shadowFound = [];
-    const walkShadows = root => {
+    const walkShadows = (root, depth = 0) => {
+        if (depth > 30) return;
         for (const host of root.querySelectorAll('*')) {
             if (!host.shadowRoot) continue;
-            for (const el of host.shadowRoot.querySelectorAll(sel)) if (vis(el)) shadowFound.push(el);
-            walkShadows(host.shadowRoot);
-            if (shadowFound.length >= 300) return;
+            for (const el of host.shadowRoot.querySelectorAll(sel))
+                if ((shadowFound.length < 300 || isBuy(el)) && vis(el) && shadowFound.length < 400) shadowFound.push(el);
+            walkShadows(host.shadowRoot, depth + 1);
         }
     };
     try { walkShadows(document); } catch (e) {}
@@ -1425,6 +1542,15 @@ JS_SCAN = (
         if (!label && el.id) { try { label = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); } catch (e) {} }
         return label && vis(label) && clean(label.innerText || '') ? label : null;
     };
+    // A styled dropdown: the native <select> hidden, the box a shopper clicks drawn as its next sibling (a focusable
+    // <div>, <span> or <button>). The select is listed, with the box as its position and click proxy.
+    const styledBox = el => {
+        if (el.tagName !== 'SELECT') return null;
+        const box = el.nextElementSibling;
+        if (!box || !vis(box)) return null;
+        const focusable = box.tabIndex >= 0 || box.matches('button, [role="combobox"], [role="button"], [role="listbox"], [aria-haspopup]');
+        return focusable ? box : null;
+    };
     // A recommendation block beside the product ('Often Bought Together' with its own 'Select Size' dropdowns, Target):
     // its options are other products', never this product's. Found as the nearest section, a few levels up, that
     // opens with a heading in that wording; '' when there is none.
@@ -1446,6 +1572,12 @@ JS_SCAN = (
     // join / subscribe / newsletter / rewards / sign up. Not part of the checkout.
     const SIGNUP_WORDS = /\b(?:join|subscribe|subscription|newsletter|rewards?|sign\s*up|loyalty|membership|offers\s+and\s+news|latest\s+news)\b/i;
     const CHECKOUT_WORDS = /\border\s+summary\b|\bsub-?total\b|\bpayment\b|\bcheck\s*out\b/i;
+    // An email the order is sent to ('A confirmation email and tax invoice will be sent to this address', under a
+    // checkout's 'Email address*' beside a 'join our rewards' tick box): the checkout's own field, never a sign-up.
+    const ORDER_WORDS = /\b(?:confirmation|invoice|receipt|order\s+(?:updates?|status|details|information)|tracking|track\s+(?:your|the)\s+order)\b/i;
+    const isRequired = f => !!(f.required || f.getAttribute('aria-required') === 'true');
+    // A band's own button sends the sign-up ('Go', 'Subscribe'); a checkout step's button moves the order on.
+    const STEP_BUTTON = /^\s*(?:continue|next|proceed|check\s*out|checkout|save|confirm|deliver|ship|use\s+this)/i;
     const signupBlocks = new Map();
     const signupBlock = el => {
         if (!el.closest('form, section, div, footer, aside') || el.closest('[role="dialog"], [aria-modal="true"]')) return null;
@@ -1459,7 +1591,16 @@ JS_SCAN = (
             // [Continue]' beside an order summary that says 'Log in during checkout or sign up') fits in 400 characters
             // and its sign-up line is not the email field's.
             if (CHECKOUT_WORDS.test(text)) return null;
-            if (emails.length && text.length <= 400 && SIGNUP_WORDS.test(text)) { signupBlocks.set(n, n); return n; }
+            if (emails.length && text.length <= 400 && SIGNUP_WORDS.test(text)) {
+                if (emails.some(f => ORDER_WORDS.test(labelOf(f, document))) || ORDER_WORDS.test(text)) return null;
+                // A required email is the form's own, unless it is a band's one field beside the band's own button
+                // (a loyalty band's '<input required>' and 'Go').
+                const buttons = Array.from(n.querySelectorAll('button, input[type="submit"], [role="button"]'));
+                const band = fields.length === 1 && buttons.length > 0
+                    && !buttons.some(b => STEP_BUTTON.test(b.innerText || b.value || ''));
+                if (emails.some(isRequired) && !band) return null;
+                signupBlocks.set(n, n); return n;
+            }
             if (text.length > 400) return null;
         }
         return null;
@@ -1468,7 +1609,7 @@ JS_SCAN = (
     for (const doc of docs) {
         for (const el of doc.querySelectorAll(sel)) {
             if (seen.length >= 3000) break;
-            const proxy = vis(el) ? null : cardLabel(el, doc);
+            const proxy = vis(el) ? null : (cardLabel(el, doc) || styledBox(el));
             if (!vis(el) && !proxy) continue;
             // A dialog rendered inside the footer or header (Showpo's bag drawer sits in a <footer> of 400 links) is
             // not page chrome: its controls are neither capped nor ranked as chrome.
@@ -1476,7 +1617,7 @@ JS_SCAN = (
             seen.push([el, doc, proxy]);
         }
     }
-    for (const el of shadowFound) if (seen.length < 3000) seen.push([el, document, null]);
+    for (const el of shadowFound) if (seen.length < 3000 || isBuy(el)) seen.push([el, document, null]);
     // A tab or option drawn as a plain element with only a pointer cursor: <div class="tab"> ('Click & Collect |
     // Standard Delivery | Fast Delivery' over a cart whose checkout waits for one of them), <li class="size-item">
     // ('4 | 6 | 8' on a product that says 'Please select a size'), an add-new tile. No tag, role, tabindex or onclick names it, so the
@@ -1532,8 +1673,16 @@ JS_SCAN = (
         // An open dialog's controls before the rest of the screen: Showpo's bag drawer comes last in the page, and
         // the product page's own on-screen controls had taken all 120 places before its 'Checkout'.
         const panel = seen.filter(([el, doc]) => doc === document && inOpenPanel(el));
-        const panelSet = new Set(panel);
-        const first = [...panel, ...seen.filter(pair => !panelSet.has(pair) && onScreen(pair))].slice(0, 120);
+        // The header's cart / bag control too, on screen or not: after an add it is the way to the bag, and a header
+        // that slid away on scroll left it out of the list.
+        const CART_WORD = /\b(?:cart|bag|basket|trolley)\b/i;
+        const headerCart = seen.filter(([el, doc]) => doc === document && el.closest(CHROME_SEL)
+            && CART_WORD.test(`${el.getAttribute('aria-label') || ''} ${el.innerText || ''}`)).slice(0, 3);
+        // The product's own add to cart / buy now, wherever it is: a long page's controls took every place before it.
+        const buy = seen.filter(([el, doc]) => doc === document && !el.closest(CHROME_SEL) && isBuy(el)).slice(0, 4);
+        const panelSet = new Set([...panel, ...headerCart, ...buy]);
+        const first = [...panel, ...[...headerCart, ...buy].filter(pair => !panel.includes(pair)),
+                       ...seen.filter(pair => !panelSet.has(pair) && onScreen(pair))].slice(0, 120);
         const firstSet = new Set(first);
         const rest = seen.filter(pair => !firstSet.has(pair)), room = 200 - first.length;
         const others = rest.filter(([el]) => !isLink(el)), links = rest.filter(([el]) => isLink(el));
@@ -1544,7 +1693,7 @@ JS_SCAN = (
     for (const [el, doc, proxy] of picked) {
         {
             const tag = el.tagName.toLowerCase();
-            const text = clean(proxy ? proxy.innerText : (el.innerText || el.value || '')).slice(0, 100);
+            const text = clean(proxy && tag !== 'select' ? proxy.innerText : (el.innerText || el.value || '')).slice(0, 100);
             // An input's type as the browser treats it: Priceline's type="name" is a text field (the attribute
             // made the listing call First name and Last name buttons, and the model clicked them to no effect).
             const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : (el.getAttribute('type') || '');
@@ -1565,9 +1714,17 @@ JS_SCAN = (
             // its xpath (main document only: a frame's xpath cannot be acted on from the page), the page chrome it
             // sits in, and its position.
             if (doc === document) control.xpath = inShadow(el) ? hopXpath(el) : popupXpath(proxy || el);
-            else control.in_frame = true;  // read from a same-origin frame: listed by observe(), not the scan
+            else {
+                // Read from a same-origin frame: its xpath is the frame element's, then the element's in the frame
+                // ('/html[1]/body[1]/iframe[1]/html[1]/body[1]/input[1]'), the deep-xpath form act() resolves by
+                // hopping into the frame, and SHADOW_XPATH too.
+                control.in_frame = true;
+                const host = doc.defaultView && doc.defaultView.frameElement;
+                if (host && host.ownerDocument === document && !inShadow(el)) control.xpath = popupXpath(host) + popupXpath(proxy || el);
+            }
             if (tag === 'a') control.href = (el.getAttribute('href') || '').slice(0, 200);
             if (proxy) control.text = text;  // the card's words: the input itself has none
+            if (proxy && tag === 'select') control.styled = true;  // chosen by setting its value (cdp_act)
             const chrome = inOpenPanel(el) ? ''
                 : el.closest('footer, [role="contentinfo"]') ? 'footer'
                 : el.closest('header, nav, [role="navigation"], [role="banner"], [role="menubar"]') ? 'nav' : '';
@@ -1658,6 +1815,17 @@ JS_SCAN = (
             if (t && PAGE_ERROR.test(t)) addPageError(t);
         }
     }
+    // A same-origin frame's own validation text, in the boxes its form code uses besides alerts: a polite live region,
+    // an 'invalid' / 'validation' / 'warning' class (a checkout frame's 'Next' did nothing with no alert outside).
+    const FRAME_MESSAGE = '[aria-live], [class*="invalid" i], [class*="validation" i], [class*="warning" i], [class*="feedback" i]';
+    for (const doc of docs.slice(1)) {
+        for (const n of doc.querySelectorAll(FRAME_MESSAGE)) {
+            if (pageErrors.length >= 12) break;
+            if (n.matches(FIELDS) || n.querySelector(FIELDS) || n.closest(NOT_MESSAGE) || !vis(n)) continue;
+            const t = errorText(n);
+            if (t && PAGE_ERROR.test(t)) addPageError(t);
+        }
+    }
     let walked = 0;
     for (const doc of docs) {
         if (!doc.body) continue;
@@ -1678,11 +1846,11 @@ JS_SCAN = (
     // A delivery minimum the order is under (IKEA: 'Shop for $15 or more to qualify for delivery. Spend $8.01 more to
     // qualify for delivery'): only collection is open until it is met. Not a free-delivery nudge ('Spend $87 more to
     // get FREE standard delivery'), which delivery does not need.
-    const DELIVERY_MIN = /(?:spend|add|shop for)\s+(?:another\s+)?\$\s?[\d,.]+(?:\s+or)?\s+more\s+to\s+(?:qualify\s+for|be\s+eligible\s+for|unlock|get)\s+(?!free)(?:home\s+|standard\s+)?delivery\b|minimum\s+(?:order|spend)\s+(?:of\s+)?\$\s?[\d,.]+\s+(?:is\s+required\s+)?(?:for|to\s+qualify\s+for)\s+(?!free)(?:home\s+)?delivery\b/i;
+    const DELIVERY_MIN = /(?:spend|add|shop for)\s+(?:another\s+)?\$\s?[\d,.]+(?:\s+or)?\s+more\s+to\s+(?:qualify\s+for|be\s+eligible\s+for|unlock|get)\s+(?!free)(?:home\s+|standard\s+)?delivery\b|minimum\s+(?:order|spend)\s+(?:of\s+)?\$\s?[\d,.]+\s+(?:is\s+required\s+)?(?:for|to\s+qualify\s+for)\s+(?!free)(?:home\s+)?delivery\b|order\s+must\s+include\s+\$\s?\d[\d,]*(?:\.\d{2})?(?:\s+or\s+more)?(?:\s+of\s+shippable\s+items)?|minimum\s+order\s+(?:of\s+|is\s+)?\$\s?\d[\d,]*(?:\.\d{2})?(?![\d,]|\.\d)(?!\s+(?:for|to\s+get|to\s+unlock)\s+free)/i;
     // A payment step whose heading is a styled <div> ('5. PAYMENT METHODS' in a checkout accordion) and whose options
     // are tiles the scan does not list: the text of the block right after the heading, if it shows (a collapsed
     // step's block is display: none, so it reads empty).
-    const PAY_HEAD = /^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?(?:secure\s+)?payment(?:\s+(?:method|methods|details|information|options?))?\s*$/i;
+    const PAY_HEAD = /^\s*(?:\d+\.?\s*)?(?:(?:select|choose)\s+(?:(?:your|a)\s+)?|your\s+)?(?:secure\s+)?payment(?:\s+(?:method|methods|details|information|options?))?\s*:?\s*$/i;
     // The page's chrome, and a footer built from divs (a basket page's 'Payment options' logo row).
     const PAY_SKIP = CHROME_SEL + ', [class*="footer" i], [id*="footer" i]';
     const payWalker = document.body ? document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT) : null;
@@ -1928,31 +2096,50 @@ async def _frame_popup_close(stagehand: Any, options: dict[str, Any]) -> list[An
     return list(result.data or [])[:2]
 
 
-async def cdp_observe(
-    stagehand: Any, page: Any, instruction: str = OBSERVE_INSTRUCTION, *, from_dom: bool = False, **options: Any
-) -> Observation:
-    """The page's actionable elements plus the DOM scan.
+def _frame_listed(action: Any, dom: dict[str, Any]) -> bool:
+    """The action is a same-origin frame's control the scan gave a deep xpath (so the scan's list can act on it)."""
+    xpath = str(getattr(action, "selector", "") or "").removeprefix("xpath=")
+    return any(c.get("in_frame") and c.get("xpath") == xpath for c in dom.get("controls") or [] if isinstance(c, dict))
 
-    `from_dom`: the elements come from the scan itself (dom_elements.py), with no model call; observe() is asked only
-    when the scan offers no usable element (a page drawn in frames or a canvas). Otherwise observe() with frame-retry;
-    an observe that fails outright leaves `actions` empty."""
-    options.setdefault("timeout", 90_000)
-    dom = await scan_dom(page) if from_dom else None
-    shadow = int((dom or {}).get("shadow_controls") or 0)
-    actions: list[Any] = dom_actions(dom, DOM_CANDIDATES) if dom and shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
-    if dom and dom.get("opaque_frame") and len(actions) < FEW_ELEMENTS_BESIDE_A_FRAME:
+
+async def _scan_actions(
+    stagehand: Any, page: Any, dom: dict[str, Any], options: dict[str, Any], frame_page: bool = False
+) -> tuple[dict[str, Any], list[Any]]:
+    """The element list built from the scan (and the scan, read again after a frame popup closed), or an empty list
+    when observe() must be asked: controls in shadow DOM, or a frame that holds the page (now, or earlier on this
+    page: `frame_page`)."""
+    shadow = int(dom.get("shadow_controls") or 0)
+    actions: list[Any] = dom_actions(dom, DOM_CANDIDATES) if shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
+    if dom.get("opaque_frame") and len(actions) < FEW_ELEMENTS_BESIDE_A_FRAME:
         log.info("  a large frame the scan cannot read fills the page (%d other elements); asking observe()",
                  len(actions))  # fmt: skip
         actions = []
-    if dom and actions and frame_holds_page(dom):
+    if actions and (frame_page or frame_holds_page(dom)) and not any(_frame_listed(a, dom) for a in actions):
         log.info("  a frame holds the page's own controls and the page beside it has few of its own; asking observe()")
         actions = []
-    if from_dom and actions and dom and dom.get("frame_popup"):
+    if actions and dom.get("frame_popup"):
         if await _dismiss_frame_popup(page):
             dom = await scan_dom(page)
             actions = dom_actions(dom, DOM_CANDIDATES) if shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
         elif await _first_ask_on(page):
             actions = [*(await _frame_popup_close(stagehand, options)), *actions]
+    return dom, actions
+
+
+async def cdp_observe(
+    stagehand: Any, page: Any, instruction: str = OBSERVE_INSTRUCTION, *, from_dom: bool = False,
+    frame_page: bool = False, **options: Any,
+) -> Observation:
+    """The page's actionable elements plus the DOM scan.
+
+    `from_dom`: the elements come from the scan itself (dom_elements.py), with no model call; observe() is asked only
+    when the scan offers no usable element (a page drawn in frames or a canvas, or one whose frame held the page
+    earlier: `frame_page`). Otherwise observe() with frame-retry;
+    an observe that fails outright leaves `actions` empty."""
+    options.setdefault("timeout", 90_000)
+    dom = await scan_dom(page) if from_dom else None
+    shadow = int((dom or {}).get("shadow_controls") or 0)
+    dom, actions = await _scan_actions(stagehand, page, dom, options, frame_page) if dom else (dom, [])
     from_scan = bool(from_dom and actions)
     if from_scan:
         log.debug("  elements from the DOM scan: %d (no observe call)", len(actions))
@@ -2080,6 +2267,9 @@ async def action_blocked(page: Any, action: Any) -> str:
     return (await actions_checked(page, [action], clickable_limit=1))[1].get(0, "")
 
 
+COVER_CLOSE = re.compile(r"\(its close: '(.+?)'\)$")
+
+
 async def _refuse_if_blocked(page: Any, action: Any) -> None:
     """TargetNotClickable for a target covered by a popup or off-screen (a closed panel, or a carousel slide): the
     click would land on the popup or on nothing. Hidden targets are left to Stagehand (it may still reach them)."""
@@ -2087,6 +2277,10 @@ async def _refuse_if_blocked(page: Any, action: Any) -> None:
     name = _short_description(action)
     if reason.startswith("covered by"):
         log.info("  Not acting: %r is %s", name, reason)
+        if (close := COVER_CLOSE.search(reason)) is not None:
+            raise TargetNotClickable(
+                f"the target is {reason}: click that box's close '{close.group(1)}' first, then this target again"
+            )
         raise TargetNotClickable(f"the target is {reason}; choose an element that is not flagged NOT CLICKABLE")
     if reason == OFF_SCREEN_IN_CAROUSEL:
         log.info("  Not acting: %r is off-screen in a carousel", name)
@@ -2345,7 +2539,27 @@ JS_ELEMENTS_UNAVAILABLE = (
 # aria-hidden alone does not count: a closed modal can leave it on a page whose controls still work.
 JS_CLICKABLE = (
     JS_CAROUSEL
+    + JS_CLOSE_CONTROL
     + r"""
+    // The close control of a box covering the target: a close button inside it, else one drawn over its box (an 'x'
+    // placed beside the banner rather than in it). Its name, or '' when it has none.
+    const closeOf = (cover, doc) => {
+        const name = c => {
+            const own = (c.innerText || '').replace(/\s+/g, ' ').trim();
+            const label = (c.getAttribute('aria-label') || c.getAttribute('title') || '').trim();
+            return (/[a-z0-9]/i.test(own) ? own : '') || label || own || 'x';  // a worded label over a bare '×'
+        };
+        const shown = c => { const b = c.getBoundingClientRect(); return b.width >= 1 && b.height >= 1; };
+        const QUERY = 'button, [role="button"], a, [aria-label], ' + CLOSE_ICON;
+        for (const c of cover.querySelectorAll(QUERY)) if (shown(c) && isCloseControl(c)) return name(c).slice(0, 30);
+        const r = cover.getBoundingClientRect();
+        for (const c of doc.querySelectorAll(QUERY)) {
+            if (!shown(c) || !isCloseControl(c)) continue;
+            const b = c.getBoundingClientRect(), cx = (b.left + b.right) / 2, cy = (b.top + b.bottom) / 2;
+            if (cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom) return name(c).slice(0, 30);
+        }
+        return '';
+    };
     // A slide off-screen in a carousel that is on screen, `clipper` being the ancestor whose edge it is past (null:
     // the viewport's).
     const offScreenInCarousel = (el, clipper, view) => {
@@ -2433,6 +2647,8 @@ JS_CLICKABLE = (
                     const text = clean(cover.innerText || cover.getAttribute('aria-label') || '').slice(0, 40);
                     const framed = !text && cover.querySelector('iframe');
                     reason = `covered by '${text || (framed ? 'a popup in a frame; close it first' : 'a fixed element')}'`;
+                    const close = closeOf(cover, doc);
+                    if (close) reason += ` (its close: '${close}')`;
                 }
             }
         } finally {
@@ -2488,12 +2704,14 @@ JS_ELEMENTS_CHECKED = (
         catch (e) { return ['', '', '']; }
         if (!el || el.nodeType !== 1) return ['', '', ''];
         const control = el.closest('button, a, [role="button"], [role="option"], [role="radio"], input, select, label') || el;
-        const unavailable = unavailableReason(control) || (control !== el ? unavailableReason(el) : '');
+        let unavailable = unavailableReason(control) || (control !== el ? unavailableReason(el) : '');
         let blocked = '', twin = '';
         if (i < clickableCount) { try { blocked = clickableReason(el); } catch (e) { blocked = ''; } }
         if (blocked === 'hidden') {
             try { twin = visibleTwin(el) || ''; } catch (e) { twin = ''; }
-            if (twin) blocked = '';
+            // A hidden copy of a usable button (a second 'ADD TO CART' kept for another layout) is not greyed out:
+            // its visible twin is what is pressed.
+            if (twin) { blocked = ''; unavailable = ''; }
         }
         return [unavailable, blocked, twin];
     });
@@ -2506,7 +2724,9 @@ JS_DROPDOWN_OPTION_UNAVAILABLE = (
     let el = null;
     try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
     catch (e) { return ''; }
-    const select = el && el.nodeType === 1 ? (el.tagName === 'SELECT' ? el : el.closest('select') || el.querySelector('select')) : null;
+    const before = el && el.nodeType === 1 ? el.previousElementSibling : null;
+    const select = el && el.nodeType === 1 ? (el.tagName === 'SELECT' ? el : el.closest('select') || el.querySelector('select')
+        || (before && before.tagName === 'SELECT' ? before : null)) : null;
     if (!select) return '';
     const want = String(choice || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const opts = dropdownOptions(select);
@@ -2854,6 +3074,45 @@ CLOSED_FIELD_SUGGESTION_WAIT_S = 2.5
 CLOSED_FIELD_CLEAR_KEYS = 60  # Backspaces before typing: more than an address finder's text
 
 
+# A styled dropdown's box (the scan lists it for its hidden <select>, `styled`): choosing from it sets the select's
+# value and sends input and change, as the page's own script does when its list is clicked. The option is matched by
+# its text or value, exactly, then by the start of its text. null when the element is not such a box or no option
+# matches.
+JS_STYLED_SELECT = r"""((xpath, choice) => {
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return null; }
+    if (!el || el.nodeType !== 1 || el.tagName === 'SELECT') return null;
+    const select = el.previousElementSibling;
+    if (!select || select.tagName !== 'SELECT') return null;
+    const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const want = norm(choice), opts = Array.from(select.options);
+    const hit = opts.find(o => norm(o.text) === want || norm(o.value) === want)
+        || opts.find(o => want && norm(o.text).startsWith(want));
+    if (!hit || hit.disabled) return null;
+    select.value = hit.value;
+    hit.selected = true;
+    select.dispatchEvent(new Event('input', { bubbles: true }));
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    return hit.text.replace(/\s+/g, ' ').trim();
+})"""
+
+
+async def _choose_styled_option(page: Any, action: Any) -> ActOutcome | None:
+    """A dropdown choice on a styled dropdown's box: set its hidden select (`JS_STYLED_SELECT`). None otherwise."""
+    if str(getattr(action, "method", "") or "") != "selectOptionFromDropdown":
+        return None
+    selector = str(getattr(action, "selector", "") or "")
+    arguments = list(getattr(action, "arguments", None) or [])
+    if not selector.removeprefix("xpath=").startswith("/") or not arguments:
+        return None
+    script = f"{JS_STYLED_SELECT}({json.dumps(_xpath(selector))}, {json.dumps(str(arguments[0]))})"
+    chosen = await safe_evaluate(page, script, default=None)
+    if not chosen:
+        return None
+    return ActOutcome(True, f"chose '{chosen}' in a styled dropdown (its hidden select set, change sent)", selector)
+
+
 async def _type_into_closed_field(page: Any, action: Any, variables: dict[str, Any]) -> ActOutcome | None:
     """A typing step on a web component whose input is in a closed shadow root (an address finder): fill cannot
     reach it, so click it, empty it, type the text key by key and take its first suggestion with ArrowDown and Enter.
@@ -2887,6 +3146,42 @@ async def _type_into_closed_field(page: Any, action: Any, variables: dict[str, A
     return ActOutcome(True, "typed on the keyboard into a closed address finder and picked its first suggestion", selector)
 
 
+# A step that asks to add to the cart, and a control that only saves the product for later.
+ADD_TO_CART_STEP = re.compile(r"\badd(?:ing)?\s+(?:it\s+|this\s+|the\s+item\s+)?to\s+(?:the\s+|my\s+|your\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)\b", re.IGNORECASE)
+SAVE_FOR_LATER = re.compile(r"wish\s*-?list|favou?rite|\bsave\s+(?:for\s+later|to\s+(?:my\s+)?list|item)\b|\bheart\b|\bsaved\s+items\b",
+                            re.IGNORECASE)  # fmt: skip
+
+
+def refuse_saved_for_later(instruction: str, action: Any) -> None:
+    """observe() answered an add-to-cart step with a wishlist / favourite / save control (the 'Add to wishlist' heart
+    beside the size links, when no add button was listed): refused, before it opens a sign-in drawer."""
+    description = str(getattr(action, "description", "") or "")
+    if ADD_TO_CART_STEP.search(instruction) and SAVE_FOR_LATER.search(description):
+        raise SelfExplainedRefusal(
+            f"the element found for that ('{description[:60]}') saves the product to a wishlist; it does not add it to "
+            "the cart. Choose the product's options (size, colour) first, then scroll to the add-to-cart button"
+        )
+
+
+async def _resolve(
+    stagehand: Any, page: Any, instruction: str, guarded: str, action: Any, options: dict[str, Any],
+    labels: Sequence[str], retail: bool,
+) -> Any:
+    """The element to act on: `action`, else observe()'s first match for the guarded instruction (on a retail order,
+    never a wishlist control for an add-to-cart step), moved to the button or field it sits beside. None when
+    observe() finds nothing."""
+    if action is None:
+        found = await with_frame_retry(lambda: stagehand.observe(guarded, **options), "observe")
+        if not found.data:
+            log.debug("Nothing to act on for %r", instruction)
+            return None
+        action = found.data[0]
+        if retail:
+            refuse_saved_for_later(instruction, action)
+    action = await retarget_click(page, action, labels)
+    return await retarget_typing(page, action)
+
+
 async def cdp_act(
     stagehand: Any,
     page: Any,
@@ -2898,6 +3193,7 @@ async def cdp_act(
     timeout_ms: int = 90_000,
     settle_after: bool = True,
     labels: Sequence[str] = (),
+    retail: bool = False,
 ) -> ActOutcome:
     """One atomic, safety-checked action.
 
@@ -2920,14 +3216,9 @@ async def cdp_act(
     guarded = instruction.rstrip() + NEGATIVE_CONSTRAINT
 
     # 2. Resolve the element.
+    action = await _resolve(stagehand, page, instruction, guarded, action, options, labels, retail)
     if action is None:
-        found = await with_frame_retry(lambda: stagehand.observe(guarded, **options), "observe")
-        if not found.data:
-            log.debug("Nothing to act on for %r", instruction)
-            return ActOutcome(False, "no matching element found")
-        action = found.data[0]
-    action = await retarget_click(page, action, labels)
-    action = await retarget_typing(page, action)
+        return ActOutcome(False, "no matching element found")
 
     # 3. Check the element, then act, retrying once after a detached frame without ever clicking twice.
     await brake_check(page, action, None, never_click)
@@ -2937,7 +3228,8 @@ async def cdp_act(
     clicking = str(getattr(action, "method", "") or "") in CLICK_METHODS
     before_choice = await choice_state(page, choice_selector) if clicking else None
     before = await _page_state(page)
-    if (typed := await _type_into_closed_field(page, action, variables or {})) is not None:
+    if (typed := (await _type_into_closed_field(page, action, variables or {}))
+                 or (await _choose_styled_option(page, action))) is not None:
         return typed
     try:
         result = await stagehand.act(action, **options)
@@ -3032,6 +3324,16 @@ SHADOW_XPATH = r"""(x => {
                                  catch (e) { return null; } };
     // Only the scan's own form is a hop path: absolute, every step tag[n]. Anything else ('//*[@id="x"]//a[1]',
     // a descendant search from observe()) is an ordinary xpath.
+    // A deep xpath through a same-origin frame (the scan's form, as act() reads it): the frame element's path, then
+    // the element's path in the frame's own document.
+    const hop = x.match(/^((?:\/[\w-]+\[\d+\])*?\/i?frame\[\d+\])(\/html\[\d+\](?:\/[\w-]+\[\d+\])*)$/i);
+    if (hop) {
+        const frame = first(hop[1], document);
+        let inner = null;
+        try { inner = frame && frame.contentDocument; } catch (e) { inner = null; }
+        if (!inner) return null;
+        try { return inner.evaluate(hop[2], inner, null, 9, null).singleNodeValue; } catch (e) { return null; }
+    }
     if (!/^\/[\w-]+\[\d+\](?:\/\/?[\w-]+\[\d+\])*$/.test(x) || x.indexOf('//') < 0) return first(x, document);
     const segs = x.split('//');
     let node = first(segs[0], document);
