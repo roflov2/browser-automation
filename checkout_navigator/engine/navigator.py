@@ -885,6 +885,44 @@ def refuse_needless_deselect(instruction: str, target: Any, observed: Observatio
         raise SelfExplainedRefusal(NOT_SELECTED_REFUSAL.format(name=scanned_name(choices[0])[:60]))
 
 
+# A marketing opt-in: a tick box whose label offers news, offers, marketing, promotions, a subscription, or SMS / text
+# updates ('Text me with news and offers', 'Email me with news and offers', 'Keep me up to date on promotions').
+MARKETING_OPT_IN = re.compile(
+    r"\bnews\b|\bnewsletters?\b|\boffers?\b|\bmarketing\b|\bpromotion(?:s|al)?\b|\bpromos?\b|\bsubscri(?:be|ption)\b"
+    r"|\bsms\b|\btext\s+(?:me|message|updates?)|\b(?:sms|text)\s+(?:me\s+)?(?:updates?|alerts?)\b|\bspecials?\s+and\b",
+    re.IGNORECASE,
+)
+# A tick box the order needs: agreeing to terms, privacy or conditions is never an opt-in to leave alone.
+ORDER_CONSENT = re.compile(r"\bterms\b|\bconditions\b|\bprivacy\b|\bagree\b|\bage\b|\b18\b", re.IGNORECASE)
+TICK_VERB = re.compile(
+    r"^\W*(?:click|press|tap|check|tick|uncheck|untick|select|deselect|toggle|enable|disable|turn\s+(?:on|off))\b",
+    re.IGNORECASE,
+)
+OPT_IN_REFUSAL = (
+    "'{name}' is a marketing opt-in: leave marketing opt-ins as they are (ticked or not) and go on with the checkout"
+)
+
+
+def _opt_in(control: dict[str, Any]) -> bool:
+    if not (str(control.get("type") or "") == "checkbox" or control.get("role") == "checkbox"):
+        return False
+    words = f"{scanned_name(control)} {control.get('label') or ''} {control.get('text') or ''}"
+    return bool(MARKETING_OPT_IN.search(words)) and not ORDER_CONSENT.search(words) and not control.get("required")
+
+
+def refuse_marketing_opt_in(instruction: str, target: Any, observed: Observation | None, archetype: Any) -> None:
+    """On a retail order, a click, tick or untick on a marketing opt-in tick box is refused."""
+    if archetype not in RETAIL_ARCHETYPES or not TICK_VERB.search(instruction):
+        return
+    boxes = [c for c in target_controls(instruction, target, observed) if _opt_in(c)]
+    if boxes:
+        raise SelfExplainedRefusal(OPT_IN_REFUSAL.format(name=" ".join(scanned_name(boxes[0]).split())[:60]))
+    description = str(getattr(target, "description", "") or "") if target is not None else ""
+    if " checkbox" in description and MARKETING_OPT_IN.search(description) and not ORDER_CONSENT.search(description):
+        own = OWN_NAME.match(description)
+        raise SelfExplainedRefusal(OPT_IN_REFUSAL.format(name=(own.group("name") if own else description)[:60]))
+
+
 # A field for business details: the test data has none, so a literal typed there is made up.
 BUSINESS_FIELD = re.compile(
     r"\bA[BC]N\b|\bbusiness\b|\bcompany\s+name\b|\bentity\s+name\b|\blicen[cs]e\b|\btax\b|\bTFN\b|\bGST\b",
@@ -1214,6 +1252,7 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
         raise SelfExplainedRefusal(street)
     refuse_optional_field(instruction, target, observed, archetype)
     refuse_needless_deselect(instruction, target, observed, archetype)
+    refuse_marketing_opt_in(instruction, target, observed, archetype)
     refuse_business_detail(instruction, target, archetype)
     refuse_leaving_checkout(instruction, target, observed, archetype)
     refuse_typing_into_heading(instruction, target, archetype)
