@@ -282,6 +282,12 @@ def _closes_something(instruction: str, target: Any) -> bool:
     return bool(CLOSES.search(instruction) or CLOSES.search(description))
 
 
+def flagged_xpaths(observed: Observation) -> set[str]:
+    """The xpaths of the observed elements the clickable check flagged (covered by a popup, off-screen, hidden)."""
+    return {str(getattr(observed.actions[i], "selector", "") or "").removeprefix("xpath=")
+            for i in observed.blocked if i < len(observed.actions)}  # fmt: skip
+
+
 def cart_panel_checkout(observed: Observation | None) -> str | None:
     """The label of a clickable 'Checkout' / 'View cart' / 'Review cart' / 'View bag' / 'Go to cart' button in an open
     panel: a scanned control inside a dialog or inside the popup the scan found by its geometry (a cart drawer with no
@@ -291,8 +297,7 @@ def cart_panel_checkout(observed: Observation | None) -> str | None:
         return None
     # A panel button the clickable check flagged (a sign-up popup's backdrop over the cart panel's 'Go to cart') is
     # not one to use: closing that popup was refused for it, and clicking it was refused as covered, a deadlock.
-    covered = {str(getattr(observed.actions[i], "selector", "") or "").removeprefix("xpath=")
-               for i in observed.blocked if i < len(observed.actions)}  # fmt: skip
+    covered = flagged_xpaths(observed)
     for control in observed.controls:
         if not isinstance(control, dict) or control.get("disabled") or str(control.get("xpath") or "") in covered:
             continue
@@ -337,7 +342,9 @@ DISMISSES = re.compile(r"\b(?:close|dismiss|escape|esc|not\s+now|no\s+thanks|may
 def refuse_closing_step_dialog(instruction: str, target: Any, observed: Observation | None) -> None:
     """An open dialog that lists a guest, checkout or continue action is the next step: closing or declining it is
     refused, naming that action (a checkout's 'Continue as guest' dialog was closed three times, then opened again).
-    A popup with no such action (a newsletter, cookies) may still be closed."""
+    A popup with no such action (a newsletter, cookies) may still be closed, and so may one that covers that action:
+    a gift popup over a cart drawer's 'CHECKOUT' had its close refused for that 'CHECKOUT', which was itself refused as
+    covered, for 25 steps."""
     if observed is None:
         return
     labels = QUOTED_LABEL.findall(instruction)
@@ -346,9 +353,11 @@ def refuse_closing_step_dialog(instruction: str, target: Any, observed: Observat
     named = labels[0] if labels else (own.group("name") if own else instruction)
     if not DISMISSES.search(named) or STEP_ACTION.search(named):
         return
+    covered = flagged_xpaths(observed)
     steps = [
         " ".join(scanned_name(c).split()) for c in observed.controls
         if isinstance(c, dict) and in_open_dialog(c) and not c.get("disabled") and STEP_ACTION.search(scanned_name(c))
+        and str(c.get("xpath") or "") not in covered
     ]  # fmt: skip
     if not steps:
         return
