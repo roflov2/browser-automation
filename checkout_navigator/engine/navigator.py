@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 from stagehand import Action
 
 from checkout_navigator.engine.archetype import (
+    ADD_TO_CART,
     EntryClassification,
     SiteArchetype,
     classify_landing,
@@ -364,6 +365,99 @@ def refuse_closing_step_dialog(instruction: str, target: Any, observed: Observat
         return
     guest = [s for s in steps if "guest" in s.lower()]
     raise SelfExplainedRefusal(f"this dialog is the next step: click '{(guest or steps)[0]}' instead of closing it")
+
+
+# A product's own option controls in a panel: a pick-one choice, a dropdown, or a field named size / colour.
+PANEL_OPTION = re.compile(r"\bsize\b|\bcolou?r\b|\bfit\b|\blength\b|\bvariant\b|\bstyle\b", re.IGNORECASE)
+QUICK_VIEW_REFUSAL = (
+    "this panel is the product: choose a size (or other option) in it, then click its '{add}' button. Closing it "
+    "and opening another product's panel only goes round in circles"
+)
+
+
+def quick_view_panel(observed: Observation | None) -> str:
+    """The add-to-cart label of an open dialog or popup that is a product's quick view: it holds an uncovered
+    add-to-cart control together with option controls (size, colour), at least one of them available. '' if none."""
+    if observed is None:
+        return ""
+    covered = flagged_xpaths(observed)
+    panel = [c for c in observed.controls if isinstance(c, dict) and in_open_dialog(c)]
+    adds = [scanned_name(c) for c in panel if ADD_TO_CART.search(scanned_name(c))
+            and str(c.get("xpath") or "") not in covered]  # fmt: skip
+    options = [c for c in panel if c.get("choice") or c.get("tag") == "select"
+               or PANEL_OPTION.search(f"{c.get('group') or ''} {c.get('label') or ''}")]  # fmt: skip
+    if not adds or not options or all(c.get("disabled") or c.get("unavailable") for c in options):
+        return ""
+    return " ".join(adds[0].split())[:40]
+
+
+def _closing_label(instruction: str, target: Any) -> str:
+    """What a step that closes or declines something names: its first quoted label, the target's own name, or the
+    instruction. '' when the step closes nothing (or moves on: 'Continue')."""
+    labels = QUOTED_LABEL.findall(instruction)
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    own = OWN_NAME.match(target_text)
+    named = labels[0] if labels else (own.group("name") if own else instruction)
+    return named if DISMISSES.search(named) and not STEP_ACTION.search(named) else ""
+
+
+def refuse_closing_quick_view(instruction: str, target: Any, observed: Observation | None, archetype: Any) -> None:
+    """On a retail order with nothing added yet, closing a product's quick view ('Select options': sizes, 'Add to
+    Bag', 'View Details') is refused, naming its add button: two listings' 'Choose' drawers were closed as covering
+    popups and another product's opened, 14 times each."""
+    if archetype not in RETAIL_ARCHETYPES or observed is None or added_to_cart(observed.dom):
+        return
+    if not _closing_label(instruction, target) or not (add := quick_view_panel(observed)):
+        return
+    raise SelfExplainedRefusal(QUICK_VIEW_REFUSAL.format(add=add))
+
+
+OPENED_DIALOG = "opened a dialog"
+CLOSED_DIALOG = "closed a dialog"
+REOPEN_REFUSAL = (
+    "that product's options panel was opened before and closed with no option chosen: don't open it again. Choose "
+    "a size in a product's panel and add it, or open a different product"
+)
+
+
+@dataclass
+class QuickViews:
+    """Panels a click opened and a later step closed with no option chosen in between, by what opened them
+    (`click_key`): a listing's quick view opened again and again, the same product seven times."""
+
+    opener: str = ""  # what opened the panel that is open now
+    chose: bool = False  # an option was chosen in it
+    closed: set[str] = field(default_factory=set)
+
+    def refused(self, decision: NextAction | None) -> bool:
+        return bool(key := click_key(decision)) and key in self.closed
+
+    def record(self, decision: NextAction | None, history_line: str, observed: Observation | None) -> None:
+        if "-> ok" not in history_line:
+            return
+        if OPENED_DIALOG in history_line and (key := click_key(decision)):
+            self.opener, self.chose = key, False
+        elif CLOSED_DIALOG in history_line:
+            if self.opener and not self.chose:
+                self.closed.add(self.opener)
+            self.opener = ""
+        elif self.opener and _chooses_option(decision, observed):
+            self.chose = True
+
+
+def _chooses_option(decision: NextAction | None, observed: Observation | None) -> bool:
+    """The step chose an option: a dropdown choice, a target listed as an option / radio, or a click whose label is
+    a choice control's option in the scan."""
+    if decision is None or not decision.instruction:
+        return False
+    if SELECT_VERB.search(decision.instruction):
+        return True
+    description = str(getattr(decision.target, "description", "") or "") if decision.target is not None else ""
+    if re.search(r"' option '|\bradio\b|\bselected\b", description):
+        return True
+    labels = {" ".join(label.lower().split()) for label in QUOTED_LABEL.findall(decision.instruction)}
+    return any(c.get("choice") and " ".join(str(c.get("option") or "").lower().split()) in labels
+               for c in (observed.controls if observed is not None else []) if isinstance(c, dict))  # fmt: skip
 
 
 # The model's reason saying the payment step is on screen ('The payment step is showing on this page', 'reaching the
@@ -925,6 +1019,7 @@ async def do_step(
     refuse_closing_cart_panel(instruction, decision.target, observed)
     refuse_closing_step_dialog(instruction, decision.target, observed)
     refuse_closing_location_panel(instruction, decision.target, observed, context)
+    refuse_closing_quick_view(instruction, decision.target, observed, context.get("archetype"))
     refuse_newsletter(instruction, decision.target, observed)
     refuse_account_creation(instruction, decision.target)
     refuse_express_wallet(instruction, decision.target)
@@ -1259,6 +1354,11 @@ async def _act(
         log.info("  Refused: %s", message)
         history.append(f"step {step}: {decision.instruction} refused: {message}")
         return None
+    quick: QuickViews = context.setdefault("quick_views", QuickViews())
+    if context.get("archetype") in RETAIL_ARCHETYPES and quick.refused(decision):
+        log.info("  Refused: %s", REOPEN_REFUSAL)
+        history.append(f"step {step}: {decision.instruction} refused: {REOPEN_REFUSAL}")
+        return None
     context["last_step"] = history[-1] if history else ""
     try:
         done = await do_step(stagehand, page, decision, context, elements)
@@ -1293,6 +1393,7 @@ async def _act(
         note = f"{note}; {'; '.join(extra)}"
     history.append(f"step {step}: {decision.instruction} -> {note}")
     repeats.record(url_before, decision, history[-1])
+    quick.record(decision, history[-1], elements)
     return None
 
 
