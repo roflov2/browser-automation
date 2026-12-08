@@ -1586,7 +1586,14 @@ JS_SCAN = (
             // its xpath (main document only: a frame's xpath cannot be acted on from the page), the page chrome it
             // sits in, and its position.
             if (doc === document) control.xpath = inShadow(el) ? hopXpath(el) : popupXpath(proxy || el);
-            else control.in_frame = true;  // read from a same-origin frame: listed by observe(), not the scan
+            else {
+                // Read from a same-origin frame: its xpath is the frame element's, then the element's in the frame
+                // ('/html[1]/body[1]/iframe[1]/html[1]/body[1]/input[1]'), the deep-xpath form act() resolves by
+                // hopping into the frame, and SHADOW_XPATH too.
+                control.in_frame = true;
+                const host = doc.defaultView && doc.defaultView.frameElement;
+                if (host && host.ownerDocument === document && !inShadow(el)) control.xpath = popupXpath(host) + popupXpath(proxy || el);
+            }
             if (tag === 'a') control.href = (el.getAttribute('href') || '').slice(0, 200);
             if (proxy) control.text = text;  // the card's words: the input itself has none
             const chrome = inOpenPanel(el) ? ''
@@ -1673,6 +1680,17 @@ JS_SCAN = (
     const NOT_MESSAGE = 'script, style, noscript, option, select, label, button, a';
     for (const doc of docs) {
         for (const n of doc.querySelectorAll(MESSAGE_BOX)) {
+            if (pageErrors.length >= 12) break;
+            if (n.matches(FIELDS) || n.querySelector(FIELDS) || n.closest(NOT_MESSAGE) || !vis(n)) continue;
+            const t = errorText(n);
+            if (t && PAGE_ERROR.test(t)) addPageError(t);
+        }
+    }
+    // A same-origin frame's own validation text, in the boxes its form code uses besides alerts: a polite live region,
+    // an 'invalid' / 'validation' / 'warning' class (a checkout frame's 'Next' did nothing with no alert outside).
+    const FRAME_MESSAGE = '[aria-live], [class*="invalid" i], [class*="validation" i], [class*="warning" i], [class*="feedback" i]';
+    for (const doc of docs.slice(1)) {
+        for (const n of doc.querySelectorAll(FRAME_MESSAGE)) {
             if (pageErrors.length >= 12) break;
             if (n.matches(FIELDS) || n.querySelector(FIELDS) || n.closest(NOT_MESSAGE) || !vis(n)) continue;
             const t = errorText(n);
@@ -1949,6 +1967,12 @@ async def _frame_popup_close(stagehand: Any, options: dict[str, Any]) -> list[An
     return list(result.data or [])[:2]
 
 
+def _frame_listed(action: Any, dom: dict[str, Any]) -> bool:
+    """The action is a same-origin frame's control the scan gave a deep xpath (so the scan's list can act on it)."""
+    xpath = str(getattr(action, "selector", "") or "").removeprefix("xpath=")
+    return any(c.get("in_frame") and c.get("xpath") == xpath for c in dom.get("controls") or [] if isinstance(c, dict))
+
+
 async def _scan_actions(
     stagehand: Any, page: Any, dom: dict[str, Any], options: dict[str, Any], frame_page: bool = False
 ) -> tuple[dict[str, Any], list[Any]]:
@@ -1961,7 +1985,7 @@ async def _scan_actions(
         log.info("  a large frame the scan cannot read fills the page (%d other elements); asking observe()",
                  len(actions))  # fmt: skip
         actions = []
-    if actions and (frame_page or frame_holds_page(dom)):
+    if actions and (frame_page or frame_holds_page(dom)) and not any(_frame_listed(a, dom) for a in actions):
         log.info("  a frame holds the page's own controls and the page beside it has few of its own; asking observe()")
         actions = []
     if actions and dom.get("frame_popup"):
@@ -3066,6 +3090,16 @@ SHADOW_XPATH = r"""(x => {
                                  catch (e) { return null; } };
     // Only the scan's own form is a hop path: absolute, every step tag[n]. Anything else ('//*[@id="x"]//a[1]',
     // a descendant search from observe()) is an ordinary xpath.
+    // A deep xpath through a same-origin frame (the scan's form, as act() reads it): the frame element's path, then
+    // the element's path in the frame's own document.
+    const hop = x.match(/^((?:\/[\w-]+\[\d+\])*?\/i?frame\[\d+\])(\/html\[\d+\](?:\/[\w-]+\[\d+\])*)$/i);
+    if (hop) {
+        const frame = first(hop[1], document);
+        let inner = null;
+        try { inner = frame && frame.contentDocument; } catch (e) { inner = null; }
+        if (!inner) return null;
+        try { return inner.evaluate(hop[2], inner, null, 9, null).singleNodeValue; } catch (e) { return null; }
+    }
     if (!/^\/[\w-]+\[\d+\](?:\/\/?[\w-]+\[\d+\])*$/.test(x) || x.indexOf('//') < 0) return first(x, document);
     const segs = x.split('//');
     let node = first(segs[0], document);
