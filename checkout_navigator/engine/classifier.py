@@ -129,12 +129,20 @@ class CheckoutSignals:
         )
 
 
-# Fresh read of every frame's src/name/title (they are readable from the parent across origins) and of any frame
-# nested inside a same-origin frame.
+# Fresh read of every shown frame's src/name/title (they are readable from the parent across origins) and of any
+# frame nested inside a same-origin frame. Not a hidden one: a checkout's login step kept the payment step's Adyen card
+# frames loaded inside a display:none block, and their titles ('Iframe for card number') ended two runs as DONE.
 JS_FRAMES = r"""(() => {
     const out = [];
+    const shown = f => {
+        const r = f.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return false;
+        const st = f.ownerDocument.defaultView.getComputedStyle(f);
+        return st.visibility !== 'hidden' && st.display !== 'none';
+    };
     const walk = (doc, depth) => {
         for (const f of doc.querySelectorAll('iframe, frame')) {
+            if (!shown(f)) continue;
             out.push([f.src || f.getAttribute('src') || '', f.name || '', f.title || ''].join(' '));
             if (depth < 3) { try { if (f.contentDocument) walk(f.contentDocument, depth + 1); } catch (e) {} }
         }
@@ -232,15 +240,22 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
     return CheckoutSignals(tuple(sorted(processors)), tuple(sorted(inputs)), tuple(sorted(actions)))
 
 
-async def is_at_checkout(page: Any, observed_elements: Observation) -> bool:
-    """True once the page is the terminal payment wall."""
+async def page_frames(page: Any, dom: dict[str, Any]) -> list[str]:
+    """The src/name/title of each frame shown on the page (JS_FRAMES, and the scan's own list without the frames it
+    found hidden)."""
     frames = await safe_evaluate(page, JS_FRAMES, default=[])
     if not isinstance(frames, list):
         frames = []
-    frames = [str(f) for f in frames] + [
+    return [str(f) for f in frames] + [
         " ".join(str(f.get(k, "")) for k in ("src", "name", "title"))
-        for f in observed_elements.dom.get("iframes") or []
+        for f in dom.get("iframes") or []
+        if isinstance(f, dict) and f.get("visible", True)
     ]
+
+
+async def is_at_checkout(page: Any, observed_elements: Observation) -> bool:
+    """True once the page is the terminal payment wall."""
+    frames = await page_frames(page, observed_elements.dom)
     signals = checkout_signals(frames, observed_elements, observed_elements.url)
     if signals.at_checkout:
         log.info("  Checkout reached: %s", signals.summary())
