@@ -143,3 +143,34 @@ def test_an_enabled_pay_button_still_counts() -> None:
     controls = [{"tag": "input", "type": "text", "label": "Card number"}, {"tag": "button", "text": "Confirm & pay"}]
     signals = checkout_signals([], Observation(dom={"controls": controls}))
     assert signals.at_checkout and signals.action_signals == ("confirm & pay",)
+
+
+# A checkout's contact step (Bunnings, twice): 'Express checkout' Apple Pay and PayPal buttons, then 'Sign in or sign up'
+# and 'Continue as guest', with the closed '3. Payment' heading below and a PayPal frame for the express button. The
+# wallet buttons under that heading read as a payment chooser and ended both runs as DONE before any detail was given.
+CONTACT_GATE = {
+    "headings": ["2. Contact details", "Express checkout", "3. Payment", "Order summary"],
+    "controls": [
+        {"tag": "button", "text": "Apple Pay", "xpath": "/html[1]/body[1]/button[1]"},
+        {"tag": "button", "text": "PayPal", "xpath": "/html[1]/body[1]/button[2]"},
+        {"tag": "button", "text": "Sign in or sign up", "xpath": "/html[1]/body[1]/button[3]"},
+        {"tag": "button", "text": "Sign in with OnePass", "xpath": "/html[1]/body[1]/button[4]"},
+        {"tag": "button", "text": "Continue as guest", "xpath": "/html[1]/body[1]/button[5]"},
+        {"tag": "a", "text": "Pay in 4 with Afterpay", "xpath": "/html[1]/body[1]/a[1]"},
+    ],
+}
+
+
+def test_a_contact_step_offering_guest_checkout_is_not_the_payment_wall() -> None:
+    frames = ["https://www.paypal.com/smart/buttons paypal"]
+    signals = checkout_signals(frames, Observation(actions=dom_actions(CONTACT_GATE), dom=CONTACT_GATE))
+    assert not signals.at_checkout
+
+
+def test_card_fields_beside_a_guest_link_still_are() -> None:
+    """A one-page checkout can keep its 'Continue as guest' link above the card form: card fields still count."""
+    controls = [*CONTACT_GATE["controls"],
+                {"tag": "input", "type": "text", "label": "Card number"},
+                {"tag": "input", "type": "text", "label": "Expiry date (MM/YY)"},
+                {"tag": "input", "type": "text", "label": "Security code (CVV)"}]  # fmt: skip
+    assert checkout_signals([], Observation(dom={**CONTACT_GATE, "controls": controls})).at_checkout

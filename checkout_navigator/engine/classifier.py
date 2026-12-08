@@ -160,6 +160,20 @@ def _is_payment_button(control: dict[str, Any]) -> bool:
 # "'Pay Now' radio".
 CHOICE_HEAD = re.compile(r"'\s+(?:option|radio|checkbox)\b")
 
+# A guest-checkout choice ('Continue as guest', 'Checkout as guest', 'Guest checkout'): the step before the payment one.
+GUEST_CHECKOUT = re.compile(
+    r"^\W*(?:(?:continue|check\s?out|proceed|shop|buy)\s+as\s+(?:a\s+)?guest|guest\s+check\s?out)\b", re.IGNORECASE
+)
+
+
+def _offers_guest_checkout(dom: dict[str, Any]) -> bool:
+    """The page still asks whether to go on as a guest: a usable 'Continue as guest' button or link."""
+    return any(
+        isinstance(c, dict) and not c.get("disabled") and not c.get("unavailable")
+        and any(GUEST_CHECKOUT.match(str(c.get(k) or "")) for k in ("text", "label"))
+        for c in dom.get("controls") or []
+    )  # fmt: skip
+
 
 def checkout_signals(frames: Sequence[str], observed: Observation, url: str = "") -> CheckoutSignals:
     """Pure function over the page's frames, DOM scan and observed elements."""
@@ -173,7 +187,10 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
         inputs |= _card_kinds(frame)
         if PAYMENT_INPUT_FRAME.search(frame):
             inputs.add("card_input")
-    options = payment_options(observed.dom)
+    # While the page still offers 'Continue as guest', its payment heading is a closed step below the contact one and
+    # the wallets beside it are express-checkout buttons: two Bunnings runs ended as DONE on 'Contact details' that
+    # way. Card fields, a card frame or a pay button still count.
+    options = set() if _offers_guest_checkout(observed.dom) else payment_options(observed.dom)
     if len(options) >= 2:
         inputs.add("payment_options")
     unfinished = any(
