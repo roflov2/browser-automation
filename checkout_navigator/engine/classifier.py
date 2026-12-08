@@ -31,7 +31,7 @@ from checkout_navigator.engine.cdp_guard import (
     safe_evaluate,
     with_frame_retry,
 )
-from checkout_navigator.engine.dom_elements import ADDED_BUTTON, added_to_cart, is_cart_way
+from checkout_navigator.engine.dom_elements import ADDED_BUTTON, added_to_cart, frame_holds_page, is_cart_way
 
 log = logging.getLogger(__name__)
 
@@ -1846,6 +1846,27 @@ def guest_path_denied(decision: NextActionModel, observed: Observation, history:
     return continued_as_guest(history)
 
 
+FRAME_UNSEEN = (
+    "the page's own controls are inside a frame that is still rendering; the list showed only the header and footer "
+    "around it, which is no evidence of a block: look again"
+)
+CHROME_NOTE = re.compile(r"in the header / navigation|in the footer")
+
+
+def frame_page_unseen(observed: Observation, context: dict[str, Any]) -> bool:
+    """A frame holds this page (now, or earlier on this URL: context['frame_pages']) and every listed element is a
+    header or footer control (by the scan's region for its xpath, or its own note)."""
+    held = frame_holds_page(observed.dom) or bare_url(observed.url) in (context.get("frame_pages") or set())
+    if not held:
+        return False
+    regions = {str(c.get("xpath")): str(c.get("region") or "") for c in observed.controls if isinstance(c, dict)}
+    for action in observed.actions:
+        xpath = str(getattr(action, "selector", "") or "").removeprefix("xpath=")
+        if regions.get(xpath) not in ("nav", "footer") and not CHROME_NOTE.search(str(getattr(action, "description", ""))):
+            return False
+    return True
+
+
 def _blocked_outcome(
     decision: NextActionModel, observed: Observation, context: dict[str, Any], history: Sequence[str] = ()
 ) -> NextAction | None:
@@ -1868,6 +1889,10 @@ def _blocked_outcome(
         if (guard := context.get("guard")) is not None:
             guard.note_violation("guest_path_denied")
         return NextAction(stuck=True, reason=f"{STILL_A_GUEST} ({decision.blocked_reason[:80]})")
+    if frame_page_unseen(observed, context):
+        log.info("  blocked_reason %r, but a frame holds this page and the list showed only its header and footer; "
+                 "stuck", decision.blocked_reason[:120])  # fmt: skip
+        return NextAction(stuck=True, reason=f"{FRAME_UNSEEN} ({decision.blocked_reason[:80]})")
     if is_real_block(decision.blocked_reason):
         return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
     if PURCHASE_NEXT.search(decision.blocked_reason) and (button := purchase_button_on_page(observed)) is not None:

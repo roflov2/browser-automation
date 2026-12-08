@@ -113,6 +113,7 @@ from checkout_navigator.engine.dom_elements import (
     CART_PATH,
     added_to_cart,
     checkout_fallback_href,
+    frame_holds_page,
     header_cart,
     in_open_dialog,
     is_cart_way,
@@ -2437,9 +2438,15 @@ async def _observe(
     # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
     page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
     instruction = observe_instruction(entry.archetype, page_scan)
+    frame_pages: set[str] = context.setdefault("frame_pages", set())
     elements = await cdp_observe(
-        stagehand, page, instruction=instruction, from_dom=bool(context.get("observe_from_dom")), timeout=timeout
-    )
+        stagehand, page, instruction=instruction, from_dom=bool(context.get("observe_from_dom")), timeout=timeout,
+        frame_page=bool(frame_pages) and bare_url(await _url(page)) in frame_pages,
+    )  # fmt: skip
+    if frame_holds_page(elements.dom):
+        # Sticky for this page: the frame's next step can render a few controls at a time (5 of a shipping form), and
+        # a list of the header and footer around it made the model declare the page blocked.
+        frame_pages.add(bare_url(elements.url))
     tracker: StageTracker = context["stages"]
     tracker.see(page_stage(elements.dom, elements.url), elements.url)
     if entry.archetype in RETAIL_ARCHETYPES:
