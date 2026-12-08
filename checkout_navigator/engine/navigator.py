@@ -1856,11 +1856,37 @@ def _record_step(
 NOT_AN_ITEM = re.compile(r"\b(?:code|coupon|voucher|promo|gift\s*card|discount)\b", re.IGNORECASE)
 LATE_RENDER_S = 2.0
 CHECKOUT_URL = re.compile(r"check-?out", re.IGNORECASE)
+# A checkout step named in the query string rather than the path ('/default.aspx?Z=C&action=delivery&rnd=<GUID>').
+CHECKOUT_QUERY = re.compile(
+    r"(?:^|&)(?:action|step|stage|page|view)=(?:delivery|checkout|shipping|payment|billing)\b", re.IGNORECASE
+)
+# Query parameters that change on every visit (cache busters, session ids, GUIDs): not part of a page's identity.
+VOLATILE_PARAM = re.compile(r"^(?:rnd|rand(?:om)?|r|nocache|cb|cachebust(?:er)?|_|ts|t|timestamp|sid|session(?:id)?|token)$",
+                            re.IGNORECASE)  # fmt: skip
+VOLATILE_VALUE = re.compile(r"^(?:[{(]?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}[})]?|[0-9a-f]{24,})$",
+                            re.IGNORECASE)  # fmt: skip
+
+
+def stable_url(url: str) -> str:
+    """`url` without its fragment and its volatile query parameters, so a cache-busting `rnd=<GUID>` cannot make a
+    page that was already visited look new."""
+    parts = urlparse(url or "")
+    kept = [p for p in parts.query.split("&") if p]
+    kept = [p for p in kept if not VOLATILE_PARAM.match(p.split("=", 1)[0])
+            and not VOLATILE_VALUE.match(p.split("=", 1)[-1] if "=" in p else "")]  # fmt: skip
+    return parts._replace(query="&".join(kept), fragment="").geturl()
 
 
 def on_checkout_page(dom: dict[str, Any], url: str) -> bool:
-    """A checkout page: its address says checkout, or it shows a checkout form (stages.has_checkout_form)."""
-    return bool(CHECKOUT_URL.search(urlparse(url).path)) or has_checkout_form(dom)
+    """A checkout page: its address says checkout (in the path, or a checkout step in the query string), it shows a
+    checkout progress indicator (Bag, Delivery, Address, Payment), or it shows a checkout form
+    (stages.has_checkout_form)."""
+    parts = urlparse(url)
+    return (
+        bool(CHECKOUT_URL.search(parts.path) or CHECKOUT_QUERY.search(parts.query))
+        or bool(dom.get("checkout_progress"))
+        or has_checkout_form(dom)
+    )
 
 
 async def _step_note(
@@ -2404,7 +2430,15 @@ async def _to_cart_after_add(
     url = await _url(page)
     adds = context.get("cart_adds")
     said = added_to_cart(dom) or ("the header's cart count went up" if isinstance(adds, CartAdds) and adds.url else "")
-    if not said or CART_PATH.search(urlparse(url).path) or on_checkout_page(dom, url):
+    if not said:
+        context.pop("cart_seen_after_add", None)  # the bag is empty again: a new add starts afresh
+        return False
+    if CART_PATH.search(urlparse(url).path) or on_checkout_page(dom, url):
+        # The cart (or a checkout step) was reached after the add: from here on the run is past the bag, and this
+        # move never pulls it back (a checkout step at an address with no 'checkout' in it was sent back 12 times).
+        context["cart_seen_after_add"] = True
+        return False
+    if context.get("cart_seen_after_add") or _undone_twice(history):
         return False
     ways = [c for c in dom.get("controls") or [] if isinstance(c, dict) and is_cart_way(c) and usable(c)]
     if ways and not cart_way_failed(history):
@@ -2413,7 +2447,7 @@ async def _to_cart_after_add(
     control = header_cart(dom) if not href or href == url else None
     if not (href and href != url) and control is None:
         return False
-    if not follow.allow("cart_after_add", url):
+    if not follow.allow("cart_after_add", stable_url(url)):
         return False
     if href and href != url:
         log.info("Step %d: the item is in the bag and no way to it worked; opening %s", step + 1, href)
@@ -2429,6 +2463,13 @@ async def _to_cart_after_add(
     await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
     history.append(f"step {step}: {TO_CART_AFTER_ADD.format(said=said[:60], href=href)}")
     return True
+
+
+def _undone_twice(history: list[str]) -> bool:
+    """This move already ran twice in the last four steps, each time after the model had moved on: opening the cart
+    again would undo the model's step a third time, so the next step is left to the model."""
+    marker = "shows no way to it: opened the cart page"
+    return sum(marker in line for line in history[-4:]) >= 2
 
 
 # A history line for a click on a way to the bag that did nothing, or was refused as off-screen or covered.
