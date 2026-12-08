@@ -652,7 +652,10 @@ SUBMIT_TEXT = re.compile(r"\b(?:search|find|continue|next|submit|go)\b", re.IGNO
 # Inputs that are not part of the form being filled in (site search, newsletter, codes), or must never be typed.
 NOT_FORM_FIELD = re.compile(
     r"search|newsletter|subscribe|promo|coupon|voucher|gift\s*card|discount|referral|card\s*number|cvv|cvc|expir"
-    r"|security\s*code|quantity|\bqty\b|\bchat\b|ask\s+(?:me|us)|question|feedback",
+    r"|security\s*code|quantity|\bqty\b|\bchat\b|ask\s+(?:me|us)|question|feedback"
+    # A collection panel's store finder ('Find stores near you', 'Enter a pickup location'): home delivery never
+    # needs it, and listed as an empty field it sent the run into store search.
+    r"|\bstores?\b|pick\s*-?\s*up\s+(?:location|point|store)|collection\s+point|click\s*(?:&|and)\s*collect",
     re.IGNORECASE,
 )
 # Disabled buttons that say nothing about a form: carousel and scroller arrows.
