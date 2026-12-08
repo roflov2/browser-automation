@@ -496,13 +496,77 @@ async def _clear_in_session(call: CDPCall, origins: list[str]) -> int:
     return cleared
 
 
-async def _clear_origins(cdp_url: str, origins: list[str]) -> int:
-    """`_clear_in_session` over a DevTools websocket of our own (Stagehand's page objects send no raw CDP)."""
+# The fields a cross-origin frame shows (a hosted checkout's card form), read in the frame's own process: each visible
+# field's label, placeholder, name and autocomplete, which classifier.checkout_signals reads as it reads frame titles.
+JS_FRAME_FIELDS = r"""(() => {
+    const clean = s => String(s || '').replace(/\s+/g, ' ').trim();
+    const vis = el => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    const fields = [];
+    for (const el of document.querySelectorAll('input, select, textarea')) {
+        if (fields.length >= 30) break;
+        if (/^(hidden|submit|button|image|checkbox|radio)$/i.test(el.type || '') || !vis(el)) continue;
+        const label = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
+        const words = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'),
+                       el.getAttribute('autocomplete'), label && label.innerText, el.closest('label') && el.closest('label').innerText];
+        const name = clean(words.filter(Boolean).join(' ')).slice(0, 80);
+        if (name) fields.push(name);
+    }
+    return { url: location.href, fields };
+})()"""
+MAX_FRAME_TARGETS = 8
+
+
+def _no_fragment(url: str) -> str:
+    return str(url or "").split("#", 1)[0]
+
+
+async def _frame_fields_in_session(
+    call: CDPCall, page_url: str, shown: Sequence[str] | None = None
+) -> list[dict[str, Any]]:
+    """The fields of each cross-origin frame of the page at `page_url`: its iframe targets (Chrome runs each in its
+    own process and lists it with the parentId of the page, or of the frame holding it), attached one at a time. With
+    `shown`, the page's own frames are only those whose address is in it (a frame hidden in the page still lays out
+    its fields, so they read as shown inside it); the frames inside them are all read."""
+    targets = (await call("Target.getTargets", {"filter": [{}]})).get("targetInfos") or []
+    page_ids = {t.get("targetId") for t in targets if t.get("type") == "page" and t.get("url") == page_url}
+    allowed = {_no_fragment(u) for u in shown} if shown is not None else None
+    owners = set(page_ids)
+    frames: list[dict[str, Any]] = []
+    for _ in range(4):  # frames in frames: each round takes the next level down
+        found = [t for t in targets if t.get("type") == "iframe" and t.get("parentId") in owners
+                 and t.get("targetId") not in owners
+                 and (allowed is None or t.get("parentId") not in page_ids
+                      or _no_fragment(str(t.get("url") or "")) in allowed)]  # fmt: skip
+        owners |= {t.get("targetId") for t in found}
+        frames += found
+    results = []
+    for frame in frames[:MAX_FRAME_TARGETS]:
+        try:
+            session = (await call("Target.attachToTarget", {"targetId": frame["targetId"], "flatten": True}))["sessionId"]
+        except RuntimeError as error:
+            log.debug("  Could not attach to frame %s: %s", str(frame.get("url"))[:80], error)
+            continue
+        try:
+            reply = await call("Runtime.evaluate", {"expression": JS_FRAME_FIELDS, "returnByValue": True}, session)
+            value = (reply.get("result") or {}).get("value")
+            if isinstance(value, dict):
+                results.append(value)
+        except RuntimeError as error:
+            log.debug("  Could not read frame %s: %s", str(frame.get("url"))[:80], error)
+        finally:
+            with contextlib.suppress(Exception):
+                await call("Target.detachFromTarget", {"sessionId": session})
+    return results
+
+
+async def _over_cdp(cdp_url: str, work: Callable[[CDPCall], Awaitable[T]]) -> T:
+    """`work` over a DevTools websocket of our own (Stagehand's page objects send no raw CDP)."""
     import websockets  # noqa: PLC0415 - Stagehand's own dependency, only needed here
 
     ws_url = await asyncio.to_thread(_websocket_url, cdp_url)
     async with websockets.connect(ws_url, max_size=None, proxy=None) as socket_:
-        ids = iter(range(1, 1_000))
+        ids = iter(range(1, 10_000))
 
         async def call(method: str, params: dict[str, Any], session: str | None = None) -> dict[str, Any]:
             message: dict[str, Any] = {"id": next(ids), "method": method, "params": params}
@@ -516,7 +580,28 @@ async def _clear_origins(cdp_url: str, origins: list[str]) -> int:
                         raise RuntimeError(f"{method}: {reply['error'].get('message')}")
                     return dict(reply.get("result") or {})
 
-        return await _clear_in_session(call, origins)
+        return await work(call)
+
+
+async def cross_origin_frame_fields(stagehand: Any, page_url: str, shown: Sequence[str] | None = None) -> list[str]:
+    """The fields shown in the page's cross-origin frames (with `shown`, only frames at those addresses and the frames
+    inside them), one string per frame ('<url> | Card number | MM / YY'), for checkout_signals. [] when the browser
+    has no DevTools endpoint or the frames cannot be read."""
+    cdp_url = getattr(getattr(stagehand, "browser", None), "cdp_url", None)
+    if not cdp_url or not page_url:
+        return []
+    try:
+        found = await _over_cdp(str(cdp_url), lambda call: _frame_fields_in_session(call, page_url, shown))
+    except Exception as error:  # noqa: BLE001 - best effort: the page's own signals still stand
+        log.debug("  Cross-origin frames not read: %s", str(error)[:160])
+        return []
+    return [" | ".join([str(f.get("url") or ""), *(str(x) for x in f.get("fields") or [])])
+            for f in found if f.get("fields")]  # fmt: skip
+
+
+async def _clear_origins(cdp_url: str, origins: list[str]) -> int:
+    """`_clear_in_session` over a DevTools websocket of our own (Stagehand's page objects send no raw CDP)."""
+    return await _over_cdp(cdp_url, lambda call: _clear_in_session(call, origins))
 
 
 async def clear_site_data(stagehand: Any, url: str) -> None:
@@ -1318,10 +1403,10 @@ JS_SCAN = (
                   headings: [], text_len: 0, a11y_hidden_count: 0 };
     const docs = [document];
     for (const f of document.querySelectorAll('iframe, frame')) {
-        out.iframes.push({ src: f.src || f.getAttribute('src') || '', name: f.name || '', title: f.title || '',
-                           visible: vis(f) });
         let readable = false;
         try { if (f.contentDocument && f.contentDocument.body) { docs.push(f.contentDocument); readable = true; } } catch (e) {}
+        out.iframes.push({ src: f.src || f.getAttribute('src') || '', name: f.name || '', title: f.title || '',
+                           visible: vis(f), readable });
         // A large frame the scan cannot read (another site's hosted checkout form filling the page): its controls
         // are not in the scan, so cdp_observe asks observe(), which reads frames, when the scan has little else.
         const fr = f.getBoundingClientRect();
