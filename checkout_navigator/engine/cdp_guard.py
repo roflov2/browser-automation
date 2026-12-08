@@ -1547,8 +1547,14 @@ JS_SCAN = (
         // An open dialog's controls before the rest of the screen: Showpo's bag drawer comes last in the page, and
         // the product page's own on-screen controls had taken all 120 places before its 'Checkout'.
         const panel = seen.filter(([el, doc]) => doc === document && inOpenPanel(el));
-        const panelSet = new Set(panel);
-        const first = [...panel, ...seen.filter(pair => !panelSet.has(pair) && onScreen(pair))].slice(0, 120);
+        // The header's cart / bag control too, on screen or not: after an add it is the way to the bag, and a header
+        // that slid away on scroll left it out of the list.
+        const CART_WORD = /\b(?:cart|bag|basket|trolley)\b/i;
+        const headerCart = seen.filter(([el, doc]) => doc === document && el.closest(CHROME_SEL)
+            && CART_WORD.test(`${el.getAttribute('aria-label') || ''} ${el.innerText || ''}`)).slice(0, 3);
+        const panelSet = new Set([...panel, ...headerCart]);
+        const first = [...panel, ...headerCart.filter(pair => !panel.includes(pair)),
+                       ...seen.filter(pair => !panelSet.has(pair) && onScreen(pair))].slice(0, 120);
         const firstSet = new Set(first);
         const rest = seen.filter(pair => !firstSet.has(pair)), room = 200 - first.length;
         const others = rest.filter(([el]) => !isLink(el)), links = rest.filter(([el]) => isLink(el));

@@ -110,10 +110,13 @@ from checkout_navigator.engine.classifier import (
 )
 from checkout_navigator.engine.dom_elements import (
     ADDED_BUTTON,
+    CART_PATH,
     added_to_cart,
-    cart_fallback_href,
     checkout_fallback_href,
+    header_cart,
     in_open_dialog,
+    is_cart_way,
+    usable,
 )
 from checkout_navigator.engine.dom_elements import _name as scanned_name
 from checkout_navigator.engine.run_guard import RunGuard
@@ -2155,20 +2158,57 @@ TO_CART_AFTER_ADD = (
 async def _to_cart_after_add(
     page: Any, step: int, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
 ) -> bool:
-    """On a retail order, once the page says the item is in and lists no way to the bag (a greyed-out add button over
-    'You already have the maximum quantity of this item in your bag'; the run opened quick views for 24 steps), open
-    the page's cart link by its address, once per page. True if it did (this step's action)."""
+    """On a retail order, once the item is in and the page lists no way to the bag (a greyed-out add button over
+    'You already have the maximum quantity of this item in your bag'; the run opened quick views for 24 steps), or the
+    way it lists did nothing or was refused as off-screen or covered (a mini-cart drawer that closed): open the cart,
+    once per page. By the page's cart link's address; with none, by clicking the header's cart control (a <span> with
+    no href). True if it did (this step's action)."""
     if context.get("archetype") not in RETAIL_ARCHETYPES:
         return False
     dom = await scan_dom(page)
     url = await _url(page)
-    if (href := cart_fallback_href(dom)) is None or href == url or not follow.allow("cart_after_add", url):
+    adds = context.get("cart_adds")
+    said = added_to_cart(dom) or ("the header's cart count went up" if isinstance(adds, CartAdds) and adds.url else "")
+    if not said or CART_PATH.search(urlparse(url).path) or on_checkout_page(dom, url):
         return False
-    log.info("Step %d: the item is in the bag and the page shows no way to it; opening %s", step + 1, href)
-    await page.goto(href)
+    ways = [c for c in dom.get("controls") or [] if isinstance(c, dict) and is_cart_way(c) and usable(c)]
+    if ways and not cart_way_failed(history):
+        return False
+    href = str(dom.get("cart_href") or "")
+    control = header_cart(dom) if not href or href == url else None
+    if not (href and href != url) and control is None:
+        return False
+    if not follow.allow("cart_after_add", url):
+        return False
+    if href and href != url:
+        log.info("Step %d: the item is in the bag and no way to it worked; opening %s", step + 1, href)
+        await page.goto(href)
+    else:
+        name = scanned_name(control or {})
+        log.info("Step %d: the item is in the bag; clicking the header's %r", step + 1, name[:60])
+        await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str((control or {}).get('xpath') or ''))})", False)
+        href = f"the header's '{name[:40]}'"
     await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
-    history.append(f"step {step}: {TO_CART_AFTER_ADD.format(said=added_to_cart(dom)[:60], href=href)}")
+    history.append(f"step {step}: {TO_CART_AFTER_ADD.format(said=said[:60], href=href)}")
     return True
+
+
+# A history line for a click on a way to the bag that did nothing, or was refused as off-screen or covered.
+CART_WAY_FAILED = re.compile(
+    r"(?:cart|bag|basket|trolley|check\s?out).*(?:no\s+(?:visible\s+)?effect|refused.*(?:off-?screen|covered))",
+    re.IGNORECASE,
+)
+JS_CLICK_XPATH = r"""(xpath => {
+    const el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    if (!el) return false;
+    el.click();
+    return true;
+})"""
+
+
+def cart_way_failed(history: list[str]) -> bool:
+    """One of the last three steps clicked a way to the bag that did nothing or was refused as off-screen / covered."""
+    return any(CART_WAY_FAILED.search(line) for line in history[-3:])
 
 
 TO_CHECKOUT_FROM_CART = (
