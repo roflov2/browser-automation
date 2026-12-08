@@ -1950,17 +1950,18 @@ async def _frame_popup_close(stagehand: Any, options: dict[str, Any]) -> list[An
 
 
 async def _scan_actions(
-    stagehand: Any, page: Any, dom: dict[str, Any], options: dict[str, Any]
+    stagehand: Any, page: Any, dom: dict[str, Any], options: dict[str, Any], frame_page: bool = False
 ) -> tuple[dict[str, Any], list[Any]]:
     """The element list built from the scan (and the scan, read again after a frame popup closed), or an empty list
-    when observe() must be asked: controls in shadow DOM, or a frame that holds the page."""
+    when observe() must be asked: controls in shadow DOM, or a frame that holds the page (now, or earlier on this
+    page: `frame_page`)."""
     shadow = int(dom.get("shadow_controls") or 0)
     actions: list[Any] = dom_actions(dom, DOM_CANDIDATES) if shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
     if dom.get("opaque_frame") and len(actions) < FEW_ELEMENTS_BESIDE_A_FRAME:
         log.info("  a large frame the scan cannot read fills the page (%d other elements); asking observe()",
                  len(actions))  # fmt: skip
         actions = []
-    if actions and frame_holds_page(dom):
+    if actions and (frame_page or frame_holds_page(dom)):
         log.info("  a frame holds the page's own controls and the page beside it has few of its own; asking observe()")
         actions = []
     if actions and dom.get("frame_popup"):
@@ -1973,17 +1974,19 @@ async def _scan_actions(
 
 
 async def cdp_observe(
-    stagehand: Any, page: Any, instruction: str = OBSERVE_INSTRUCTION, *, from_dom: bool = False, **options: Any
+    stagehand: Any, page: Any, instruction: str = OBSERVE_INSTRUCTION, *, from_dom: bool = False,
+    frame_page: bool = False, **options: Any,
 ) -> Observation:
     """The page's actionable elements plus the DOM scan.
 
     `from_dom`: the elements come from the scan itself (dom_elements.py), with no model call; observe() is asked only
-    when the scan offers no usable element (a page drawn in frames or a canvas). Otherwise observe() with frame-retry;
+    when the scan offers no usable element (a page drawn in frames or a canvas, or one whose frame held the page
+    earlier: `frame_page`). Otherwise observe() with frame-retry;
     an observe that fails outright leaves `actions` empty."""
     options.setdefault("timeout", 90_000)
     dom = await scan_dom(page) if from_dom else None
     shadow = int((dom or {}).get("shadow_controls") or 0)
-    dom, actions = await _scan_actions(stagehand, page, dom, options) if dom else (dom, [])
+    dom, actions = await _scan_actions(stagehand, page, dom, options, frame_page) if dom else (dom, [])
     from_scan = bool(from_dom and actions)
     if from_scan:
         log.debug("  elements from the DOM scan: %d (no observe call)", len(actions))
