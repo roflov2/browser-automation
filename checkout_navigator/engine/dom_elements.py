@@ -291,11 +291,12 @@ FRAME_HOLDS_PAGE = 6  # named controls in a frame, and fewer usable body control
 
 def frame_holds_page(dom: dict[str, Any]) -> bool:
     """The page's own controls are in a same-origin frame (a cart drawn in an <iframe> with no src: its items, 'Check out
-    as a guest'), and the main document beside it offers few outside its header and footer. The scan reads the frame
-    but cannot act on it (no xpath), so a list built from the scan is only header and footer links."""
+    as a guest'), and the main document beside it offers few outside its header and footer. A frame control the scan
+    gave a deep xpath ('.../iframe[1]/html[1]/body[1]/...') can be acted on; without one (inside a shadow root), a list
+    built from the scan is only header and footer links."""
     controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
     framed = sum(1 for c in controls if c.get("in_frame") and _name(c))
-    body = sum(1 for c in controls if not c.get("region") and usable(c))
+    body = sum(1 for c in controls if not c.get("region") and not c.get("in_frame") and usable(c))
     return framed >= FRAME_HOLDS_PAGE and body < FRAME_HOLDS_PAGE
 
 
