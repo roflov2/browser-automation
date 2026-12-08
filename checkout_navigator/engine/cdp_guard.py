@@ -1537,6 +1537,15 @@ JS_SCAN = (
         if (!label && el.id) { try { label = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); } catch (e) {} }
         return label && vis(label) && clean(label.innerText || '') ? label : null;
     };
+    // A styled dropdown: the native <select> hidden, the box a shopper clicks drawn as its next sibling (a focusable
+    // <div>, <span> or <button>). The select is listed, with the box as its position and click proxy.
+    const styledBox = el => {
+        if (el.tagName !== 'SELECT') return null;
+        const box = el.nextElementSibling;
+        if (!box || !vis(box)) return null;
+        const focusable = box.tabIndex >= 0 || box.matches('button, [role="combobox"], [role="button"], [role="listbox"], [aria-haspopup]');
+        return focusable ? box : null;
+    };
     // A recommendation block beside the product ('Often Bought Together' with its own 'Select Size' dropdowns, Target):
     // its options are other products', never this product's. Found as the nearest section, a few levels up, that
     // opens with a heading in that wording; '' when there is none.
@@ -1595,7 +1604,7 @@ JS_SCAN = (
     for (const doc of docs) {
         for (const el of doc.querySelectorAll(sel)) {
             if (seen.length >= 3000) break;
-            const proxy = vis(el) ? null : cardLabel(el, doc);
+            const proxy = vis(el) ? null : (cardLabel(el, doc) || styledBox(el));
             if (!vis(el) && !proxy) continue;
             // A dialog rendered inside the footer or header (Showpo's bag drawer sits in a <footer> of 400 links) is
             // not page chrome: its controls are neither capped nor ranked as chrome.
@@ -1677,7 +1686,7 @@ JS_SCAN = (
     for (const [el, doc, proxy] of picked) {
         {
             const tag = el.tagName.toLowerCase();
-            const text = clean(proxy ? proxy.innerText : (el.innerText || el.value || '')).slice(0, 100);
+            const text = clean(proxy && tag !== 'select' ? proxy.innerText : (el.innerText || el.value || '')).slice(0, 100);
             // An input's type as the browser treats it: Priceline's type="name" is a text field (the attribute
             // made the listing call First name and Last name buttons, and the model clicked them to no effect).
             const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : (el.getAttribute('type') || '');
@@ -1708,6 +1717,7 @@ JS_SCAN = (
             }
             if (tag === 'a') control.href = (el.getAttribute('href') || '').slice(0, 200);
             if (proxy) control.text = text;  // the card's words: the input itself has none
+            if (proxy && tag === 'select') control.styled = true;  // chosen by setting its value (cdp_act)
             const chrome = inOpenPanel(el) ? ''
                 : el.closest('footer, [role="contentinfo"]') ? 'footer'
                 : el.closest('header, nav, [role="navigation"], [role="banner"], [role="menubar"]') ? 'nav' : '';
@@ -2707,7 +2717,9 @@ JS_DROPDOWN_OPTION_UNAVAILABLE = (
     let el = null;
     try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
     catch (e) { return ''; }
-    const select = el && el.nodeType === 1 ? (el.tagName === 'SELECT' ? el : el.closest('select') || el.querySelector('select')) : null;
+    const before = el && el.nodeType === 1 ? el.previousElementSibling : null;
+    const select = el && el.nodeType === 1 ? (el.tagName === 'SELECT' ? el : el.closest('select') || el.querySelector('select')
+        || (before && before.tagName === 'SELECT' ? before : null)) : null;
     if (!select) return '';
     const want = String(choice || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const opts = dropdownOptions(select);
@@ -3055,6 +3067,45 @@ CLOSED_FIELD_SUGGESTION_WAIT_S = 2.5
 CLOSED_FIELD_CLEAR_KEYS = 60  # Backspaces before typing: more than an address finder's text
 
 
+# A styled dropdown's box (the scan lists it for its hidden <select>, `styled`): choosing from it sets the select's
+# value and sends input and change, as the page's own script does when its list is clicked. The option is matched by
+# its text or value, exactly, then by the start of its text. null when the element is not such a box or no option
+# matches.
+JS_STYLED_SELECT = r"""((xpath, choice) => {
+    let el = null;
+    try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
+    catch (e) { return null; }
+    if (!el || el.nodeType !== 1 || el.tagName === 'SELECT') return null;
+    const select = el.previousElementSibling;
+    if (!select || select.tagName !== 'SELECT') return null;
+    const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const want = norm(choice), opts = Array.from(select.options);
+    const hit = opts.find(o => norm(o.text) === want || norm(o.value) === want)
+        || opts.find(o => want && norm(o.text).startsWith(want));
+    if (!hit || hit.disabled) return null;
+    select.value = hit.value;
+    hit.selected = true;
+    select.dispatchEvent(new Event('input', { bubbles: true }));
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    return hit.text.replace(/\s+/g, ' ').trim();
+})"""
+
+
+async def _choose_styled_option(page: Any, action: Any) -> ActOutcome | None:
+    """A dropdown choice on a styled dropdown's box: set its hidden select (`JS_STYLED_SELECT`). None otherwise."""
+    if str(getattr(action, "method", "") or "") != "selectOptionFromDropdown":
+        return None
+    selector = str(getattr(action, "selector", "") or "")
+    arguments = list(getattr(action, "arguments", None) or [])
+    if not selector.removeprefix("xpath=").startswith("/") or not arguments:
+        return None
+    script = f"{JS_STYLED_SELECT}({json.dumps(_xpath(selector))}, {json.dumps(str(arguments[0]))})"
+    chosen = await safe_evaluate(page, script, default=None)
+    if not chosen:
+        return None
+    return ActOutcome(True, f"chose '{chosen}' in a styled dropdown (its hidden select set, change sent)", selector)
+
+
 async def _type_into_closed_field(page: Any, action: Any, variables: dict[str, Any]) -> ActOutcome | None:
     """A typing step on a web component whose input is in a closed shadow root (an address finder): fill cannot
     reach it, so click it, empty it, type the text key by key and take its first suggestion with ArrowDown and Enter.
@@ -3170,7 +3221,8 @@ async def cdp_act(
     clicking = str(getattr(action, "method", "") or "") in CLICK_METHODS
     before_choice = await choice_state(page, choice_selector) if clicking else None
     before = await _page_state(page)
-    if (typed := await _type_into_closed_field(page, action, variables or {})) is not None:
+    if (typed := (await _type_into_closed_field(page, action, variables or {}))
+                 or (await _choose_styled_option(page, action))) is not None:
         return typed
     try:
         result = await stagehand.act(action, **options)
