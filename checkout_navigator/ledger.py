@@ -92,6 +92,9 @@ def entry_for(result: dict[str, Any], run_dir: Path) -> dict[str, Any]:
     }
     if sign_in_block(entry):
         entry["guest_offered"] = guest_offered(run_dir)
+    for key in ("confirmed_by", "vision_vetoes", "vision_overruled", "step_images"):  # docs/vision-plan.md
+        if result.get(key):
+            entry[key] = result[key]
     return entry
 
 
@@ -216,6 +219,17 @@ def render(entries: list[dict[str, Any]]) -> str:
             shown = "not checked" if offered is None else ("MISSED: " + "; ".join(offered) if offered else "none")
             lines.append("| " + " | ".join(_cell(c) for c in (e.get("started"), e.get("site"), shown,
                                                                   e.get("reason"))) + " |")  # fmt: skip
+    by_vision = [e for e in entries if e.get("confirmed_by") == "vision" or e.get("vision_vetoes")]
+    if by_vision:
+        lines += ["", "## Screenshot checks", "",
+                  "DONE on the screenshot alone (`confirmed_by: vision`, no page signal fired), and runs where the "
+                  "screenshot vetoed a DONE the page signals gave (docs/vision-plan.md).", "",
+                  "| Started | Site | Status | Confirmed by | Vetoes | Category | Diagnosis |",
+                  "| --- | --- | --- | --- | --- | --- | --- |"]  # fmt: skip
+        for e in sorted(by_vision, key=lambda e: e.get("started") or "", reverse=True):
+            cells = (e.get("started"), e.get("site"), e.get("status"), e.get("confirmed_by"), e.get("vision_vetoes"),
+                     e.get("category"), e.get("diagnosis"))  # fmt: skip
+            lines.append("| " + " | ".join(_cell(c) for c in cells) + " |")
     lines += [
         "",
         "## Runs",

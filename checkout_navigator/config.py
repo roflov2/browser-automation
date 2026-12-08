@@ -88,6 +88,9 @@ def _env_bool(name: str, default: bool) -> bool:
     return default if value is None else value.lower() in ("1", "true", "yes", "on")
 
 
+VISION_RUN_TOKENS = 250_000  # the token cap's default with a screenshot in the decision calls
+
+
 class ConfigError(SystemExit):
     """A setting is missing or invalid; exits with a message instead of a traceback."""
 
@@ -204,6 +207,12 @@ class NavigatorConfig:
     # Model tokens one run may spend before it ends as TOKEN_BUDGET (0: no cap). A looping run is cut off early;
     # an honest retail run uses well under this (~75k).
     max_run_tokens: int = 200_000
+    # Vision (docs/vision-plan.md). A screenshot check before any DONE (on by default with a model that takes
+    # images: Azure, or Together with TOGETHER_VISION=1), and the step's screenshot in the decision call: "0" off,
+    # "1" every step, "auto" where the element list is most likely wrong. With it on, the token cap defaults to 250k.
+    vision_done_check: bool = False
+    vision_per_step: str = "0"
+    vision_step_scale: float = 1.0
     # Where each step's element list comes from: "dom" builds it from the page scan with no model call
     # (dom_elements.py); "stagehand" asks observe(), which sends the page's accessibility tree to the model.
     observe_mode: str = "dom"
@@ -229,6 +238,9 @@ class NavigatorConfig:
         return {
             "max_steps": self.max_steps,
             "max_run_tokens": self.max_run_tokens,
+            "vision_done_check": self.vision_done_check,
+            "vision_per_step": self.vision_per_step,
+            "vision_step_scale": self.vision_step_scale,
             "observe_from_dom": self.observe_mode != "stagehand",
             "default_address": self.default_address,
             "search_defaults": dict(self.search_defaults),
@@ -294,9 +306,21 @@ def load_config(**overrides: Any) -> NavigatorConfig:
         chrome_args=tuple((_env("CHROME_ARGS") or "").split()),
     )
 
+    sees_images = azure is not None or (together is not None and _env_bool("TOGETHER_VISION", False))
+    per_step = (_env("VISION_PER_STEP", "0") or "0").lower()
+    if per_step not in ("0", "1", "auto"):
+        raise ConfigError(f"VISION_PER_STEP must be 0, 1 or auto, not {per_step!r}")
+    if per_step != "0" and not sees_images:
+        log.warning("VISION_PER_STEP=%s needs a model that takes images (Azure, or Together with TOGETHER_VISION=1); "
+                    "off", per_step)  # fmt: skip
+        per_step = "0"
+    default_cap = VISION_RUN_TOKENS if per_step != "0" else NavigatorConfig.max_run_tokens
     values: dict[str, Any] = {
         "max_steps": int(_env("MAX_STEPS", "30") or 30),
-        "max_run_tokens": int(_env("MAX_RUN_TOKENS", str(NavigatorConfig.max_run_tokens)) or 0),
+        "max_run_tokens": int(_env("MAX_RUN_TOKENS", str(default_cap)) or 0),
+        "vision_done_check": _env_bool("VISION_DONE_CHECK", sees_images) and sees_images,
+        "vision_per_step": per_step,
+        "vision_step_scale": float(_env("VISION_STEP_SCALE", "1.0") or 1.0),
         "observe_mode": (_env("OBSERVE_MODE", NavigatorConfig.observe_mode) or NavigatorConfig.observe_mode).lower(),
         "default_address": _env("DEFAULT_ADDRESS", NavigatorConfig.default_address),
         "search_defaults": search,

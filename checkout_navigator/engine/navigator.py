@@ -80,6 +80,7 @@ from checkout_navigator.engine.classifier import (
     NO_TYPED_TEXT,
     PLACEHOLDER,
     QUOTED_LABEL,
+    REMOVE_ITEM,
     RETAIL_ARCHETYPES,
     SEPARATORS,
     TYPE_VERB,
@@ -125,13 +126,23 @@ from checkout_navigator.engine.dom_elements import _name as scanned_name
 from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import StageTracker, has_checkout_form, is_aside, page_stage
 from checkout_navigator.engine.verification import code_requested, remembered, wait_for_code
+from checkout_navigator.engine.vision import (
+    MAX_VETOES,
+    PaymentGate,
+    capture,
+    per_step_mode,
+    scaled,
+    veto_note,
+    wants_step_image,
+)
 
 log = logging.getLogger(__name__)
 
 SCREENSHOT_TIMEOUT_S = 10.0
 SCREENSHOT_QUALITY = 70  # JPEG: a viewport shot is ~100-200 KB
-async def snapshot(page: Any, context: dict[str, Any], name: str) -> None:
-    """Save the viewport as <screenshot_dir>/<name>.jpg. Best effort: a failed screenshot never stops the run."""
+async def snapshot(page: Any, context: dict[str, Any], name: str, jpeg: bytes | None = None) -> None:
+    """Save the viewport as <screenshot_dir>/<name>.jpg (or `jpeg`, a screenshot already taken this step). Best
+    effort: a failed screenshot never stops the run."""
     directory: Path | None = context.get("screenshot_dir")
     if directory is None:
         return
@@ -139,6 +150,9 @@ async def snapshot(page: Any, context: dict[str, Any], name: str) -> None:
     path = directory / f"{slug}.jpg"
     try:
         directory.mkdir(parents=True, exist_ok=True)
+        if jpeg:
+            path.write_bytes(jpeg)
+            return
         await asyncio.wait_for(
             page.screenshot(path=path, type="jpeg", quality=SCREENSHOT_QUALITY), SCREENSHOT_TIMEOUT_S
         )
@@ -434,20 +448,24 @@ REOPEN_REFUSAL = (
 @dataclass
 class QuickViews:
     """Panels a click opened and a later step closed with no option chosen in between, by what opened them
-    (`click_key`): a listing's quick view opened again and again, the same product seven times."""
+    (`click_key`) on the page they were opened from: a listing's quick view opened again and again, the same product
+    seven times. Per page, so another product page built from the same template (same xpath, same 'Add to Cart')
+    can still open its own panel."""
 
-    opener: str = ""  # what opened the panel that is open now
+    opener: str = ""  # what opened the panel that is open now, as "<page>|<click_key>"
     chose: bool = False  # an option was chosen in it
     closed: set[str] = field(default_factory=set)
 
-    def refused(self, decision: NextAction | None) -> bool:
-        return bool(key := click_key(decision)) and key in self.closed
+    def refused(self, decision: NextAction | None, url: str = "") -> bool:
+        return bool(key := click_key(decision)) and f"{bare_url(url)}|{key}" in self.closed
 
-    def record(self, decision: NextAction | None, history_line: str, observed: Observation | None) -> None:
+    def record(
+        self, decision: NextAction | None, history_line: str, observed: Observation | None, url: str = ""
+    ) -> None:
         if "-> ok" not in history_line:
             return
         if OPENED_DIALOG in history_line and (key := click_key(decision)):
-            self.opener, self.chose = key, False
+            self.opener, self.chose = f"{bare_url(url)}|{key}", False
         elif CLOSED_DIALOG in history_line:
             if self.opener and not self.chose:
                 self.closed.add(self.opener)
@@ -504,11 +522,60 @@ async def _second_look(
     await asyncio.sleep(PAYMENT_SETTLE_S)
     again = Observation(dom=await scan_dom(page), url=await _url(page))
     if await is_at_checkout(page, again):
+        vetoed, by = await _vision_vetoes(page, context, again, "second_look", step,
+                                          "the model says the payment step shows and the page signals agree", history)  # fmt: skip
+        if vetoed:
+            return None
         log.info("  The model said the payment step shows; a second look %.1f s later confirms it", PAYMENT_SETTLE_S)
         await snapshot(page, context, f"step-{step + 1:02d}_checkout-reached")
-        return _done("DONE", step, again.url or elements.url, history=history, entry=entry)
+        return _done("DONE", step, again.url or elements.url, history=history, entry=entry, confirmed_by=by)
+    if (gate := _gate(context)) is not None:
+        answer = await gate.judge(page, _state_key(again), again.url, "model_claim", step,
+                                  "the model says the payment step shows; the page's own signals did not fire")  # fmt: skip
+        if answer == "open":
+            log.info("  The model said the payment step shows; the screenshot confirms it (no page signal fired)")
+            await snapshot(page, context, f"step-{step + 1:02d}_checkout-reached")
+            return _done("DONE", step, again.url or elements.url, history=history, entry=entry, confirmed_by="vision")
     log.info("  The model said the payment step shows; a second look found no payment signals, going on")
     return None
+
+
+def _gate(context: dict[str, Any]) -> PaymentGate | None:
+    gate = context.get("payment_gate")
+    return gate if isinstance(gate, PaymentGate) else None
+
+
+def _state_key(observed: Observation) -> str:
+    """One page state for the payment check: its address and its interactive DOM."""
+    return f"{bare_url(observed.url)}|{compute_dom_hash(observed)}"
+
+
+async def _vision_vetoes(
+    page: Any, context: dict[str, Any], observed: Observation, source: str, step: int, why: str, history: list[str]
+) -> tuple[bool, str]:
+    """For a DONE the page reached (its payment signals, the model's stop before a pay button, the safety brake): the
+    screenshot check. Returns (vetoed, confirmed_by). A veto writes a history note once per page state; with no
+    check, a failed one, or no vetoes left, the DONE stands ('dom')."""
+    gate = _gate(context)
+    if gate is None:
+        return False, "dom"
+    key = _state_key(observed)
+    fresh = key not in gate.verdicts
+    jpeg = context.get("step_jpeg") if source == "wall" else None  # the step's own screenshot, same moment
+    answer = await gate.judge(page, key, observed.url, source, step, why, jpeg)
+    if answer == "open":
+        return False, "dom+vision"
+    if answer == "unknown":
+        return False, "dom"
+    if not (gate.veto() if fresh else gate.vetoes_left):
+        log.info("  The screenshot says this is not the payment step, but %d vetoes are spent: the page decides",
+                 MAX_VETOES)  # fmt: skip
+        return False, "dom"
+    if fresh:
+        reason = str(gate.checks[-1].get("reason") or "") if gate.checks else ""
+        history.append(f"step {step}: {veto_note(reason)}")
+    log.info("  Not DONE: the screenshot says this is not the payment step (%s)", source)
+    return True, ""
 
 
 # A field asking where to deliver, by its own name ('Enter your suburb or postcode', 'Suburb search').
@@ -949,6 +1016,9 @@ def refuse_business_detail(instruction: str, target: Any, archetype: Any) -> Non
 # its words count items or show a price ('HOME DELIVERY Standard Delivery 1 item').
 PRODUCT_HREF = re.compile(r"/(?:p|product|products|item|items|dp|pd)/|[-_/]\d{5,}(?:\.html?)?$|/[\w-]+-p\d+", re.IGNORECASE)
 ITEM_WORDS = re.compile(r"\b\d+\s+items?\b|\$\s?\d", re.IGNORECASE)
+# A link on to the checkout's next step, which may carry the total ('Continue to payment - $59.95').
+FORWARD_LINK = re.compile(r"^\W*(?:continue|proceed|next)\b|\b(?:to|go\s+to)\s+(?:payment|pay|review|shipping|delivery)\b",
+                          re.IGNORECASE)  # fmt: skip
 LEAVING_CHECKOUT = (
     "that link leaves the checkout for the product page; the item is already in the bag. Stay on this page: finish "
     "this step's fields and choices, then its Continue button"
@@ -974,7 +1044,8 @@ def refuse_leaving_checkout(instruction: str, target: Any, observed: Observation
         path = urlparse(urljoin(observed.url, href)).path
         if CHECKOUT_URL.search(path) or CART_PATH.search(path):
             continue
-        if PRODUCT_HREF.search(path) or ITEM_WORDS.search(scanned_name(control)):
+        name = scanned_name(control)
+        if PRODUCT_HREF.search(path) or (ITEM_WORDS.search(name) and not FORWARD_LINK.search(name)):
             raise SelfExplainedRefusal(LEAVING_CHECKOUT)
 
 
@@ -1596,6 +1667,8 @@ ADD_FAILED = re.compile(
     re.IGNORECASE,
 )
 QUANTITY = re.compile(r"\b(?:qty|quantity)\b", re.IGNORECASE)
+BARE_PLUS = re.compile(r"^\s*\+\s*$")
+OPENS_SECTION = re.compile(r"\b(?:expand|open|show|reveal|section|details|accordion|instructions?|notes?)\b", re.IGNORECASE)
 RAISE_QUANTITY = re.compile(r"^\s*\+\s*$|\bincrease\b|\badd\s+one\b|\bone\s+more\b", re.IGNORECASE)
 ALREADY_ADDED = (
     "this product is already in the bag (added earlier{count}): don't add it again, in this or another size or "
@@ -1621,6 +1694,9 @@ def raises_quantity(instruction: str, target: Any) -> bool:
     """A step that raises an item's quantity: a '+' / increase click, or a quantity field typed or set above 1."""
     name = clicked_name(instruction, target)
     if CLICK_VERB.search(instruction or ""):
+        if BARE_PLUS.match(name):  # a bare '+' that opens a section or accordion is not a quantity's
+            description = str(getattr(target, "description", "") or "") if target is not None else ""
+            return not OPENS_SECTION.search(f"{instruction} {description}")
         return bool(RAISE_QUANTITY.search(name)) or (bool(QUANTITY.search(name)) and bool(RAISE_QUANTITY.search(instruction)))
     if not (TYPE_VERB.search(instruction or "") or SELECT_VERB.search(instruction or "")):
         return False
@@ -1645,6 +1721,11 @@ class CartAdds:
     def clicked(self, decision: NextAction, url: str) -> None:
         if is_add_click(decision.instruction or "", decision.target):
             self.adding = bare_url(url)
+
+    def removed(self) -> None:
+        """An item was removed (an undeliverable one, to be swapped): the next add is a new item, even from checkout,
+        where a header that hides a count of 0 never shows the cart as empty."""
+        self.url, self.count, self.at_checkout = "", None, False
 
     def see(self, dom: dict[str, Any], url: str, product_url: str) -> None:
         """One observed page: an add is noted by the page's own word ('Added to bag') or a higher header count after
@@ -1714,7 +1795,7 @@ async def _act(
         history.append(f"step {step}: {decision.instruction} refused: {message}")
         return None
     quick: QuickViews = context.setdefault("quick_views", QuickViews())
-    if context.get("archetype") in RETAIL_ARCHETYPES and quick.refused(decision):
+    if context.get("archetype") in RETAIL_ARCHETYPES and quick.refused(decision, url_before):
         log.info("  Refused: %s", REOPEN_REFUSAL)
         history.append(f"step {step}: {decision.instruction} refused: {REOPEN_REFUSAL}")
         return None
@@ -1726,9 +1807,7 @@ async def _act(
         note = await _step_note(page, done, elements, decision, context)
     except CheckoutReachedInterrupt as brake:
         log.info("Safety brake: %s", brake)
-        await snapshot(page, context, f"step-{step + 1:02d}_safety-brake")
-        return _done("DONE", step, await _url(page), stopped_by="safety_brake", refused=brake.label[:200],
-                     history=history, entry=entry)  # fmt: skip
+        return await _brake_end(page, step, brake, decision, elements, context, history, entry)
     except LoginWallBlocked as blocked:
         return _done("BLOCKED", step, await _url(page), reason=str(blocked), history=history, entry=entry)
     except BrowserGone as gone:
@@ -1762,13 +1841,18 @@ def _record_step(
     repeats: RepeatGuard = context.setdefault("repeats", RepeatGuard())
     repeats.record(url, decision, history_line, elements)
     quick: QuickViews = context.setdefault("quick_views", QuickViews())
-    quick.record(decision, history_line, elements)
+    quick.record(decision, history_line, elements, url)
     if isinstance(adds := context.get("cart_adds"), CartAdds):
         adds.clicked(decision, url)
+        removing = decision.instruction or ""
+        if "-> ok" in history_line and REMOVE_ITEM.search(removing) and not NOT_AN_ITEM.search(removing):
+            adds.removed()
     if isinstance(typed := context.get("typed_fields"), TypedFields):
         typed.record(decision, elements)
 
 
+# What a 'Remove' click may take away that is not an item: a code, voucher or gift card.
+NOT_AN_ITEM = re.compile(r"\b(?:code|coupon|voucher|promo|gift\s*card|discount)\b", re.IGNORECASE)
 LATE_RENDER_S = 2.0
 CHECKOUT_URL = re.compile(r"check-?out", re.IGNORECASE)
 
@@ -2336,7 +2420,10 @@ async def _to_cart_after_add(
     else:
         name = scanned_name(control or {})
         log.info("Step %d: the item is in the bag; clicking the header's %r", step + 1, name[:60])
-        await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str((control or {}).get('xpath') or ''))})", False)
+        clicked = await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str((control or {}).get('xpath') or ''))})")
+        if clicked is False:  # the script ran and found nothing (None: the click navigated mid-script)
+            log.info("  The header's %r was not found; not opening the cart this way", name[:60])
+            return False
         href = f"the header's '{name[:40]}'"
     await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
     history.append(f"step {step}: {TO_CART_AFTER_ADD.format(said=said[:60], href=href)}")
@@ -2564,6 +2651,10 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     tracker = context.setdefault("stages", StageTracker())
     context["start_url"] = start_url
     result = await _walk(stagehand, page, start_url, context)
+    if (gate := _gate(context)) is not None:
+        result.update(gate.report())
+    if context.get("step_images"):
+        result["step_images"] = context["step_images"]
     if result.get("status") == "DONE":
         tracker.see("payment_gate")
         return result
@@ -2647,13 +2738,13 @@ async def _after_human_check(
 
 
 def _decision_end(
-    decision: NextAction, step: int, url: str, history: list[str], entry: EntryClassification
+    decision: NextAction, step: int, url: str, history: list[str], entry: EntryClassification, confirmed_by: str = "dom"
 ) -> dict[str, Any] | None:
     """The run's end when the decision is one: the model stopped short of a final-purchase button that is on the page
     (DONE), or reported a genuine block (BLOCKED). None otherwise."""
     if decision.purchase_next:
         return _done("DONE", step, url, stopped_by="purchase_next", refused=decision.reason[:200], history=history,
-                     entry=entry)  # fmt: skip
+                     entry=entry, confirmed_by=confirmed_by)  # fmt: skip
     if decision.blocked_reason:
         return _done("BLOCKED", step, url, reason=decision.blocked_reason, history=history, entry=entry)
     return None
@@ -2670,12 +2761,20 @@ async def _decide(
     decision = await _after_human_check(page, step, decision, context, history)
     log.info("Step %d: %s | %s", step + 1, decision.instruction or "", decision.reason)
     context["guard"].note_decision(decision.instruction, decision.reason)
+    context["last_stuck"] = decision.stuck
     await snapshot(
-        page, context, f"step-{step + 1:02d}_{decision.instruction or ('stuck' if decision.stuck else 'blocked')}"
+        page, context, f"step-{step + 1:02d}_{decision.instruction or ('stuck' if decision.stuck else 'blocked')}",
+        context.get("step_jpeg"),
     )
     if (result := await _second_look(page, step, decision, elements, context, history, entry)) is not None:
         return None, result
-    if (result := _decision_end(decision, step, elements.url, history, entry)) is not None:
+    confirmed_by = "dom"
+    if decision.purchase_next:
+        vetoed, confirmed_by = await _vision_vetoes(page, context, elements, "purchase_next", step,
+                                                    "the model stopped short of a final-purchase button", history)  # fmt: skip
+        if vetoed:
+            return None, None
+    if (result := _decision_end(decision, step, elements.url, history, entry, confirmed_by)) is not None:
         return None, result
     if decision.stuck:
         # Not a CAPTCHA or sign-in wall: the model just saw no way forward. Recover as for stagnation; the step
@@ -2700,6 +2799,8 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
     hints["site_url"] = start_url  # from here on a Microsoft sign-in back to this site is its own (is_site_sign_in)
 
     entry = await _step_zero(stagehand, page, start_url, context)
+    if context.get("vision_done_check") and context.get("llm") is not None and _gate(context) is None:
+        context["payment_gate"] = PaymentGate(context["llm"], timeout_ms=timeout)
     prev_state: tuple[str, str] | None = None
     stagnation = Stagnation()
     follow = AddressFollowUp()
@@ -2714,11 +2815,11 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
             continue
         context["recent_steps"] = history[-3:]
         elements = await _observe(stagehand, page, entry, context, timeout)
+        await _step_image(page, elements, context, prev_state)
 
-        # 1. Are we at checkout? If yes: done.
-        if await is_at_checkout(page, elements, stagehand):
-            await snapshot(page, context, f"step-{step + 1:02d}_checkout-reached")
-            return _done("DONE", step, elements.url or await _url(page), history=history, entry=entry)
+        # 1. Are we at checkout? If yes: done (unless the screenshot shows otherwise).
+        if (result := await _payment_wall(stagehand, page, step, elements, context, history, entry)) is not None:
+            return result
 
         # Stagnation guard: only when BOTH the URL and the interactive-DOM hash are unchanged since the last step.
         current_state = (elements.url, compute_dom_hash(elements))
@@ -2745,12 +2846,82 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         await _after_typing_locality(page, step, decision, context, follow, history)
         _after_manual_click(step, decision, context, history)
 
-    # The last action may itself have landed on the payment wall: one model-free look before giving up.
+    return await _final_look(stagehand, page, context, history, entry)
+
+
+async def _payment_wall(
+    stagehand: Any, page: Any, step: int, elements: Observation, context: dict[str, Any], history: list[str],
+    entry: EntryClassification,
+) -> dict[str, Any] | None:
+    """Step 1: DONE when the page's payment signals fire and the screenshot check (if on) does not veto them."""
+    if not await is_at_checkout(page, elements, stagehand):
+        return None
+    vetoed, by = await _vision_vetoes(page, context, elements, "wall", step, "the page's payment signals fired", history)
+    if vetoed:
+        return None
+    await snapshot(page, context, f"step-{step + 1:02d}_checkout-reached", context.get("step_jpeg"))
+    return _done("DONE", step, elements.url or await _url(page), history=history, entry=entry, confirmed_by=by)
+
+
+async def _final_look(
+    stagehand: Any, page: Any, context: dict[str, Any], history: list[str], entry: EntryClassification
+) -> dict[str, Any]:
+    """The last action may itself have landed on the payment wall: one model-free look before giving up."""
+    steps = int(context["max_steps"])
     final = Observation(dom=await scan_dom(page), url=await _url(page))
     await snapshot(page, context, "final")
     if await is_at_checkout(page, final, stagehand):
-        return _done("DONE", int(context["max_steps"]), final.url, history=history, entry=entry)
-    return _done("MAX_STEPS_EXCEEDED", int(context["max_steps"]), final.url, history=history, entry=entry)
+        vetoed, by = await _vision_vetoes(page, context, final, "final", steps,
+                                          "the page's payment signals fired after the last step", history)  # fmt: skip
+        if not vetoed:
+            return _done("DONE", steps, final.url, history=history, entry=entry, confirmed_by=by)
+        return _done("MAX_STEPS_EXCEEDED", steps, final.url, history=history, entry=entry, vision_overruled=True)
+    return _done("MAX_STEPS_EXCEEDED", steps, final.url, history=history, entry=entry)
+
+
+async def _brake_end(
+    page: Any, step: int, brake: CheckoutReachedInterrupt, decision: NextAction, elements: Observation,
+    context: dict[str, Any], history: list[str], entry: EntryClassification,
+) -> dict[str, Any] | None:
+    """The safety brake refused a pay or place-order click: DONE, unless the screenshot shows this is not the payment
+    step. Then the click stays refused and the run goes on (None)."""
+    vetoed, by = await _vision_vetoes(page, context, elements, "safety_brake", step,
+                                      f"the next click ({brake.label[:60]!r}) would pay or place the order", history)  # fmt: skip
+    if vetoed:
+        history.append(f"step {step}: {decision.instruction} refused: {brake.label[:60]!r} would pay or place the "
+                       "order, and this is not the payment step")  # fmt: skip
+        return None
+    await snapshot(page, context, f"step-{step + 1:02d}_safety-brake")
+    return _done("DONE", step, await _url(page), stopped_by="safety_brake", refused=brake.label[:200],
+                 history=history, entry=entry, confirmed_by=by)  # fmt: skip
+
+
+async def _step_image(
+    page: Any, elements: Observation, context: dict[str, Any], prev_state: tuple[str, str] | None
+) -> None:
+    """The step's screenshot for the decision call (`context['step_image']`, scaled) and for the step's snapshot and
+    payment check (`context['step_jpeg']`, full size), when VISION_PER_STEP asks for one on this step."""
+    context["step_image"] = context["step_jpeg"] = None
+    mode = per_step_mode(context.get("vision_per_step"))
+    if mode == "0" or context.get("llm") is None:
+        return
+    tracker = context.get("stages")
+    frame_page = frame_holds_page(elements.dom) or bare_url(elements.url) in (context.get("frame_pages") or set())
+    if not wants_step_image(
+        mode,
+        overlay=bool(elements.dom.get("overlay")),
+        frame_page=frame_page,
+        unchanged=prev_state == (elements.url, compute_dom_hash(elements)),
+        stage=str(getattr(tracker, "current", "") or ""),
+        stuck=bool(context.get("last_stuck")),
+    ):
+        return
+    jpeg = await capture(page)
+    if jpeg is None:
+        return
+    context["step_jpeg"] = jpeg
+    context["step_image"] = scaled(jpeg, float(context.get("vision_step_scale") or 1.0))
+    context["step_images"] = int(context.get("step_images") or 0) + 1
 
 
 for _name in [n for n, v in list(globals().items()) if n.startswith("JS_") and isinstance(v, str)]:

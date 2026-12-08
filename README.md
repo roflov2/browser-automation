@@ -147,7 +147,9 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Setting | Default | Variables |
 | --- | --- | --- |
 | Step budget | 30 | `MAX_STEPS` |
-| Token budget per run | 200,000 (0: no cap) | `MAX_RUN_TOKENS` |
+| Token budget per run | 200,000, or 250,000 with `VISION_PER_STEP` on (0: no cap) | `MAX_RUN_TOKENS` |
+| Screenshot check before DONE | on with Azure; with Together only if `TOGETHER_VISION=1`. One full-detail screenshot call (~1.1k tokens) asks whether the payment step is open; it can veto a DONE the page signals gave (3 times a run at most) or confirm one they missed (`confirmed_by` in the result: `dom`, `dom+vision`, `vision`). `python -m checkout_navigator.vision_replay` replays it on saved runs | `VISION_DONE_CHECK` |
+| Screenshot in each decision | off. `1`: every step (~1.1k tokens a step); `auto`: only with a dialog open, a page held in a frame, a click that changed nothing, a form, address or cart step, or a stuck model. `VISION_STEP_SCALE=0.71` sends it ~1024 px wide | `VISION_PER_STEP`, `VISION_STEP_SCALE` |
 | Element list per step | `dom`: built from the page scan with no model call (`stagehand`: Stagehand's observe(), which sends the accessibility tree to the model) | `OBSERVE_MODE` |
 | Delivery address | `1 Jeffcott Place, Latham ACT 2615`, typed as `%address%`; its parts (`%street_address%`, `%suburb%`, `%postcode%`, state `ACT`) are read from it for forms with no lookup | `DEFAULT_ADDRESS` |
 | Search defaults | `CBR → SYD`, city `Sydney`, 1 guest | `SEARCH_ORIGIN`, `SEARCH_DESTINATION`, `SEARCH_CITY`, `SEARCH_GUESTS` |

@@ -521,8 +521,13 @@ def _no_fragment(url: str) -> str:
     return str(url or "").split("#", 1)[0]
 
 
+def _origin(url: str) -> str:
+    parts = urlparse(str(url or ""))
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else ""
+
+
 async def _frame_fields_in_session(
-    call: CDPCall, page_url: str, shown: Sequence[str] | None = None
+    call: CDPCall, page_url: str, shown: Sequence[str] | None = None, hidden: Sequence[str] = ()
 ) -> list[dict[str, Any]]:
     """The fields of each cross-origin frame of the page at `page_url`: its iframe targets (Chrome runs each in its
     own process and lists it with the parentId of the page, or of the frame holding it), attached one at a time. With
@@ -531,13 +536,20 @@ async def _frame_fields_in_session(
     targets = (await call("Target.getTargets", {"filter": [{}]})).get("targetInfos") or []
     page_ids = {t.get("targetId") for t in targets if t.get("type") == "page" and t.get("url") == page_url}
     allowed = {_no_fragment(u) for u in shown} if shown is not None else None
+    # A shown frame that navigated since its src was set (a hosted checkout's /init?token=... -> /form) is matched by
+    # origin, unless a hidden frame of the page has that origin too.
+    hidden_origins = {_origin(u) for u in hidden}
+    shown_origins = {_origin(u) for u in shown or []} - hidden_origins - {""}
+
+    def page_frame_shown(url: str) -> bool:
+        return allowed is None or _no_fragment(url) in allowed or _origin(url) in shown_origins
+
     owners = set(page_ids)
     frames: list[dict[str, Any]] = []
     for _ in range(4):  # frames in frames: each round takes the next level down
         found = [t for t in targets if t.get("type") == "iframe" and t.get("parentId") in owners
                  and t.get("targetId") not in owners
-                 and (allowed is None or t.get("parentId") not in page_ids
-                      or _no_fragment(str(t.get("url") or "")) in allowed)]  # fmt: skip
+                 and (t.get("parentId") not in page_ids or page_frame_shown(str(t.get("url") or "")))]  # fmt: skip
         owners |= {t.get("targetId") for t in found}
         frames += found
     results = []
@@ -583,7 +595,9 @@ async def _over_cdp(cdp_url: str, work: Callable[[CDPCall], Awaitable[T]]) -> T:
         return await work(call)
 
 
-async def cross_origin_frame_fields(stagehand: Any, page_url: str, shown: Sequence[str] | None = None) -> list[str]:
+async def cross_origin_frame_fields(
+    stagehand: Any, page_url: str, shown: Sequence[str] | None = None, hidden: Sequence[str] = ()
+) -> list[str]:
     """The fields shown in the page's cross-origin frames (with `shown`, only frames at those addresses and the frames
     inside them), one string per frame ('<url> | Card number | MM / YY'), for checkout_signals. [] when the browser
     has no DevTools endpoint or the frames cannot be read."""
@@ -591,7 +605,7 @@ async def cross_origin_frame_fields(stagehand: Any, page_url: str, shown: Sequen
     if not cdp_url or not page_url:
         return []
     try:
-        found = await _over_cdp(str(cdp_url), lambda call: _frame_fields_in_session(call, page_url, shown))
+        found = await _over_cdp(str(cdp_url), lambda call: _frame_fields_in_session(call, page_url, shown, hidden))
     except Exception as error:  # noqa: BLE001 - best effort: the page's own signals still stand
         log.debug("  Cross-origin frames not read: %s", str(error)[:160])
         return []
@@ -1068,7 +1082,8 @@ JS_CHOICE = r"""
     // 'Colour: Black' line naming it. (Every size listed '(not selected)' after it was chosen, and the run re-picked
     // sizes for 29 steps.)
     const SELECTED_CLASS = /(?:^|\s)(?:selected|active|is-selected|checked)(?:\s|$)/;
-    const CHOSEN_LINE = /\b(?:size|colou?r)\s*:\s*([^\n:]{1,24})/i;
+    // Same line only: in 'Size:\n6\n8\n10' (nothing chosen) the next line is the first option, not a choice.
+    const CHOSEN_LINE = /\b(?:size|colou?r)[ \t]*:[ \t]*([^\n:]{1,24})/i;
     const namedAsChosen = el => {
         const own = (el.innerText || el.getAttribute('aria-label') || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
         if (!own || own.length > 24) return false;
