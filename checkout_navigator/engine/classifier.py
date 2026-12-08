@@ -1139,6 +1139,12 @@ def panel_line(observed: Observation) -> str:
     return f"A popup covers the page ('{text}'); its buttons aren't in the list: scroll, or look for its close button."
 
 
+STORE_FOR_STOCK_LINE = (
+    "- Store picker: this sets the store for stock checks only; still choose home delivery in the cart and checkout. "
+    "Type %postcode% into its field and choose the first store, then add the item"
+)
+
+
 def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
     """The form state, with the delivery-method line on a retail checkout that offers home delivery and collection."""
     state = form_state(observed.dom, context.get("persona") or {}, observed.url, bool(context.get("address_pending")))
@@ -1152,6 +1158,7 @@ def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
                                delivery_minimum_line(observed.dom, context.get("archetype"),
                                                      str(context.get("delivery_minimum") or "")),
                                location_way_line(observed.dom),
+                               STORE_FOR_STOCK_LINE if context.get("store_picker_for_stock") else "",
                                (context.get("undeliverable") or Undeliverable()).line(context.get("archetype")))
              if line]  # fmt: skip
     if lines:

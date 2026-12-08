@@ -33,6 +33,7 @@ from checkout_navigator.engine.archetype import (
     EntryClassification,
     SiteArchetype,
     classify_landing,
+    is_product_page,
     observe_instruction,
 )
 from checkout_navigator.engine.cdp_guard import (
@@ -549,6 +550,63 @@ def refuse_closing_location_panel(
             f"{LOCATION_REFUSAL}: type %postcode% into the '{fields[0]}' field, choose the matching "
             "suggestion, then its Save / Confirm button. Closing it leaves the item out of the cart"
         )
+
+
+# The one exception to home delivery only: a product page whose add to cart (or stock check) opened a store /
+# location picker before anything is in the cart. The store it sets is for stock checks; delivery is still chosen
+# in the cart and at checkout.
+STORE_PICKER = re.compile(r"\bstores?\b|post\s*code|suburb|\blocation\b", re.IGNORECASE)
+ADD_OR_STOCK_STEP = re.compile(
+    r"\badd(?:ed)?\s+(?:\d+\s+items?\s+)?to\s+(?:cart|bag|basket|trolley)\b|\bcheck\s+(?:stock|availability)\b"
+    r"|\bavailability\b",
+    re.IGNORECASE,
+)
+STORE_CHOICE = re.compile(
+    r"^\s*(?:select|choose|pick|use)\s*$|\b(?:select|choose|set|use|pick)\s+(?:as\s+)?(?:this|my|a|the)?\s*store\b"
+    r"|\bset\s+as\s+my\s+store\b|\bmake\s+(?:this\s+)?my\s+store\b",
+    re.IGNORECASE,
+)
+
+
+def _picker_controls(observed: Observation) -> list[dict[str, Any]]:
+    return [c for c in observed.controls if isinstance(c, dict) and in_open_dialog(c)]
+
+
+def store_picker_for_stock(observed: Observation, context: dict[str, Any]) -> bool:
+    """A retail product page, nothing in the cart, an open dialog that is a store / location picker, and the add to
+    cart or stock check among the last steps (and only picker steps since)."""
+    if context.get("archetype") not in RETAIL_ARCHETYPES or not is_product_page(observed.dom, observed.url):
+        return False
+    adds = context.get("cart_adds")
+    badge = cart_badge(observed.dom)
+    if (isinstance(adds, CartAdds) and adds.url) or (badge is not None and badge[0] > 0) or added_to_cart(observed.dom):
+        return False
+    dialog = _picker_controls(observed)
+    if not any(STORE_PICKER.search(f"{scanned_name(c)} {c.get('label') or ''}") for c in dialog):
+        return False
+    recent = [str(line) for line in context.get("recent_steps") or []]
+    since = next((i for i in range(len(recent) - 1, -1, -1) if ADD_OR_STOCK_STEP.search(recent[i])), None)
+    if since is None:
+        return False
+    return all(POSTCODE_TYPED.search(line) or STORE_CHOICE.search(name) or STORE_PICKER.search(name)
+               for line in recent[since + 1:] if (name := clicked_name(line, None)))
+
+
+POSTCODE_TYPED = re.compile(r"%postcode%", re.IGNORECASE)
+
+
+def allowed_store_choice(instruction: str, target: Any, observed: Observation | None, context: dict[str, Any]) -> bool:
+    """While `store_picker_for_stock` holds: a click on the picker's FIRST store choice ('Select store', 'Set as my
+    store'). Everything else about stores stays refused."""
+    if observed is None or not context.get("store_picker_for_stock") or not CLICK_VERB.search(instruction):
+        return False
+    if not STORE_CHOICE.search(clicked_name(instruction, target)):
+        return False
+    choices = [c for c in _picker_controls(observed) if STORE_CHOICE.search(scanned_name(c))]
+    if not choices:
+        return False
+    xpath = str(getattr(target, "selector", "") or "").removeprefix("xpath=") if target is not None else ""
+    return not xpath or xpath == choices[0].get("xpath")
 
 
 def refuse_newsletter(instruction: str, target: Any, observed: Observation | None) -> None:
@@ -1137,8 +1195,9 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
     url = observed.url if observed is not None else ""
     minimum = bool(dom.get("delivery_minimum") or context.get("delivery_minimum"))
     adds: CartAdds = context.get("cart_adds") or CartAdds()
+    store_ok = allowed_store_choice(instruction, target, observed, context)
     if refusal := (
-        collection_refusal(instruction, target, dom, archetype)
+        (None if store_ok else collection_refusal(instruction, target, dom, archetype))
         or undeliverable.refusal(instruction, target, dom, url, archetype)
         or (adds.refusal(instruction, target, dom, url, minimum) if archetype in RETAIL_ARCHETYPES else None)
         or removal_refusal(instruction, target, dom, archetype)
@@ -2503,6 +2562,7 @@ async def _observe(
         undeliverable.see(elements.dom, elements.url, tracker.product_url)
         adds: CartAdds = context.setdefault("cart_adds", CartAdds())
         adds.see(elements.dom, elements.url, tracker.product_url)
+        context["store_picker_for_stock"] = store_picker_for_stock(elements, context)
     profile = entry.profile
     hint = profile.fallback(tracker.current, tracker.steps_in_current) if profile is not None else ""
     if hint and not context.get("stage_hint"):
@@ -2609,6 +2669,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
             stagnation.record(history[-1] if history else "")
             prev_state = None
             continue
+        context["recent_steps"] = history[-3:]
         elements = await _observe(stagehand, page, entry, context, timeout)
 
         # 1. Are we at checkout? If yes: done.
