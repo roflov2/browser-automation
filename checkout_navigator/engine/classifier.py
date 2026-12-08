@@ -1581,7 +1581,7 @@ def repeat_add_refusal(instruction: str, target: Any, dom: dict[str, Any], arche
     the add, and for any other step."""
     if archetype not in RETAIL_ARCHETYPES or not (evidence := added_to_cart(dom)):
         return None
-    named = _clicked_name(instruction, target)
+    named = clicked_name(instruction, target)
     if not CLICK_VERB.search(instruction or "") or not ADD_TO_CART.search(named) or ADDED_BUTTON.search(named):
         return None
     ways = [_control_name(c) for c in dom.get("controls") or [] if isinstance(c, dict) and is_cart_way(c)]
@@ -1628,7 +1628,7 @@ ADDRESS_CHOICE = re.compile(
 )
 
 
-def _clicked_name(instruction: str, target: Any) -> str:
+def clicked_name(instruction: str, target: Any) -> str:
     """What a click names: its first quoted label, else the target's own name, else the instruction."""
     labels = QUOTED_LABEL.findall(instruction or "")
     target_text = str(getattr(target, "description", "") or "") if target is not None else ""
@@ -1636,7 +1636,7 @@ def _clicked_name(instruction: str, target: Any) -> str:
     return str(labels[0]) if labels else (own.group("name") if own else target_text or instruction or "")
 
 
-def _bare_url(url: str) -> str:
+def bare_url(url: str) -> str:
     parts = urlsplit(url or "")
     return f"{parts.netloc}{parts.path}".rstrip("/").lower()
 
@@ -1656,9 +1656,9 @@ class Undeliverable:
         the last product seen."""
         headings = [str(h).strip() for h in dom.get("headings") or [] if str(h).strip()]
         if url and headings and is_product_page(dom, url):
-            self.names[_bare_url(url)] = headings[0]
+            self.names[bare_url(url)] = headings[0]
         if (said := _not_deliverable_text(dom)) and product_url:
-            self.items[_bare_url(product_url)] = self.names.get(_bare_url(product_url), "")
+            self.items[bare_url(product_url)] = self.names.get(bare_url(product_url), "")
             self.said = said
 
     def _item(self) -> str:
@@ -1677,9 +1677,9 @@ class Undeliverable:
         if archetype not in RETAIL_ARCHETYPES or not self.items:
             return None
         clicking = bool(CLICK_VERB.search(instruction or ""))
-        name = _clicked_name(instruction, target)
-        here = self.names.get(_bare_url(url), "")
-        same_product = _bare_url(url) in self.items or (bool(here) and here in self.items.values())
+        name = clicked_name(instruction, target)
+        here = self.names.get(bare_url(url), "")
+        same_product = bare_url(url) in self.items or (bool(here) and here in self.items.values())
         if clicking and same_product and ADD_TO_CART.search(name) and not REMOVE_ITEM.search(name):
             why = "adding it again will not change that"
         elif not _says_not_deliverable(dom) or REMOVE_ITEM.search(f"{instruction} {name}"):
