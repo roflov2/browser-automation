@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import logging
 import re
@@ -73,6 +74,7 @@ from checkout_navigator.engine.cdp_guard import (
     wait_out_queue,
 )
 from checkout_navigator.engine.classifier import (
+    CARD_KINDS,
     CART_PANEL_BUTTON,
     CLICK_VERB,
     CREATE_ACCOUNT,
@@ -84,6 +86,7 @@ from checkout_navigator.engine.classifier import (
     RETAIL_ARCHETYPES,
     SEPARATORS,
     TYPE_VERB,
+    CheckoutSignals,
     NextAction,
     TypedFields,
     Undeliverable,
@@ -92,6 +95,7 @@ from checkout_navigator.engine.classifier import (
     canonical_placeholders,
     cart_is_empty,
     challenge_as_block,
+    checkout_signals,
     clicked_labels,
     clicked_name,
     collection_refusal,
@@ -101,6 +105,7 @@ from checkout_navigator.engine.classifier import (
     is_at_checkout,
     is_cart_panel,
     names_human_check,
+    payment_options,
     persona_variables,
     popup_kind,
     removal_refusal,
@@ -143,6 +148,7 @@ from checkout_navigator.engine.vision import (
     scaled,
     veto_note,
     wants_step_image,
+    weak_no,
 )
 
 log = logging.getLogger(__name__)
@@ -559,24 +565,141 @@ def _state_key(observed: Observation) -> str:
     return f"{bare_url(observed.url)}|{compute_dom_hash(observed)}"
 
 
+def _page_key(observed: Observation) -> str:
+    """One checkout page for the veto count: its address, its first headings and the names of its fields, without
+    their values. Typing into a field keeps the key; a new checkout step (a new heading, a new set of fields) changes
+    it."""
+    dom = observed.dom
+    fields = sorted({
+        f"{c.get('tag')}:{c.get('type') or c.get('role') or ''}:{str(c.get('label') or '')[:40]}"
+        for c in dom.get("controls") or []
+        if isinstance(c, dict) and c.get("tag") in ("input", "select", "textarea")
+    })  # fmt: skip
+    heads = [str(h) for h in (dom.get("headings_stable") or dom.get("headings") or [])[:3]]
+    digest = hashlib.sha1("\n".join([*heads, *fields]).encode()).hexdigest()[:12]
+    return f"{bare_url(observed.url)}|{digest}"
+
+
+CARD_SIGNALS = frozenset({"card_number", "cvv", "expiry", "card_input"})
+# What a screenshot of open card fields can still be read as, and is then believed: not a checkout step at all.
+NOT_A_CHECKOUT_STEP = ("login", "cart", "product_or_listing")
+CHOICE_SIGNALS = frozenset({"payment_choices", "payment_options"})
+
+
+def _dom_signals(observed: Observation) -> CheckoutSignals:
+    """The payment signals of the scan alone (its shown frames, fields and buttons): no page call."""
+    frames = [" ".join(str(f.get(k) or "") for k in ("src", "name", "title"))
+              for f in observed.dom.get("iframes") or [] if isinstance(f, dict) and f.get("visible", True)]  # fmt: skip
+    return checkout_signals(frames, observed, observed.url)
+
+
+def _card_fields(observed: Observation) -> list[dict[str, Any]]:
+    """The page's own card fields (card number, expiry, CVV, cardholder name), in page order."""
+    out = []
+    for control in observed.dom.get("controls") or []:
+        if not isinstance(control, dict) or control.get("tag") not in ("input", "select", "textarea"):
+            continue
+        label = f"{control.get('label') or ''} {control.get('text') or ''}"
+        if any(name != "billing_postcode" and pattern.search(label) for name, pattern in CARD_KINDS) or CARDHOLDER.search(
+            label
+        ):
+            out.append(control)
+    return out
+
+
+CARDHOLDER = re.compile(r"card\s*holder|name\s+on\s+(?:the\s+)?card", re.IGNORECASE)
+
+
+def _found_text(observed: Observation) -> str:
+    """What the page's own fields say about payment, for the check's text: card field names, then payment kinds."""
+    names = [f"'{scanned_name(c)[:40]}'" for c in _card_fields(observed)[:4] if scanned_name(c)]
+    kinds = sorted(payment_options(observed.dom))
+    if kinds:
+        names.append("payment choices: " + ", ".join(kinds))
+    return ", ".join(names)
+
+
+# Scroll the strongest payment signal into view: the first card field (by xpath), else a card or payment frame, else
+# a payment heading. Returns the scroll position before, or null when there was nothing to scroll to.
+JS_SCROLL_TO_PAYMENT = r"""(xpaths => {
+    const before = window.scrollY;
+    const shown = el => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    let target = null;
+    for (const xp of xpaths) {
+        const el = document.evaluate(xp, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+        if (el && shown(el)) { target = el; break; }
+    }
+    if (!target) target = Array.from(document.querySelectorAll('iframe')).find(f => shown(f)
+        && /card|stripe|adyen|braintree|cybersource|payment|checkout\.com/i.test(`${f.src} ${f.title} ${f.name}`)) || null;
+    if (!target) target = Array.from(document.querySelectorAll('h1, h2, h3, h4, legend, [role="heading"]')).find(h => shown(h)
+        && /^\s*(?:\d+\.?\s*)?(?:secure\s+)?payment\b/i.test(h.innerText || '')) || null;
+    if (!target) return null;
+    target.scrollIntoView({block: 'center', inline: 'nearest'});
+    return before;
+})"""
+
+
+async def _payment_shot(page: Any, observed: Observation) -> bytes | None:
+    """A screenshot taken with the page's strongest payment signal in view (a card field, a card frame, the payment
+    heading), then the page scrolled back. None when there is nothing to scroll to or the screenshot fails: the
+    viewport the scan saw can have the card fields above or below it."""
+    xpaths = [str(c.get("xpath")) for c in _card_fields(observed) if c.get("xpath") and not c.get("in_frame")]
+    try:
+        before = await safe_evaluate(page, f"({JS_SCROLL_TO_PAYMENT})({json.dumps(xpaths)})", default=None)
+    except Exception as error:  # noqa: BLE001 - the step's own screenshot is used instead
+        log.debug("  Could not scroll to the payment signal: %r", error)
+        return None
+    if not isinstance(before, int | float):
+        return None
+    await asyncio.sleep(0.3)
+    jpeg = await capture(page)
+    await safe_evaluate(page, f"window.scrollTo(0, {float(before)})", default=None)
+    return jpeg
+
+
 async def _vision_vetoes(
     page: Any, context: dict[str, Any], observed: Observation, source: str, step: int, why: str, history: list[str]
 ) -> tuple[bool, str]:
     """For a DONE the page reached (its payment signals, the model's stop before a pay button, the safety brake): the
-    screenshot check. Returns (vetoed, confirmed_by). A veto writes a history note once per page state; with no
-    check, a failed one, or no vetoes left, the DONE stands ('dom')."""
+    screenshot check. Returns (vetoed, confirmed_by). The screenshot is taken with the strongest payment signal
+    scrolled into view, and the check is told what the page's fields say. A veto writes a history note once per page
+    and spends one of the run's vetoes once per page (typing into its fields does not spend more); the verdict is
+    asked again only when the payment signals change. A 'no' that still says the page is the payment page, or quotes
+    a payment element, does not veto card fields or payment choices beside a pay button. With no check, a failed one,
+    or no vetoes left, the DONE stands ('dom')."""
     gate = _gate(context)
     if gate is None:
         return False, "dom"
-    key = _state_key(observed)
-    fresh = key not in gate.verdicts
-    jpeg = context.get("step_jpeg") if source == "wall" else None  # the step's own screenshot, same moment
-    answer = await gate.judge(page, key, observed.url, source, step, why, jpeg)
+    signals = _dom_signals(observed)
+    page_key = _page_key(observed)
+    key = f"{page_key}|{signals.summary()}"
+    jpeg = None
+    if key not in gate.verdicts:
+        jpeg = await _payment_shot(page, observed)
+        if jpeg is None and source == "wall":
+            jpeg = context.get("step_jpeg")  # the step's own screenshot, same moment
+    answer = await gate.judge(page, key, observed.url, source, step, why, jpeg, _found_text(observed))
     if answer == "open":
         return False, "dom+vision"
     if answer == "unknown":
         return False, "dom"
-    if not (gate.veto() if fresh else gate.vetoes_left):
+    inputs, actions = set(signals.input_signals), set(signals.action_signals)
+    card = bool(CARD_SIGNALS & inputs)
+    choices_and_pay = bool(CHOICE_SIGNALS & inputs) and bool(actions)
+    verdict = gate.details.get(key)
+    if card and verdict is not None and verdict.page_is not in NOT_A_CHECKOUT_STEP:
+        # Card fields are the strongest signal, and the screenshot was taken with them in view: a 'no' that reads the
+        # page as a contact or delivery step (the address block above or below the card form) does not veto them.
+        log.info("  The screenshot check said not open (%s), but the page's card fields are open: the DONE stands",
+                 verdict.page_is)  # fmt: skip
+        return False, "dom:card_fields"
+    if choices_and_pay and weak_no(verdict):
+        log.info("  The screenshot check said not open, but named the payment page or its elements beside payment "
+                 "choices and a pay button: the DONE stands")  # fmt: skip
+        return False, "dom:payment_choices"
+    fresh = page_key not in gate.vetoed_pages
+    if not gate.veto(page_key):
         log.info("  The screenshot says this is not the payment step, but %d vetoes are spent: the page decides",
                  MAX_VETOES)  # fmt: skip
         return False, "dom"
