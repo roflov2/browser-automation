@@ -1495,13 +1495,18 @@ JS_SCAN = (
     // Controls inside open shadow roots (a size picker or buy box drawn by a web component): listed like the others,
     // with a shadow-hop xpath ('/html[1]/body[1]/hp-product[1]//div[1]/button[1]': '//' enters the host's shadow
     // root), the form Stagehand resolves and SHADOW_XPATH below resolves for the page scripts.
+    // Past 300, the walk goes on for add to cart / buy now buttons only: a header component of hundreds of links came
+    // before the buy box.
+    const BUY_WORDS = /\badd(?:ed)?\s+to\s+(?:my\s+|your\s+|the\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)\b|\bbuy\s+(?:it\s+)?now\b/i;
+    const isBuy = el => BUY_WORDS.test(`${el.innerText || el.value || ''} ${el.getAttribute('aria-label') || ''}`);
     const shadowFound = [];
-    const walkShadows = root => {
+    const walkShadows = (root, depth = 0) => {
+        if (depth > 30) return;
         for (const host of root.querySelectorAll('*')) {
             if (!host.shadowRoot) continue;
-            for (const el of host.shadowRoot.querySelectorAll(sel)) if (vis(el)) shadowFound.push(el);
-            walkShadows(host.shadowRoot);
-            if (shadowFound.length >= 300) return;
+            for (const el of host.shadowRoot.querySelectorAll(sel))
+                if ((shadowFound.length < 300 || isBuy(el)) && vis(el) && shadowFound.length < 400) shadowFound.push(el);
+            walkShadows(host.shadowRoot, depth + 1);
         }
     };
     try { walkShadows(document); } catch (e) {}
@@ -1612,7 +1617,7 @@ JS_SCAN = (
             seen.push([el, doc, proxy]);
         }
     }
-    for (const el of shadowFound) if (seen.length < 3000) seen.push([el, document, null]);
+    for (const el of shadowFound) if (seen.length < 3000 || isBuy(el)) seen.push([el, document, null]);
     // A tab or option drawn as a plain element with only a pointer cursor: <div class="tab"> ('Click & Collect |
     // Standard Delivery | Fast Delivery' over a cart whose checkout waits for one of them), <li class="size-item">
     // ('4 | 6 | 8' on a product that says 'Please select a size'), an add-new tile. No tag, role, tabindex or onclick names it, so the
@@ -1673,8 +1678,10 @@ JS_SCAN = (
         const CART_WORD = /\b(?:cart|bag|basket|trolley)\b/i;
         const headerCart = seen.filter(([el, doc]) => doc === document && el.closest(CHROME_SEL)
             && CART_WORD.test(`${el.getAttribute('aria-label') || ''} ${el.innerText || ''}`)).slice(0, 3);
-        const panelSet = new Set([...panel, ...headerCart]);
-        const first = [...panel, ...headerCart.filter(pair => !panel.includes(pair)),
+        // The product's own add to cart / buy now, wherever it is: a long page's controls took every place before it.
+        const buy = seen.filter(([el, doc]) => doc === document && !el.closest(CHROME_SEL) && isBuy(el)).slice(0, 4);
+        const panelSet = new Set([...panel, ...headerCart, ...buy]);
+        const first = [...panel, ...[...headerCart, ...buy].filter(pair => !panel.includes(pair)),
                        ...seen.filter(pair => !panelSet.has(pair) && onScreen(pair))].slice(0, 120);
         const firstSet = new Set(first);
         const rest = seen.filter(pair => !firstSet.has(pair)), room = 200 - first.length;
