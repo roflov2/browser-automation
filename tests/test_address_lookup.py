@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -14,7 +15,7 @@ from browser_page import needs_chrome, on_page
 from checkout_navigator.config import NavigatorConfig, address_parts
 from checkout_navigator.engine import navigator
 from checkout_navigator.engine.cdp_guard import Observation, SelfExplainedRefusal, address_controls, mark_visible
-from checkout_navigator.engine.classifier import NextAction
+from checkout_navigator.engine.classifier import DECISION_PROMPT, NextAction, street_part_refusal
 from checkout_navigator.engine.navigator import (
     AddressFollowUp,
     keep_typed_text,
@@ -215,9 +216,11 @@ def test_typed_value_reads_placeholders_and_literals() -> None:
 
 
 def test_the_address_parts_come_from_the_default_address() -> None:
-    assert address_parts(ADDRESS) == {"street_address": "1 Jeffcott Place", "suburb": "Latham", "state": "ACT",
+    assert address_parts(ADDRESS) == {"street_address": "1 Jeffcott Place", "street_number": "1",
+                                      "street_name": "Jeffcott Place", "suburb": "Latham", "state": "ACT",
                                       "postcode": "2615"}  # fmt: skip
-    assert address_parts("Unit 3/12 Smith St, Sydney, NSW 2000")["suburb"] == "Sydney"
+    unit = address_parts("Unit 3/12 Smith St, Sydney, NSW 2000")
+    assert unit["suburb"] == "Sydney" and "street_number" not in unit
     assert address_parts("somewhere") == {}
     persona = NavigatorConfig().context()["persona"]
     assert persona["postcode"] == "2615"
@@ -279,3 +282,27 @@ def test_clicking_the_manual_link_switches_to_typing_the_parts(monkeypatch: pyte
     assert history[0] == "step 5: Click the manual address link 'Enter address manually' -> ok"
     assert history[1].startswith("step 5: The address is entered by hand now")
     assert context["address_manual"] and not context["address_pending"]
+
+
+@pytest.mark.parametrize(
+    ("instruction", "field", "part"),
+    [("Type %street_address% into the 'Street number' field", "'Street number' textbox", "%street_number%"),
+     ("Type %address% into the 'House no.' field", "'House no.' textbox", "%street_number%"),
+     ("Type %street_address% into the 'Street name' field", "'Street name' textbox", "%street_name%")],
+)  # fmt: skip
+def test_the_whole_street_line_is_refused_in_a_number_or_name_field(instruction: str, field: str, part: str) -> None:
+    persona = NavigatorConfig().context()["persona"]
+    target = SimpleNamespace(description=field, method="fill", selector="xpath=/html/body/input[1]", arguments=[])
+    with pytest.raises(SelfExplainedRefusal, match=f"type {part} into it"):
+        asyncio.run(navigator.do_step(None, None, NextAction(instruction=instruction, target=target),
+                                      {"persona": persona}, Observation()))  # fmt: skip
+
+
+def test_the_street_line_in_a_street_address_field_is_not() -> None:
+    persona = NavigatorConfig().context()["persona"]
+    assert street_part_refusal("Type %street_address% into the 'Street address' field", None, persona) is None
+    assert street_part_refusal("Type %street_number% into the 'Street number' field", None, persona) is None
+
+
+def test_the_prompt_names_the_split_street_placeholders() -> None:
+    assert "%street_number% and %street_name%" in DECISION_PROMPT

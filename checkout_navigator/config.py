@@ -156,17 +156,26 @@ ADDRESS_TAIL = re.compile(
 STATE_POSTCODE = re.compile(r"^(?:ACT|NSW|NT|QLD|SA|TAS|VIC|WA)\s+\d{4}$", re.IGNORECASE)
 
 
+# A street line's number and name, for a form that asks for them in two fields ('1 Jeffcott Place' -> '1', 'Jeffcott
+# Place'). A line that starts any other way ('Unit 3/12 Smith St') is not split.
+STREET_SPLIT = re.compile(r"^(?P<number>\d+[a-z]?(?:[-/]\d+[a-z]?)?)\s+(?P<name>\D.*)$", re.IGNORECASE)
+
+
 def address_parts(address: str) -> dict[str, str]:
     """The parts a form without an address lookup (or its 'Enter address manually' mode) asks for, typed as
-    %street_address%, %suburb%, %state% and %postcode%: '1 Jeffcott Place, Latham ACT 2615' -> street_address '1
-    Jeffcott Place', suburb 'Latham', state 'ACT', postcode '2615'. {} when the address does not read that way."""
+    %street_address% (or %street_number% and %street_name%), %suburb%, %state% and %postcode%: '1 Jeffcott Place,
+    Latham ACT 2615' -> street_address '1 Jeffcott Place', street_number '1', street_name 'Jeffcott Place', suburb
+    'Latham', state 'ACT', postcode '2615'. {} when the address does not read that way."""
     parts = [" ".join(p.split()) for p in address.split(",") if p.strip()]
     if len(parts) >= 3 and STATE_POSTCODE.match(parts[-1]):  # '..., Sydney, NSW 2000'
         parts = [*parts[:-2], f"{parts[-2]} {parts[-1]}"]
     if len(parts) < 2 or (match := ADDRESS_TAIL.match(parts[-1])) is None:
         return {}
+    street = ", ".join(parts[:-1])
+    split = STREET_SPLIT.match(street)
     return {
-        "street_address": ", ".join(parts[:-1]),
+        "street_address": street,
+        **({"street_number": split.group("number"), "street_name": split.group("name")} if split else {}),
         "suburb": match.group("suburb").strip(),
         "state": match.group("state").upper(),
         "postcode": match.group("postcode"),
