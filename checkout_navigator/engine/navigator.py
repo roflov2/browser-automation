@@ -84,6 +84,7 @@ from checkout_navigator.engine.classifier import (
     SEPARATORS,
     TYPE_VERB,
     NextAction,
+    TypedFields,
     Undeliverable,
     address_part_refusal,
     bare_url,
@@ -1725,6 +1726,8 @@ def _record_step(
     quick.record(decision, history_line, elements)
     if isinstance(adds := context.get("cart_adds"), CartAdds):
         adds.clicked(decision, url)
+    if isinstance(typed := context.get("typed_fields"), TypedFields):
+        typed.record(decision, elements)
 
 
 LATE_RENDER_S = 2.0
@@ -2563,6 +2566,7 @@ async def _observe(
         adds: CartAdds = context.setdefault("cart_adds", CartAdds())
         adds.see(elements.dom, elements.url, tracker.product_url)
         context["store_picker_for_stock"] = store_picker_for_stock(elements, context)
+        context.setdefault("typed_fields", TypedFields()).see(elements)
     profile = entry.profile
     hint = profile.fallback(tracker.current, tracker.steps_in_current) if profile is not None else ""
     if hint and not context.get("stage_hint"):

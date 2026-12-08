@@ -1159,7 +1159,8 @@ def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
                                                      str(context.get("delivery_minimum") or "")),
                                location_way_line(observed.dom),
                                STORE_FOR_STOCK_LINE if context.get("store_picker_for_stock") else "",
-                               (context.get("undeliverable") or Undeliverable()).line(context.get("archetype")))
+                               (context.get("undeliverable") or Undeliverable()).line(context.get("archetype")),
+                               (context.get("typed_fields") or TypedFields()).line())
              if line]  # fmt: skip
     if lines:
         return "\n".join(lines if state == NOTHING_FOUND else [state, *lines])
@@ -1657,6 +1658,60 @@ ADDRESS_CHOICE = re.compile(
     r"|\b(?:standard|express|regular|economy)\s+(?:shipping|delivery)\b|^\s*deliver(?:y)?\s*$",
     re.IGNORECASE,
 )
+
+
+TYPED_METHODS = frozenset({"fill", "type"})
+SEARCH_LIKE = re.compile(r"\bsearch\b|\bpromo|\bcoupon|\bvoucher|\bgift\s*card", re.IGNORECASE)
+
+
+def _field_key(control: dict[str, Any]) -> str:
+    label = str(control.get("label") or "").split(" | ")[-1]
+    return " ".join(label.lower().split())
+
+
+@dataclass
+class TypedFields:
+    """The fields typed into on this page, to tell the model when the page empties them again: one checkout re-drew
+    its guest form after the address lookup and the given and family names it had typed were empty, while the run
+    pressed CONFIRM four times."""
+
+    url: str = ""
+    typed: dict[str, str] = field(default_factory=dict)  # xpath -> the field's label key
+    cleared: list[str] = field(default_factory=list)
+
+    def record(self, decision: Any, observed: Any) -> None:
+        """After a successful step: a typing step's field is remembered."""
+        target = getattr(decision, "target", None)
+        if str(getattr(target, "method", "") or "") not in TYPED_METHODS:
+            return
+        xpath = str(getattr(target, "selector", "") or "").removeprefix("xpath=")
+        control = next((c for c in observed.controls if isinstance(c, dict) and c.get("xpath") == xpath), None)
+        if control is None or control.get("lookup") or str(control.get("type") or "") == "search":
+            return
+        if (key := _field_key(control)) and not SEARCH_LIKE.search(key):
+            if bare_url(observed.url) != self.url:
+                self.url, self.typed = bare_url(observed.url), {}
+            self.typed[xpath] = key
+
+    def see(self, observed: Any) -> None:
+        """One observed page: the remembered fields that are now empty (found by xpath, else by label)."""
+        self.cleared = []
+        if bare_url(observed.url) != self.url:
+            self.url, self.typed = bare_url(observed.url), {}
+            return
+        fields = [c for c in observed.controls if isinstance(c, dict) and c.get("tag") in ("input", "textarea")]
+        for xpath, key in self.typed.items():
+            control = next((c for c in fields if c.get("xpath") == xpath), None) or next(
+                (c for c in fields if _field_key(c) == key), None)
+            if control is not None and not str(control.get("value") or "").strip():
+                self.cleared.append(str(control.get("label") or key).split(" | ")[-1].strip()[:40])
+
+    def line(self) -> str:
+        if not self.cleared:
+            return ""
+        names = ", ".join(f"'{n}'" for n in dict.fromkeys(self.cleared))
+        return (f"- Cleared by the page since you typed them: {names}. The form was re-drawn: type them again before "
+                "pressing the step's button")
 
 
 def clicked_name(instruction: str, target: Any) -> str:
