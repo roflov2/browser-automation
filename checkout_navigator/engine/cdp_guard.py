@@ -1693,7 +1693,7 @@ JS_SCAN = (
     // A delivery minimum the order is under (IKEA: 'Shop for $15 or more to qualify for delivery. Spend $8.01 more to
     // qualify for delivery'): only collection is open until it is met. Not a free-delivery nudge ('Spend $87 more to
     // get FREE standard delivery'), which delivery does not need.
-    const DELIVERY_MIN = /(?:spend|add|shop for)\s+(?:another\s+)?\$\s?[\d,.]+(?:\s+or)?\s+more\s+to\s+(?:qualify\s+for|be\s+eligible\s+for|unlock|get)\s+(?!free)(?:home\s+|standard\s+)?delivery\b|minimum\s+(?:order|spend)\s+(?:of\s+)?\$\s?[\d,.]+\s+(?:is\s+required\s+)?(?:for|to\s+qualify\s+for)\s+(?!free)(?:home\s+)?delivery\b/i;
+    const DELIVERY_MIN = /(?:spend|add|shop for)\s+(?:another\s+)?\$\s?[\d,.]+(?:\s+or)?\s+more\s+to\s+(?:qualify\s+for|be\s+eligible\s+for|unlock|get)\s+(?!free)(?:home\s+|standard\s+)?delivery\b|minimum\s+(?:order|spend)\s+(?:of\s+)?\$\s?[\d,.]+\s+(?:is\s+required\s+)?(?:for|to\s+qualify\s+for)\s+(?!free)(?:home\s+)?delivery\b|order\s+must\s+include\s+\$\s?\d[\d,]*(?:\.\d{2})?(?:\s+or\s+more)?(?:\s+of\s+shippable\s+items)?|minimum\s+order\s+(?:of\s+|is\s+)?\$\s?\d[\d,]*(?:\.\d{2})?(?![\d,]|\.\d)(?!\s+(?:for|to\s+get|to\s+unlock)\s+free)/i;
     // A payment step whose heading is a styled <div> ('5. PAYMENT METHODS' in a checkout accordion) and whose options
     // are tiles the scan does not list: the text of the block right after the heading, if it shows (a collapsed
     // step's block is display: none, so it reads empty).
