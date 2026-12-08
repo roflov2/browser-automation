@@ -1104,7 +1104,7 @@ JS_CHOICE = r"""
         return label && label.control && isChoice(label.control) ? label.control : null;
     };
 """
-JS_POPUP = r"""
+JS_CLOSE_CONTROL = r"""
     const CLOSE_TEXT = /^(×|✕|✖|x|close|dismiss|no thanks|not now|maybe later)$/i;
     // 'close' or 'dismiss' as a word of an id, class, name or data-* value: slide-panel-close-button, btnClose,
     // closeIcon. Not 'closed', 'disclose' or 'enclosure'.
@@ -1126,6 +1126,10 @@ JS_POPUP = r"""
         return Array.from(el.attributes).some(a =>
             (a.name === 'id' || a.name === 'class' || a.name === 'name' || a.name.startsWith('data-')) && CLOSE_ATTR.test(a.value));
     };
+"""
+JS_POPUP = (
+    JS_CLOSE_CONTROL
+    + r"""
     const SEARCH_BOX = 'input[type="search"], [role="search"], [role="searchbox"], input[name*="search" i], input[placeholder*="search" i]';
     const CART_LINK = /\b(cart|bag|basket|trolley)\b/i;
     const POPUP_BUTTONS = 'button, a, [role="button"]';
@@ -1292,6 +1296,7 @@ JS_POPUP = r"""
         return found;
     };
 """
+)
 
 # Everything the classifier and the stagnation guard need, read in one evaluate. Iframes are read from their
 # parent (src/name/title work across origins); same-origin frames are descended into for controls.
@@ -2245,6 +2250,9 @@ async def action_blocked(page: Any, action: Any) -> str:
     return (await actions_checked(page, [action], clickable_limit=1))[1].get(0, "")
 
 
+COVER_CLOSE = re.compile(r"\(its close: '(.+?)'\)$")
+
+
 async def _refuse_if_blocked(page: Any, action: Any) -> None:
     """TargetNotClickable for a target covered by a popup or off-screen (a closed panel, or a carousel slide): the
     click would land on the popup or on nothing. Hidden targets are left to Stagehand (it may still reach them)."""
@@ -2252,6 +2260,10 @@ async def _refuse_if_blocked(page: Any, action: Any) -> None:
     name = _short_description(action)
     if reason.startswith("covered by"):
         log.info("  Not acting: %r is %s", name, reason)
+        if (close := COVER_CLOSE.search(reason)) is not None:
+            raise TargetNotClickable(
+                f"the target is {reason}: click that box's close '{close.group(1)}' first, then this target again"
+            )
         raise TargetNotClickable(f"the target is {reason}; choose an element that is not flagged NOT CLICKABLE")
     if reason == OFF_SCREEN_IN_CAROUSEL:
         log.info("  Not acting: %r is off-screen in a carousel", name)
@@ -2510,7 +2522,27 @@ JS_ELEMENTS_UNAVAILABLE = (
 # aria-hidden alone does not count: a closed modal can leave it on a page whose controls still work.
 JS_CLICKABLE = (
     JS_CAROUSEL
+    + JS_CLOSE_CONTROL
     + r"""
+    // The close control of a box covering the target: a close button inside it, else one drawn over its box (an 'x'
+    // placed beside the banner rather than in it). Its name, or '' when it has none.
+    const closeOf = (cover, doc) => {
+        const name = c => {
+            const own = (c.innerText || '').replace(/\s+/g, ' ').trim();
+            const label = (c.getAttribute('aria-label') || c.getAttribute('title') || '').trim();
+            return (/[a-z0-9]/i.test(own) ? own : '') || label || own || 'x';  // a worded label over a bare '×'
+        };
+        const shown = c => { const b = c.getBoundingClientRect(); return b.width >= 1 && b.height >= 1; };
+        const QUERY = 'button, [role="button"], a, [aria-label], ' + CLOSE_ICON;
+        for (const c of cover.querySelectorAll(QUERY)) if (shown(c) && isCloseControl(c)) return name(c).slice(0, 30);
+        const r = cover.getBoundingClientRect();
+        for (const c of doc.querySelectorAll(QUERY)) {
+            if (!shown(c) || !isCloseControl(c)) continue;
+            const b = c.getBoundingClientRect(), cx = (b.left + b.right) / 2, cy = (b.top + b.bottom) / 2;
+            if (cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom) return name(c).slice(0, 30);
+        }
+        return '';
+    };
     // A slide off-screen in a carousel that is on screen, `clipper` being the ancestor whose edge it is past (null:
     // the viewport's).
     const offScreenInCarousel = (el, clipper, view) => {
@@ -2598,6 +2630,8 @@ JS_CLICKABLE = (
                     const text = clean(cover.innerText || cover.getAttribute('aria-label') || '').slice(0, 40);
                     const framed = !text && cover.querySelector('iframe');
                     reason = `covered by '${text || (framed ? 'a popup in a frame; close it first' : 'a fixed element')}'`;
+                    const close = closeOf(cover, doc);
+                    if (close) reason += ` (its close: '${close}')`;
                 }
             }
         } finally {
