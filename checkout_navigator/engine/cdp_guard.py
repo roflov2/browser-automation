@@ -1593,9 +1593,24 @@ JS_SCAN = (
     const isRequired = f => !!(f.required || f.getAttribute('aria-required') === 'true');
     // A band's own button sends the sign-up ('Go', 'Subscribe'); a checkout step's button moves the order on.
     const STEP_BUTTON = /^\s*(?:continue|next|proceed|check\s*out|checkout|save|confirm|deliver|ship|use\s+this)/i;
+    // An identify-yourself checkout step ('Enter your email address so we can find your account (if you have one) or
+    // help you sign up'): its 'sign up' is not a newsletter's.
+    const ACCOUNT_LOOKUP = /find\s+your\s+.{0,20}account|sign\s+in\s+or\s+(?:create|sign\s*up)|continue\s+as\s+(?:a\s+)?guest|guest\s+check\s*out/i;
+    // A checkout page by its address and its heading or step list ('Guest Checkout', '1. Order Details - 2. Payment'):
+    // nothing on it is a sign-up band.
+    let checkoutPage = null;
+    const onCheckoutPage = () => {
+        if (checkoutPage === null) {
+            const heads = Array.from(document.querySelectorAll('h1, h2, [role="heading"], ol, [class*="progress" i], [class*="step" i]'))
+                .slice(0, 40).map(h => clean(h.innerText || '').slice(0, 200)).join(' | ');
+            checkoutPage = /check-?out/i.test(location.pathname) && /check\s*-?\s*out|\bpayment\b|order\s+details/i.test(heads);
+        }
+        return checkoutPage;
+    };
     const signupBlocks = new Map();
     const signupBlock = el => {
         if (!el.closest('form, section, div, footer, aside') || el.closest('[role="dialog"], [aria-modal="true"]')) return null;
+        if (onCheckoutPage()) return null;
         for (let n = el.parentElement, i = 0; n && n !== document.body && i < 5; n = n.parentElement, i++) {
             if (signupBlocks.has(n)) return signupBlocks.get(n);
             const fields = n.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), select, textarea');
@@ -1608,11 +1623,13 @@ JS_SCAN = (
             if (CHECKOUT_WORDS.test(text)) return null;
             if (emails.length && text.length <= 400 && SIGNUP_WORDS.test(text)) {
                 if (emails.some(f => ORDER_WORDS.test(labelOf(f, document))) || ORDER_WORDS.test(text)) return null;
-                // A required email is the form's own, unless it is a band's one field beside the band's own button
-                // (a loyalty band's '<input required>' and 'Go').
+                if (ACCOUNT_LOOKUP.test(text)) return null;
+                // A block whose own button moves a step on ('Next', 'Continue') is a checkout step, required email or
+                // not; a required email is also the form's own unless it is a band's one field beside the band's own
+                // button (a loyalty band's '<input required>' and 'Go').
                 const buttons = Array.from(n.querySelectorAll('button, input[type="submit"], [role="button"]'));
-                const band = fields.length === 1 && buttons.length > 0
-                    && !buttons.some(b => STEP_BUTTON.test(b.innerText || b.value || ''));
+                if (buttons.some(b => STEP_BUTTON.test(b.innerText || b.value || ''))) return null;
+                const band = fields.length === 1 && buttons.length > 0;
                 if (emails.some(isRequired) && !band) return null;
                 signupBlocks.set(n, n); return n;
             }
