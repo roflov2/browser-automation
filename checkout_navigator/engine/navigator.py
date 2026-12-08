@@ -91,6 +91,7 @@ from checkout_navigator.engine.classifier import (
     bare_url,
     canonical_placeholders,
     cart_is_empty,
+    challenge_as_block,
     clicked_labels,
     clicked_name,
     collection_refusal,
@@ -2732,7 +2733,7 @@ async def _after_human_check(
     if not decision.blocked_reason or not names_human_check(decision.blocked_reason) or context.get("headless"):
         return decision
     if not await wait_for_operator_check(page, decision.blocked_reason):
-        return decision
+        return dataclasses.replace(decision, blocked_reason=f"bot check not solved in time: {decision.blocked_reason}")
     history.append(f"step {step}: the page asked for human verification; the operator completed it")
     return dataclasses.replace(decision, blocked_reason=None, stuck=True, reason="the operator passed the human check")
 
@@ -2758,6 +2759,10 @@ async def _decide(
     the step is spent without acting (the model was stuck, or the step needed no act())."""
     hints: dict[str, Any] = context["hints"]
     decision = await determine_next_step(stagehand, elements, history, context)
+    if (challenge := challenge_as_block(decision)) is not decision:
+        history.append(f"step {step}: {decision.instruction} refused: that is a bot challenge: don't touch it; the run "
+                       "waits for the operator or stops")  # fmt: skip
+        decision = challenge
     decision = await _after_human_check(page, step, decision, context, history)
     log.info("Step %d: %s | %s", step + 1, decision.instruction or "", decision.reason)
     context["guard"].note_decision(decision.instruction, decision.reason)
