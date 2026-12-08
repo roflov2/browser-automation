@@ -155,8 +155,64 @@ JS_FRAMES = r"""(() => {
 })()"""
 
 
+# A card that does not pay: a gift card, voucher, loyalty or membership number (and its PIN) is not a payment card.
+NOT_PAYMENT_CARD = re.compile(
+    r"gift|voucher|loyalty|member(?:ship)?|rewards?|club\b|promo", re.IGNORECASE
+)
+
+
 def _card_kinds(text: str) -> set[str]:
+    if NOT_PAYMENT_CARD.search(text):
+        return set()
     return {name for name, pattern in CARD_KINDS if pattern.search(text)}
+
+
+# A button or link that moves on TO the payment step: while one can be pressed, the payment step is not open yet.
+TO_PAYMENT = re.compile(
+    r"^\W*(?:continue|proceed|go)\s+to\s+(?:the\s+)?pay(?:ment)?\b|\bcontinue\s+to\s+pay(?:ment)?\s+"
+    r"(?:details|method|options)\b|^\W*next\s*:?\s*payment\b",
+    re.IGNORECASE,
+)
+# The contact and delivery fields a checkout step asks for before payment.
+CONTACT_FIELD = re.compile(
+    r"first\s*name|last\s*name|surname|full\s*name|e-?mail|phone|mobile|address|street|suburb|post\s*code"
+    r"|postal|\bcity\b",
+    re.IGNORECASE,
+)
+PHONE_FIELD = re.compile(r"phone|mobile", re.IGNORECASE)
+STARRED = re.compile(r"\*\s*$")
+
+
+def _moves_to_payment(dom: dict[str, Any]) -> bool:
+    """A usable 'Continue to payment' button or link is on the page."""
+    return any(
+        isinstance(c, dict) and not c.get("disabled") and not c.get("unavailable")
+        and c.get("tag") in ("button", "a", "input") and c.get("region") not in ("nav", "footer")
+        and any(TO_PAYMENT.search(str(c.get(k) or "")) for k in ("text", "label"))
+        and (c.get("tag") != "input" or str(c.get("type") or "").lower() in ("submit", "button"))
+        for c in dom.get("controls") or []
+    )  # fmt: skip
+
+
+def _unfinished(dom: dict[str, Any]) -> bool:
+    """A field the step still needs is empty: a required one (by attribute, or a label ending in '*'), or a contact /
+    address field with no required mark. A phone field alone does not count: it is often optional."""
+    contact: list[str] = []
+    for c in dom.get("controls") or []:
+        if not isinstance(c, dict) or c.get("tag") not in ("input", "select", "textarea") or c.get("disabled"):
+            continue
+        if str(c.get("type") or "").lower() in TEXT_FIELD_SKIP_TYPES or c.get("region") or c.get("newsletter"):
+            continue
+        if str(c.get("value") or "").strip():
+            continue
+        label = str(c.get("label") or "").strip()
+        if _card_kinds(label):
+            continue  # an empty card field is the payment step itself
+        if c.get("required") or STARRED.search(label):
+            return True
+        if CONTACT_FIELD.search(label):
+            contact.append(label)
+    return any(not PHONE_FIELD.search(label) for label in contact)
 
 
 def _is_payment_button(control: dict[str, Any]) -> bool:
@@ -201,14 +257,13 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
     # While the page still offers 'Continue as guest', its payment heading is a closed step below the contact one and
     # the wallets beside it are express-checkout buttons: two Bunnings runs ended as DONE on 'Contact details' that
     # way. Card fields, a card frame or a pay button still count.
-    options = set() if _offers_guest_checkout(observed.dom) else payment_options(observed.dom)
+    # The same while a 'Continue to payment' button can still be pressed: the payment section below is closed (a
+    # Bunnings guest checkout's contact step ended DONE on it).
+    closed = _offers_guest_checkout(observed.dom) or _moves_to_payment(observed.dom)
+    options = set() if closed else payment_options(observed.dom)
     if len(options) >= 2:
         inputs.add("payment_options")
-    unfinished = any(
-        isinstance(c, dict) and c.get("required") and c.get("tag") in ("input", "select", "textarea")
-        and not str(c.get("value") or "").strip()
-        for c in observed.dom.get("controls") or []
-    )
+    unfinished = _unfinished(observed.dom)
     if len(options) >= PAYMENT_KINDS_FOR_WALL and not unfinished:
         # Under a payment heading, three kinds of payment are the payment step on their own: a checkout listed Apple
         # Pay, cards, PayPal, Afterpay and Zip with no 'Pay' button until one is picked, and the run went on 8 steps.
