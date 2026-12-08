@@ -1063,11 +1063,33 @@ JS_CHOICE = r"""
         && el.getAttribute('role') !== 'checkbox';
     // A native radio or checkbox knows its own state: Priceline hard-codes aria-checked="true" on all three
     // unchosen delivery radios, so the model was told Standard Delivery was already selected.
+    // A size or colour box drawn as a link or button says it is chosen in other ways: aria-current, a whole class token
+    // ('selected', 'active', 'is-selected', 'checked'), the input of the label it is, or the group's own 'Size: 8' /
+    // 'Colour: Black' line naming it. (Every size listed '(not selected)' after it was chosen, and the run re-picked
+    // sizes for 29 steps.)
+    const SELECTED_CLASS = /(?:^|\s)(?:selected|active|is-selected|checked)(?:\s|$)/;
+    const CHOSEN_LINE = /\b(?:size|colou?r)\s*:\s*([^\n:]{1,24})/i;
+    const namedAsChosen = el => {
+        const own = (el.innerText || el.getAttribute('aria-label') || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!own || own.length > 24) return false;
+        for (let n = el.parentElement, i = 0; n && i < 4; n = n.parentElement, i++) {
+            const m = (n.innerText || '').slice(0, 400).match(CHOSEN_LINE);
+            if (m) return m[1].replace(/\s+/g, ' ').trim().toLowerCase() === own;
+        }
+        return false;
+    };
+    const otherwiseChosen = el => {
+        if (el.getAttribute('aria-current') === 'true' || SELECTED_CLASS.test(el.getAttribute('class') || '')) return true;
+        const label = el.tagName === 'LABEL' ? el : el.closest('label');
+        if (label && label.control && label.control.checked) return true;
+        try { if (el.matches(':checked')) return true; } catch (e) {}
+        return namedAsChosen(el);
+    };
     const isChecked = el => (el.tagName === 'INPUT' && /^(radio|checkbox)$/i.test(el.type)) ? el.checked
         : isForward(el) ? false
         : !!(el.checked || el.getAttribute('aria-checked') === 'true'
         || el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true'
-        || ['checked', 'on'].includes(el.getAttribute('data-state') || ''));
+        || ['checked', 'on'].includes(el.getAttribute('data-state') || '') || otherwiseChosen(el));
     const choiceOf = el => {
         if (!el || el.nodeType !== 1) return null;
         if (isChoice(el)) return el;
@@ -2631,12 +2653,14 @@ JS_ELEMENTS_CHECKED = (
         catch (e) { return ['', '', '']; }
         if (!el || el.nodeType !== 1) return ['', '', ''];
         const control = el.closest('button, a, [role="button"], [role="option"], [role="radio"], input, select, label') || el;
-        const unavailable = unavailableReason(control) || (control !== el ? unavailableReason(el) : '');
+        let unavailable = unavailableReason(control) || (control !== el ? unavailableReason(el) : '');
         let blocked = '', twin = '';
         if (i < clickableCount) { try { blocked = clickableReason(el); } catch (e) { blocked = ''; } }
         if (blocked === 'hidden') {
             try { twin = visibleTwin(el) || ''; } catch (e) { twin = ''; }
-            if (twin) blocked = '';
+            // A hidden copy of a usable button (a second 'ADD TO CART' kept for another layout) is not greyed out:
+            // its visible twin is what is pressed.
+            if (twin) { blocked = ''; unavailable = ''; }
         }
         return [unavailable, blocked, twin];
     });
@@ -3030,6 +3054,42 @@ async def _type_into_closed_field(page: Any, action: Any, variables: dict[str, A
     return ActOutcome(True, "typed on the keyboard into a closed address finder and picked its first suggestion", selector)
 
 
+# A step that asks to add to the cart, and a control that only saves the product for later.
+ADD_TO_CART_STEP = re.compile(r"\badd(?:ing)?\s+(?:it\s+|this\s+|the\s+item\s+)?to\s+(?:the\s+|my\s+|your\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)\b", re.IGNORECASE)
+SAVE_FOR_LATER = re.compile(r"wish\s*-?list|favou?rite|\bsave\s+(?:for\s+later|to\s+(?:my\s+)?list|item)\b|\bheart\b|\bsaved\s+items\b",
+                            re.IGNORECASE)  # fmt: skip
+
+
+def refuse_saved_for_later(instruction: str, action: Any) -> None:
+    """observe() answered an add-to-cart step with a wishlist / favourite / save control (the 'Add to wishlist' heart
+    beside the size links, when no add button was listed): refused, before it opens a sign-in drawer."""
+    description = str(getattr(action, "description", "") or "")
+    if ADD_TO_CART_STEP.search(instruction) and SAVE_FOR_LATER.search(description):
+        raise SelfExplainedRefusal(
+            f"the element found for that ('{description[:60]}') saves the product to a wishlist; it does not add it to "
+            "the cart. Choose the product's options (size, colour) first, then scroll to the add-to-cart button"
+        )
+
+
+async def _resolve(
+    stagehand: Any, page: Any, instruction: str, guarded: str, action: Any, options: dict[str, Any],
+    labels: Sequence[str], retail: bool,
+) -> Any:
+    """The element to act on: `action`, else observe()'s first match for the guarded instruction (on a retail order,
+    never a wishlist control for an add-to-cart step), moved to the button or field it sits beside. None when
+    observe() finds nothing."""
+    if action is None:
+        found = await with_frame_retry(lambda: stagehand.observe(guarded, **options), "observe")
+        if not found.data:
+            log.debug("Nothing to act on for %r", instruction)
+            return None
+        action = found.data[0]
+        if retail:
+            refuse_saved_for_later(instruction, action)
+    action = await retarget_click(page, action, labels)
+    return await retarget_typing(page, action)
+
+
 async def cdp_act(
     stagehand: Any,
     page: Any,
@@ -3041,6 +3101,7 @@ async def cdp_act(
     timeout_ms: int = 90_000,
     settle_after: bool = True,
     labels: Sequence[str] = (),
+    retail: bool = False,
 ) -> ActOutcome:
     """One atomic, safety-checked action.
 
@@ -3063,14 +3124,9 @@ async def cdp_act(
     guarded = instruction.rstrip() + NEGATIVE_CONSTRAINT
 
     # 2. Resolve the element.
+    action = await _resolve(stagehand, page, instruction, guarded, action, options, labels, retail)
     if action is None:
-        found = await with_frame_retry(lambda: stagehand.observe(guarded, **options), "observe")
-        if not found.data:
-            log.debug("Nothing to act on for %r", instruction)
-            return ActOutcome(False, "no matching element found")
-        action = found.data[0]
-    action = await retarget_click(page, action, labels)
-    action = await retarget_typing(page, action)
+        return ActOutcome(False, "no matching element found")
 
     # 3. Check the element, then act, retrying once after a detached frame without ever clicking twice.
     await brake_check(page, action, None, never_click)

@@ -1150,6 +1150,7 @@ async def do_step(
             action=action, variables=variables or None, hints=context.get("hints") or {},
             timeout_ms=int(context.get("llm_timeout_ms") or 90_000),
             labels=QUOTED_LABEL.findall(instruction) if CLICK_VERB.search(instruction) else (),
+            retail=context.get("archetype") in RETAIL_ARCHETYPES,
         )  # fmt: skip
     except TargetDisabled as disabled:
         raise SelfExplainedRefusal(disabled_message(disabled.name, observed, context)) from disabled
