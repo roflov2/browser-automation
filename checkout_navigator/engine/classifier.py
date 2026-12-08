@@ -408,7 +408,8 @@ DECISION_PROMPT = (
     "invent one. Never type shopper details yourself (a phone number, an email): always the placeholder. If a field "
     "rejects it, say in your reason what the page says; never make up another value. %street_address%, %suburb% and "
     "%postcode% are only for a form with no address lookup, or after "
-    "'Enter address manually'. Choose list values (title, gender, country, state) by their value.\n\n"
+    "'Enter address manually'; a form that asks for the street number and street name in two fields takes "
+    "%street_number% and %street_name%. Choose list values (title, gender, country, state) by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Form state (from the page itself):\n{form_state}\n"
     "Observed elements (use their [index] as target_index):\n{panel}{elements}\n\n"
@@ -486,7 +487,7 @@ def unknown_placeholder_message(unknown: Sequence[str], persona: dict[str, str])
         if "suburb" in persona:
             message += (
                 " Only on a form with no address lookup (or after 'Enter address manually') are the parts typed: "
-                "%street_address%, %suburb% and %postcode%."
+                "%street_address% (or %street_number% and %street_name% in two fields), %suburb% and %postcode%."
             )
     return message
 
@@ -1272,7 +1273,24 @@ def address_part_message(lookup: dict[str, Any]) -> str:
     )
 
 
-ADDRESS_PART_KEYS = frozenset({"street_address", "suburb", "state", "postcode"})
+ADDRESS_PART_KEYS = frozenset({"street_address", "street_number", "street_name", "suburb", "state", "postcode"})
+# A field for the street number alone, or the street name alone ('Street number', 'House no.', 'Street name').
+STREET_NUMBER_FIELD = re.compile(r"\b(?:street|house|building|unit)\s*(?:no\b\.?|number|#)|^\W*(?:no\.?|number)\W*$",
+                                 re.IGNORECASE)  # fmt: skip
+STREET_NAME_FIELD = re.compile(r"\bstreet\s*name\b", re.IGNORECASE)
+
+
+def street_part_refusal(instruction: str, target: Any, persona: dict[str, str]) -> str | None:
+    """The refusal for typing the whole street line (or the whole address) into a field for its number or its name
+    alone; None otherwise, and when the persona has no split street."""
+    typed = (typed_text(instruction) or "").lower()
+    if typed not in ("%street_address%", "%address%") or "street_number" not in persona:
+        return None
+    field = typed_field(instruction, target)
+    for part, pattern in (("street_number", STREET_NUMBER_FIELD), ("street_name", STREET_NAME_FIELD)):
+        if pattern.search(field):
+            return f"that field takes only the street's {part.split('_')[1]}: type %{part}% into it, not {typed}"
+    return None
 
 
 def address_part_refusal(instruction: str, target: Any, dom: dict[str, Any]) -> str | None:

@@ -99,6 +99,7 @@ from checkout_navigator.engine.classifier import (
     popup_kind,
     removal_refusal,
     repeat_add_refusal,
+    street_part_refusal,
     target_matches_instruction,
     typed_field,
     typed_text,
@@ -1011,38 +1012,47 @@ async def keep_typed_text(page: Any, selector: str, typed: str, lookup: bool = F
 TYPED_ADDRESS = "%address%"
 
 
+def refuse_step(instruction: str, target: Any, observed: Observation | None, context: dict[str, Any]) -> None:
+    """The safety and steering refusals for one step, before anything is done: each raises with the message the model
+    reads next."""
+    refuse_closing_cart_panel(instruction, target, observed)
+    refuse_closing_step_dialog(instruction, target, observed)
+    refuse_closing_location_panel(instruction, target, observed, context)
+    refuse_closing_quick_view(instruction, target, observed, context.get("archetype"))
+    refuse_newsletter(instruction, target, observed)
+    refuse_account_creation(instruction, target)
+    refuse_express_wallet(instruction, target)
+    refuse_account_path(instruction, target, observed)
+    dom = observed.dom if observed is not None else {}
+    archetype = context.get("archetype")
+    undeliverable: Undeliverable = context.get("undeliverable") or Undeliverable()
+    persona: dict[str, str] = context.get("persona") or {}
+    if refusal := (
+        collection_refusal(instruction, target, dom, archetype)
+        or undeliverable.refusal(instruction, target, dom, observed.url if observed else "", archetype)
+        or removal_refusal(instruction, target, dom, archetype)
+        or repeat_add_refusal(instruction, target, dom, archetype)
+    ):
+        raise SelfExplainedRefusal(refusal)
+    if unknown := unknown_placeholders(instruction, persona):
+        # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
+        raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
+    refuse_bad_typing(instruction, target, observed, bool(context.get("address_manual")))
+    refuse_made_up_detail(instruction, target, persona)
+    if street := street_part_refusal(instruction, target, persona):
+        raise SelfExplainedRefusal(street)
+    refuse_optional_field(instruction, target, observed, archetype)
+    refuse_placeholder_value(instruction, target, observed)
+
+
 async def do_step(
     stagehand: Any, page: Any, decision: NextAction, context: dict[str, Any], observed: Observation | None = None
 ) -> bool:
     """Run the model's one safety-checked action. True if it did something. `observed` is the observation the
     decision was made from (its DOM scan and clickable checks feed the refusals below)."""
     instruction = decision.instruction or "Click the primary button that continues to the next step"
-    refuse_closing_cart_panel(instruction, decision.target, observed)
-    refuse_closing_step_dialog(instruction, decision.target, observed)
-    refuse_closing_location_panel(instruction, decision.target, observed, context)
-    refuse_closing_quick_view(instruction, decision.target, observed, context.get("archetype"))
-    refuse_newsletter(instruction, decision.target, observed)
-    refuse_account_creation(instruction, decision.target)
-    refuse_express_wallet(instruction, decision.target)
-    refuse_account_path(instruction, decision.target, observed)
-    dom = observed.dom if observed is not None else {}
-    archetype = context.get("archetype")
-    undeliverable: Undeliverable = context.get("undeliverable") or Undeliverable()
-    if refusal := (
-        collection_refusal(instruction, decision.target, dom, archetype)
-        or undeliverable.refusal(instruction, decision.target, dom, observed.url if observed else "", archetype)
-        or removal_refusal(instruction, decision.target, dom, archetype)
-        or repeat_add_refusal(instruction, decision.target, dom, archetype)
-    ):
-        raise SelfExplainedRefusal(refusal)
+    refuse_step(instruction, decision.target, observed, context)
     persona: dict[str, str] = context.get("persona") or {}
-    if unknown := unknown_placeholders(instruction, persona):
-        # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
-        raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
-    refuse_bad_typing(instruction, decision.target, observed, bool(context.get("address_manual")))
-    refuse_made_up_detail(instruction, decision.target, persona)
-    refuse_optional_field(instruction, decision.target, observed, archetype)
-    refuse_placeholder_value(instruction, decision.target, observed)
     instruction = canonical_placeholders(instruction, persona)  # %EMAIL% -> %email%: Stagehand matches exact case
     variables = persona_variables(instruction, persona)
     action = decision.target
@@ -1935,14 +1945,36 @@ def retry_message(dom: dict[str, Any]) -> str:
     return ""
 
 
+RELOADABLE_STAGES = frozenset({"browse", "product"})
+
+
+def reloadable(dom: dict[str, Any], url: str) -> bool:
+    """A browse or product page, which a reload loses nothing on; not a cart or any checkout page."""
+    return page_stage(dom, url) in RELOADABLE_STAGES and not on_checkout_page(dom, url)
+
+
+def retry_as_page_error(dom: dict[str, Any], url: str) -> None:
+    """A page that asks to retry and is not reloaded (a checkout, a cart): its request joins the page messages the
+    model reads."""
+    said = retry_message(dom)
+    errors = [str(e) for e in dom.get("page_errors") or []]
+    if said and not reloadable(dom, url) and not any(said in " ".join(e.split()) for e in errors):
+        dom["page_errors"] = [*errors, said]
+
+
 async def _reload_on_retry(
     page: Any, step: int, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
 ) -> bool:
-    """On a retail order, a page that asks to refresh or retry is reloaded once (per page) before anything else.
-    True if it was (this step's action)."""
+    """On a retail order, a browse or product page that asks to refresh or retry is reloaded once (per page) before
+    anything else. True if it was (this step's action). A checkout page is not reloaded: a reload there wiped the
+    details already typed and the run typed them all again; the page's request reaches the model as a page message
+    (`retry_as_page_error`)."""
     if context.get("archetype") not in RETAIL_ARCHETYPES:
         return False
-    if not (said := retry_message(await scan_dom(page))) or not follow.allow("reload_retry", url := await _url(page)):
+    if not (said := retry_message(dom := await scan_dom(page))):
+        return False
+    url = await _url(page)
+    if not reloadable(dom, url) or not follow.allow("reload_retry", url):
         return False
     log.info("Step %d: the page asks to retry (%r); reloading it once", step + 1, said[:80])
     await page.goto(url)
@@ -2208,6 +2240,7 @@ async def _observe(
     tracker: StageTracker = context["stages"]
     tracker.see(page_stage(elements.dom, elements.url), elements.url)
     if entry.archetype in RETAIL_ARCHETYPES:
+        retry_as_page_error(elements.dom, elements.url)
         undeliverable: Undeliverable = context.setdefault("undeliverable", Undeliverable())
         undeliverable.see(elements.dom, elements.url, tracker.product_url)
     profile = entry.profile
