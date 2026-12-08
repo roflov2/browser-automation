@@ -2564,7 +2564,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         elements = await _observe(stagehand, page, entry, context, timeout)
 
         # 1. Are we at checkout? If yes: done.
-        if await is_at_checkout(page, elements):
+        if await is_at_checkout(page, elements, stagehand):
             await snapshot(page, context, f"step-{step + 1:02d}_checkout-reached")
             return _done("DONE", step, elements.url or await _url(page), history=history, entry=entry)
 
@@ -2596,7 +2596,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
     # The last action may itself have landed on the payment wall: one model-free look before giving up.
     final = Observation(dom=await scan_dom(page), url=await _url(page))
     await snapshot(page, context, "final")
-    if await is_at_checkout(page, final):
+    if await is_at_checkout(page, final, stagehand):
         return _done("DONE", int(context["max_steps"]), final.url, history=history, entry=entry)
     return _done("MAX_STEPS_EXCEEDED", int(context["max_steps"]), final.url, history=history, entry=entry)
 

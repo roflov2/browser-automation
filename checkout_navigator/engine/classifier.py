@@ -27,6 +27,7 @@ from checkout_navigator.engine.cdp_guard import (
     DESCRIBE_LIMIT,
     OWN_NAME,
     Observation,
+    cross_origin_frame_fields,
     final_purchase_match,
     safe_evaluate,
     with_frame_retry,
@@ -259,9 +260,29 @@ async def page_frames(page: Any, dom: dict[str, Any]) -> list[str]:
     ]
 
 
-async def is_at_checkout(page: Any, observed_elements: Observation) -> bool:
-    """True once the page is the terminal payment wall."""
+# A page where a cross-origin frame may hold the checkout form: the scan found a large frame it cannot read, or the
+# address says checkout / payment.
+CHECKOUT_OR_PAYMENT_PATH = re.compile(r"check-?out|payment", re.IGNORECASE)
+
+
+def reads_cross_origin_frames(observed: Observation) -> bool:
+    """A shown frame the scan cannot read, on a page that may be the checkout (`CHECKOUT_OR_PAYMENT_PATH`, or a large
+    unreadable frame)."""
+    unreadable = [f for f in observed.dom.get("iframes") or []
+                  if isinstance(f, dict) and f.get("visible", True) and f.get("readable") is False]  # fmt: skip
+    path = urlsplit(observed.url or "").path
+    return bool(unreadable) and (bool(observed.dom.get("opaque_frame")) or bool(CHECKOUT_OR_PAYMENT_PATH.search(path)))
+
+
+async def is_at_checkout(page: Any, observed_elements: Observation, stagehand: Any = None) -> bool:
+    """True once the page is the terminal payment wall. With `stagehand`, the fields of the page's cross-origin frames
+    count too (read over CDP in each frame's own process), on a page where one may hold the checkout: a cross-border
+    checkout frame showed Card number / Expiry / Security code, and the run reported a block instead."""
     frames = await page_frames(page, observed_elements.dom)
+    if stagehand is not None and reads_cross_origin_frames(observed_elements):
+        shown = [str(f.get("src") or "") for f in observed_elements.dom.get("iframes") or []
+                 if isinstance(f, dict) and f.get("visible", True)]  # fmt: skip
+        frames += await cross_origin_frame_fields(stagehand, observed_elements.url, shown)
     signals = checkout_signals(frames, observed_elements, observed_elements.url)
     if signals.at_checkout:
         log.info("  Checkout reached: %s", signals.summary())
