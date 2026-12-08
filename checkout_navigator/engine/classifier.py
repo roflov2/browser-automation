@@ -1338,6 +1338,13 @@ NOT_AN_OPTION = re.compile(
 ELEMENT_FOR = re.compile(r"['‘\"][^'’\"]+['’\"]\s+(?:[a-z]+\s+){0,2}?[a-z]+\s+for\s+['‘\"]", re.IGNORECASE)
 
 
+def clicked_labels(instruction: str) -> list[str]:
+    """The labels an instruction quotes that name what it acts on. An element list entry, "'Add to Cart' button for
+    'Click & Collect Bonus $5 voucher'", acts on its first label: the one after 'for' is only the text near it."""
+    labels = QUOTED_LABEL.findall(instruction or "")
+    return labels[:1] if ELEMENT_FOR.search(instruction or "") else labels
+
+
 def collection_choice(instruction: str, target: Any = None) -> str | None:
     """What a step chooses that is click and collect, store pickup or a collection point, shortened; None when it
     chooses no such thing. Typing steps never match, and neither do steps that close or decline the offer or only
@@ -1348,11 +1355,7 @@ def collection_choice(instruction: str, target: Any = None) -> str | None:
     chosen = NOT_CHOSEN.sub("", instruction or "")
     if DECLINES.search(chosen):
         return None
-    labels = QUOTED_LABEL.findall(chosen)
-    if ELEMENT_FOR.search(chosen):
-        # An element list entry, "'Add to Cart' button for 'Click & Collect Bonus $5 voucher'": what is clicked is the
-        # first label; the one after 'for' is only the text near it.
-        labels = labels[:1]
+    labels = clicked_labels(chosen)
     texts = list(labels) or [chosen]
     arguments = list(getattr(target, "arguments", None) or []) if target is not None else []
     if str(getattr(target, "method", "") or "") == "selectOptionFromDropdown" and arguments:
