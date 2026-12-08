@@ -1697,7 +1697,7 @@ JS_SCAN = (
     // A payment step whose heading is a styled <div> ('5. PAYMENT METHODS' in a checkout accordion) and whose options
     // are tiles the scan does not list: the text of the block right after the heading, if it shows (a collapsed
     // step's block is display: none, so it reads empty).
-    const PAY_HEAD = /^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?(?:secure\s+)?payment(?:\s+(?:method|methods|details|information|options?))?\s*$/i;
+    const PAY_HEAD = /^\s*(?:\d+\.?\s*)?(?:(?:select|choose)\s+(?:(?:your|a)\s+)?|your\s+)?(?:secure\s+)?payment(?:\s+(?:method|methods|details|information|options?))?\s*:?\s*$/i;
     // The page's chrome, and a footer built from divs (a basket page's 'Payment options' logo row).
     const PAY_SKIP = CHROME_SEL + ', [class*="footer" i], [id*="footer" i]';
     const payWalker = document.body ? document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT) : null;

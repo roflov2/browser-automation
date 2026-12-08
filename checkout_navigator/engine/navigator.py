@@ -111,7 +111,7 @@ from checkout_navigator.engine.dom_elements import (
     in_open_dialog,
 )
 from checkout_navigator.engine.run_guard import RunGuard
-from checkout_navigator.engine.stages import StageTracker, is_aside, page_stage
+from checkout_navigator.engine.stages import StageTracker, has_checkout_form, is_aside, page_stage
 from checkout_navigator.engine.verification import code_requested, remembered, wait_for_code
 
 log = logging.getLogger(__name__)
@@ -1296,6 +1296,15 @@ async def _act(
     return None
 
 
+LATE_RENDER_S = 2.0
+CHECKOUT_URL = re.compile(r"check-?out", re.IGNORECASE)
+
+
+def on_checkout_page(dom: dict[str, Any], url: str) -> bool:
+    """A checkout page: its address says checkout, or it shows a checkout form (stages.has_checkout_form)."""
+    return bool(CHECKOUT_URL.search(urlparse(url).path)) or has_checkout_form(dom)
+
+
 async def _step_note(
     page: Any, done: bool, before: Observation, decision: NextAction, context: dict[str, Any]
 ) -> str:
@@ -1303,6 +1312,14 @@ async def _step_note(
     url_after = await _url(page)
     after = await scan_dom(page) if done and url_after == before.url else {}
     note = _outcome_note(done, before, after, url_after, decision)
+    if note == NO_VISIBLE_EFFECT and on_checkout_page(before.dom, before.url):
+        # A checkout step that swaps its next section in late: 'SAVE AND CONTINUE' was scanned 0.4 s after the click
+        # and saw only the step tabs while the payment section was still rendering, so the run went back and
+        # re-entered its address. One more look, model-free, before the click counts as doing nothing.
+        await asyncio.sleep(LATE_RENDER_S)
+        url_after = await _url(page)
+        later = await scan_dom(page) if url_after == before.url else {}
+        note = _outcome_note(done, before, later, url_after, decision)
     selector = str(context.pop("acted_selector", "") or "")
     if unchosen := str(context.pop("unchosen", "") or ""):
         # The DOM hash changes when the clicked option only gains focus: that is not 'ok'.

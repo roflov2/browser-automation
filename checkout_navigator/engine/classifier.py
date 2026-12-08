@@ -72,9 +72,10 @@ CARD_KINDS = (
 # A payment-method chooser: a heading that is just 'Payment method' / 'Payment' / 'Payment details', and the kinds of
 # payment it offers ('Add a credit or debit card', 'Add your Afterpay account', 'Add PayTo'...). Two or more kinds under
 # such a heading are one input signal; a product page's 'pay with Zip' line has no such heading.
+# 'Select your payment:' too (a checkout's open '5. PAYMENT METHODS' step). JS_SCAN's PAY_HEAD is the same pattern.
 PAYMENT_HEADING = re.compile(
-    r"^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?(?:secure\s+)?payment(?:\s+(?:method|methods|details|information|"
-    r"options?))?\s*$",
+    r"^\s*(?:\d+\.?\s*)?(?:(?:select|choose)\s+(?:(?:your|a)\s+)?|your\s+)?(?:secure\s+)?payment"
+    r"(?:\s+(?:method|methods|details|information|options?))?\s*:?\s*$",
     re.IGNORECASE,
 )
 PAYMENT_OPTION_KINDS = (
@@ -1711,6 +1712,40 @@ def opened_sign_up(reason: str, history: Sequence[str]) -> bool:
     )  # fmt: skip
 
 
+# A block that says a sign-in is needed or there is no guest path.
+NO_GUEST_CLAIM = re.compile(
+    r"sign[\s-]?in|log[\s-]?in|\baccount\b|\bguest\b|register|members?\s+only|password", re.IGNORECASE
+)
+GUEST_STEP_DONE = re.compile(r"^step \d+: (?P<instruction>.+?) -> ok\b")
+STILL_A_GUEST = "you already continued as a guest; finish the form in front of you"
+
+
+def continued_as_guest(history: Sequence[str]) -> str:
+    """The guest-checkout control a click in the run's history chose and that worked ('-> ok'), '' if none did."""
+    for line in history:
+        if (found := GUEST_STEP_DONE.match(line)) is None or not CLICK_VERB.search(found.group("instruction")):
+            continue
+        instruction = found.group("instruction")
+        bare = re.sub(r"^\W*(?:click|press|tap|open)\s+(?:on\s+)?(?:the\s+)?", "", instruction, flags=re.IGNORECASE)
+        for label in [*clicked_labels(instruction), bare]:
+            if GUEST_CHECKOUT.match(label):
+                return label
+    return ""
+
+
+def guest_path_denied(decision: NextActionModel, observed: Observation, history: Sequence[str]) -> str:
+    """For a block that says sign-in is required or no guest path exists, after the run already took the page's
+    guest checkout and with no password field on the page: the guest control it chose. '' otherwise. A checkout's
+    open payment step and a cross-border checkout frame were both reported as 'sign-in required, no guest option'
+    after 'Continue as guest' had worked."""
+    reason = decision.blocked_reason or ""
+    if not NO_GUEST_CLAIM.search(reason) or HUMAN_CHECK.search(reason):
+        return ""
+    if any(str(c.get("type") or "").lower() == "password" for c in observed.controls if isinstance(c, dict)):
+        return ""
+    return continued_as_guest(history)
+
+
 def _blocked_outcome(
     decision: NextActionModel, observed: Observation, context: dict[str, Any], history: Sequence[str] = ()
 ) -> NextAction | None:
@@ -1727,6 +1762,12 @@ def _blocked_outcome(
                  decision.blocked_reason[:120])  # fmt: skip
         return NextAction(stuck=True, reason=f"the last click opened a sign-up panel, which is not the checkout: close it "
                           f"or go back ({decision.blocked_reason[:80]})")  # fmt: skip
+    if guest := guest_path_denied(decision, observed, history):
+        log.info("  blocked_reason %r, but the run already chose %r and the page asks for no password; stuck",
+                 decision.blocked_reason[:120], guest)  # fmt: skip
+        if (guard := context.get("guard")) is not None:
+            guard.note_violation("guest_path_denied")
+        return NextAction(stuck=True, reason=f"{STILL_A_GUEST} ({decision.blocked_reason[:80]})")
     if is_real_block(decision.blocked_reason):
         return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
     if PURCHASE_NEXT.search(decision.blocked_reason) and (button := purchase_button_on_page(observed)) is not None:
