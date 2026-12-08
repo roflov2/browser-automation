@@ -74,6 +74,7 @@ from checkout_navigator.engine.classifier import (
     CART_PANEL_BUTTON,
     CLICK_VERB,
     CREATE_ACCOUNT,
+    GUEST_CHECKOUT,
     NO_TYPED_TEXT,
     PLACEHOLDER,
     QUOTED_LABEL,
@@ -490,9 +491,31 @@ def refuse_account_creation(instruction: str, target: Any) -> None:
         )
 
 
-GUEST_CHECKOUT = re.compile(
-    r"^\W*(?:(?:continue|check\s?out|proceed|shop|buy)\s+as\s+(?:a\s+)?guest|guest\s+check\s?out)\b", re.IGNORECASE
+# An express-checkout wallet or pay-later redirect: it leaves the shop for a third party's sign-in. The run clicked
+# 'Amazon Pay' beside a half-filled billing form, typed the test email into Amazon's sign-in and was sent a one-time code.
+EXPRESS_WALLET = re.compile(
+    r"amazon\s*pay|google\s*pay|\bg\s*pay\b|apple\s*pay|pay\s*pal|shop\s*pay|buy\s+with\s+shop\b"
+    r"|express\s+check\s*-?\s*out|\bklarna\b|\bafterpay\b|\bzip\s*pay\b",
+    re.IGNORECASE,
 )
+EXPRESS_WALLET_REFUSAL = (
+    "that is an express-checkout wallet or pay-later button, which leaves the shop for a third party's sign-in: fill "
+    "in the shop's own form and use its Continue / Checkout button"
+)
+
+
+def refuse_express_wallet(instruction: str, target: Any) -> None:
+    """A click on an express-checkout wallet ('Amazon Pay', 'G Pay', 'PayPal Checkout', 'Buy with Shop Pay') is
+    refused: what is clicked (the first quoted label, or observe()'s target), not why."""
+    if not CLICK_VERB.search(instruction):
+        return
+    labels = QUOTED_LABEL.findall(instruction)
+    named = labels[0] if labels else instruction
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    if EXPRESS_WALLET.search(named) or EXPRESS_WALLET.search(target_text):
+        raise SelfExplainedRefusal(EXPRESS_WALLET_REFUSAL)
+
+
 ACCOUNT_PATH = re.compile(
     r"^\W*(?:(?:sign|log)\s*-?\s*in|continue\s+with\s+(?:(?:your\s+)?e-?mail|google|facebook|apple|phone|mobile)"
     r"|continue\s+to\s+(?:sign|log)\s*-?\s*in)\b",
@@ -853,6 +876,7 @@ async def do_step(
     refuse_closing_location_panel(instruction, decision.target, observed, context)
     refuse_newsletter(instruction, decision.target, observed)
     refuse_account_creation(instruction, decision.target)
+    refuse_express_wallet(instruction, decision.target)
     refuse_account_path(instruction, decision.target, observed)
     dom = observed.dom if observed is not None else {}
     archetype = context.get("archetype")
