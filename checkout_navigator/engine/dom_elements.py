@@ -198,6 +198,12 @@ def is_cart_way(control: dict[str, Any]) -> bool:
     return bool(CART_WAY.search(name)) and not ADD_TO.search(name) and not control.get("disabled")
 
 
+def header_cart(dom: dict[str, Any]) -> dict[str, Any] | None:
+    """The header's cart / bag control (an icon link, or a <span> with only an aria-label), or None."""
+    return next((c for c in dom.get("controls") or [] if isinstance(c, dict) and c.get("region") == "nav"
+                 and c.get("xpath") and CART_NAME.search(_name(c)) and not ADD_TO.search(_name(c))), None)  # fmt: skip
+
+
 def cart_fallback_href(dom: dict[str, Any]) -> str | None:
     """Once the item is in and the page lists no way to the bag (only 'maximum quantity ... in your bag' under a
     greyed-out add button), the address of the page's cart link (the scan's `cart_href`). None otherwise."""
@@ -384,10 +390,11 @@ def _page_copy_first(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [c for c in controls if not (c.get("pinned") and _kind(c) == "button" and _name(c).strip().lower() in on_page)]
 
 
-def _mark_cart_after_add(controls: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Once a control says an item was added to the cart, the header's cart / bag controls are marked
-    `cart_after_add` (ranked as a way forward)."""
-    if not any(ADDED_TO_CART.search(_name(c)) for c in controls):
+def _mark_cart_after_add(controls: list[dict[str, Any]], added: bool = False) -> list[dict[str, Any]]:
+    """Once a control or the page (`added`) says an item was added to the cart, the header's cart / bag controls are
+    marked `cart_after_add` (ranked as a way forward, so the cap on the list keeps them: a header bag drawn as a
+    <span aria-label='1 items currently in your cart'> was cut from every list after the add)."""
+    if not added and not any(ADDED_TO_CART.search(_name(c)) for c in controls):
         return controls
     return [
         {**c, "cart_after_add": True}
@@ -399,7 +406,8 @@ def _mark_cart_after_add(controls: list[dict[str, Any]]) -> list[dict[str, Any]]
 def dom_actions(dom: dict[str, Any], limit: int = MAX_ELEMENTS) -> list[Action]:
     """The scan's controls as ranked observe()-style actions, at most `limit`, one per xpath."""
     controls = [c for c in dom.get("controls") or [] if isinstance(c, dict) and usable(c)]
-    controls = _mark_cart_after_add(_page_copy_first(_one_link_per_card(_mark_facets(_mark_variant_links(controls)))))
+    controls = _mark_cart_after_add(_page_copy_first(_one_link_per_card(_mark_facets(_mark_variant_links(controls)))),
+                                    added=bool(added_to_cart(dom)))
     if added_to_cart(dom):
         controls = [{**c, "cart_way": True} if is_cart_way(c) else c for c in controls]
     ranked = sorted(enumerate(controls), key=lambda ic: (-_score(ic[1]), int(ic[1].get("y") or 0), ic[0]))
