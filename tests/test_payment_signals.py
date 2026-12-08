@@ -10,7 +10,7 @@ import pytest
 from browser_page import needs_chrome, on_page
 
 from checkout_navigator.engine.cdp_guard import Observation, scan_dom
-from checkout_navigator.engine.classifier import PAYMENT_ACTION, checkout_signals
+from checkout_navigator.engine.classifier import PAYMENT_ACTION, checkout_signals, page_frames
 from checkout_navigator.engine.dom_elements import dom_actions
 
 
@@ -194,8 +194,6 @@ SHOWN_CARD_FRAMES = HIDDEN_CARD_FRAMES.replace('style="display:none"', "")
 
 
 async def _signals(page: Any) -> Any:
-    from checkout_navigator.engine.classifier import page_frames
-
     dom = await scan_dom(page)
     return checkout_signals(await page_frames(page, dom), Observation(dom=dom))
 

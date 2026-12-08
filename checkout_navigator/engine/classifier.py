@@ -211,6 +211,17 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
         # Pay, cards, PayPal, Afterpay and Zip with no 'Pay' button until one is picked, and the run went on 8 steps.
         # Not while a required field is empty: a one-page checkout shows its payment choices beside the address form.
         inputs.add("payment_choices")
+    _element_signals(observed, inputs, actions)
+    # A checkout has one total to pay. Several different 'pay $N' amounts are a listing's product cards ('Pay $416.99',
+    # 'Pay $469', 'Pay $649'...): five of them ended a run as DONE on a category page.
+    amounts = {a for a in actions if PAY_AMOUNT.match(a)}
+    if len(amounts) > 1:
+        actions -= amounts
+    return CheckoutSignals(tuple(sorted(processors)), tuple(sorted(inputs)), tuple(sorted(actions)))
+
+
+def _element_signals(observed: Observation, inputs: set[str], actions: set[str]) -> None:
+    """Card fields and pay buttons among the scanned controls and the observed elements, added to the two sets."""
     for control in observed.controls:
         label = f"{control.get('label', '')} {control.get('text', '')}"
         submit = str(control.get("type") or "").lower() in ("submit", "button", "image")
@@ -232,12 +243,6 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
             and (m := PAYMENT_ACTION.search(description)) is not None
         ):
             actions.add(" ".join(m.group(0).lower().split()))
-    # A checkout has one total to pay. Several different 'pay $N' amounts are a listing's product cards ('Pay $416.99',
-    # 'Pay $469', 'Pay $649'...): five of them ended a run as DONE on a category page.
-    amounts = {a for a in actions if PAY_AMOUNT.match(a)}
-    if len(amounts) > 1:
-        actions -= amounts
-    return CheckoutSignals(tuple(sorted(processors)), tuple(sorted(inputs)), tuple(sorted(actions)))
 
 
 async def page_frames(page: Any, dom: dict[str, Any]) -> list[str]:

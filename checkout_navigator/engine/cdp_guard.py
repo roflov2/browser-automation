@@ -1928,6 +1928,29 @@ async def _frame_popup_close(stagehand: Any, options: dict[str, Any]) -> list[An
     return list(result.data or [])[:2]
 
 
+async def _scan_actions(
+    stagehand: Any, page: Any, dom: dict[str, Any], options: dict[str, Any]
+) -> tuple[dict[str, Any], list[Any]]:
+    """The element list built from the scan (and the scan, read again after a frame popup closed), or an empty list
+    when observe() must be asked: controls in shadow DOM, or a frame that holds the page."""
+    shadow = int(dom.get("shadow_controls") or 0)
+    actions: list[Any] = dom_actions(dom, DOM_CANDIDATES) if shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
+    if dom.get("opaque_frame") and len(actions) < FEW_ELEMENTS_BESIDE_A_FRAME:
+        log.info("  a large frame the scan cannot read fills the page (%d other elements); asking observe()",
+                 len(actions))  # fmt: skip
+        actions = []
+    if actions and frame_holds_page(dom):
+        log.info("  a frame holds the page's own controls and the page beside it has few of its own; asking observe()")
+        actions = []
+    if actions and dom.get("frame_popup"):
+        if await _dismiss_frame_popup(page):
+            dom = await scan_dom(page)
+            actions = dom_actions(dom, DOM_CANDIDATES) if shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
+        elif await _first_ask_on(page):
+            actions = [*(await _frame_popup_close(stagehand, options)), *actions]
+    return dom, actions
+
+
 async def cdp_observe(
     stagehand: Any, page: Any, instruction: str = OBSERVE_INSTRUCTION, *, from_dom: bool = False, **options: Any
 ) -> Observation:
@@ -1939,20 +1962,7 @@ async def cdp_observe(
     options.setdefault("timeout", 90_000)
     dom = await scan_dom(page) if from_dom else None
     shadow = int((dom or {}).get("shadow_controls") or 0)
-    actions: list[Any] = dom_actions(dom, DOM_CANDIDATES) if dom and shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
-    if dom and dom.get("opaque_frame") and len(actions) < FEW_ELEMENTS_BESIDE_A_FRAME:
-        log.info("  a large frame the scan cannot read fills the page (%d other elements); asking observe()",
-                 len(actions))  # fmt: skip
-        actions = []
-    if dom and actions and frame_holds_page(dom):
-        log.info("  a frame holds the page's own controls and the page beside it has few of its own; asking observe()")
-        actions = []
-    if from_dom and actions and dom and dom.get("frame_popup"):
-        if await _dismiss_frame_popup(page):
-            dom = await scan_dom(page)
-            actions = dom_actions(dom, DOM_CANDIDATES) if shadow < SHADOW_CONTROLS_FOR_OBSERVE else []
-        elif await _first_ask_on(page):
-            actions = [*(await _frame_popup_close(stagehand, options)), *actions]
+    dom, actions = await _scan_actions(stagehand, page, dom, options) if dom else (dom, [])
     from_scan = bool(from_dom and actions)
     if from_scan:
         log.debug("  elements from the DOM scan: %d (no observe call)", len(actions))

@@ -2044,6 +2044,35 @@ def _decision_end(
     return None
 
 
+async def _decide(
+    stagehand: Any, page: Any, step: int, elements: Observation, context: dict[str, Any],
+    entry: EntryClassification, history: list[str],
+) -> tuple[NextAction | None, dict[str, Any] | None]:
+    """Step 2: the model's decision. Returns (decision to act on, None), (None, the run's end), or (None, None) when
+    the step is spent without acting (the model was stuck, or the step needed no act())."""
+    hints: dict[str, Any] = context["hints"]
+    decision = await determine_next_step(stagehand, elements, history, context)
+    decision = await _after_human_check(page, step, decision, context, history)
+    log.info("Step %d: %s | %s", step + 1, decision.instruction or "", decision.reason)
+    context["guard"].note_decision(decision.instruction, decision.reason)
+    await snapshot(
+        page, context, f"step-{step + 1:02d}_{decision.instruction or ('stuck' if decision.stuck else 'blocked')}"
+    )
+    if (result := await _second_look(page, step, decision, elements, context, history, entry)) is not None:
+        return None, result
+    if (result := _decision_end(decision, step, elements.url, history, entry)) is not None:
+        return None, result
+    if decision.stuck:
+        # Not a CAPTCHA or sign-in wall: the model just saw no way forward. Recover as for stagnation; the step
+        # budget still bounds the loop, so a truly stuck run ends as MAX_STEPS_EXCEEDED.
+        history.append(f"step {step}: model saw no way forward ({decision.reason[:100]}); scrolled to recover")
+        await recover_from_stagnation(page, hints)
+        return None, None
+    if await _without_acting(page, step, decision, hints, history):
+        return None, None
+    return decision, None
+
+
 async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
     """The control loop behind `reach_checkout`."""
     context["hints"] = context.get("hints") or {}  # one dict: site_url is set in it below
@@ -2085,25 +2114,10 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         prev_state = current_state
 
         # 2. If no, what must we do to get there?
-        decision = await determine_next_step(stagehand, elements, history, context)
-        decision = await _after_human_check(page, step, decision, context, history)
-        log.info("Step %d: %s | %s", step + 1, decision.instruction or "", decision.reason)
-        context["guard"].note_decision(decision.instruction, decision.reason)
-        await snapshot(
-            page, context, f"step-{step + 1:02d}_{decision.instruction or ('stuck' if decision.stuck else 'blocked')}"
-        )
-        if (result := await _second_look(page, step, decision, elements, context, history, entry)) is not None:
+        decision, result = await _decide(stagehand, page, step, elements, context, entry, history)
+        if result is not None:
             return result
-        if (result := _decision_end(decision, step, elements.url, history, entry)) is not None:
-            return result
-        if decision.stuck:
-            # Not a CAPTCHA or sign-in wall: the model just saw no way forward. Recover as for stagnation; the step
-            # budget still bounds the loop, so a truly stuck run ends as MAX_STEPS_EXCEEDED.
-            history.append(f"step {step}: model saw no way forward ({decision.reason[:100]}); scrolled to recover")
-            await recover_from_stagnation(page, hints)
-            prev_state = None
-            continue
-        if await _without_acting(page, step, decision, hints, history):
+        if decision is None:  # stuck, or a step that needed no act()
             prev_state = None
             continue
 
