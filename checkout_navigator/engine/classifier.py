@@ -14,7 +14,7 @@ import logging
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,11 +27,12 @@ from checkout_navigator.engine.cdp_guard import (
     DESCRIBE_LIMIT,
     OWN_NAME,
     Observation,
+    cross_origin_frame_fields,
     final_purchase_match,
     safe_evaluate,
     with_frame_retry,
 )
-from checkout_navigator.engine.dom_elements import ADDED_BUTTON, added_to_cart, is_cart_way
+from checkout_navigator.engine.dom_elements import ADDED_BUTTON, added_to_cart, frame_holds_page, is_cart_way
 
 log = logging.getLogger(__name__)
 
@@ -72,9 +73,10 @@ CARD_KINDS = (
 # A payment-method chooser: a heading that is just 'Payment method' / 'Payment' / 'Payment details', and the kinds of
 # payment it offers ('Add a credit or debit card', 'Add your Afterpay account', 'Add PayTo'...). Two or more kinds under
 # such a heading are one input signal; a product page's 'pay with Zip' line has no such heading.
+# 'Select your payment:' too (a checkout's open '5. PAYMENT METHODS' step). JS_SCAN's PAY_HEAD is the same pattern.
 PAYMENT_HEADING = re.compile(
-    r"^\s*(?:\d+\.?\s*)?(?:select\s+(?:a\s+)?|choose\s+(?:a\s+)?|your\s+)?(?:secure\s+)?payment(?:\s+(?:method|methods|details|information|"
-    r"options?))?\s*$",
+    r"^\s*(?:\d+\.?\s*)?(?:(?:select|choose)\s+(?:(?:your|a)\s+)?|your\s+)?(?:secure\s+)?payment"
+    r"(?:\s+(?:method|methods|details|information|options?))?\s*:?\s*$",
     re.IGNORECASE,
 )
 PAYMENT_OPTION_KINDS = (
@@ -211,6 +213,17 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
         # Pay, cards, PayPal, Afterpay and Zip with no 'Pay' button until one is picked, and the run went on 8 steps.
         # Not while a required field is empty: a one-page checkout shows its payment choices beside the address form.
         inputs.add("payment_choices")
+    _element_signals(observed, inputs, actions)
+    # A checkout has one total to pay. Several different 'pay $N' amounts are a listing's product cards ('Pay $416.99',
+    # 'Pay $469', 'Pay $649'...): five of them ended a run as DONE on a category page.
+    amounts = {a for a in actions if PAY_AMOUNT.match(a)}
+    if len(amounts) > 1:
+        actions -= amounts
+    return CheckoutSignals(tuple(sorted(processors)), tuple(sorted(inputs)), tuple(sorted(actions)))
+
+
+def _element_signals(observed: Observation, inputs: set[str], actions: set[str]) -> None:
+    """Card fields and pay buttons among the scanned controls and the observed elements, added to the two sets."""
     for control in observed.controls:
         label = f"{control.get('label', '')} {control.get('text', '')}"
         submit = str(control.get("type") or "").lower() in ("submit", "button", "image")
@@ -232,12 +245,6 @@ def checkout_signals(frames: Sequence[str], observed: Observation, url: str = ""
             and (m := PAYMENT_ACTION.search(description)) is not None
         ):
             actions.add(" ".join(m.group(0).lower().split()))
-    # A checkout has one total to pay. Several different 'pay $N' amounts are a listing's product cards ('Pay $416.99',
-    # 'Pay $469', 'Pay $649'...): five of them ended a run as DONE on a category page.
-    amounts = {a for a in actions if PAY_AMOUNT.match(a)}
-    if len(amounts) > 1:
-        actions -= amounts
-    return CheckoutSignals(tuple(sorted(processors)), tuple(sorted(inputs)), tuple(sorted(actions)))
 
 
 async def page_frames(page: Any, dom: dict[str, Any]) -> list[str]:
@@ -253,9 +260,29 @@ async def page_frames(page: Any, dom: dict[str, Any]) -> list[str]:
     ]
 
 
-async def is_at_checkout(page: Any, observed_elements: Observation) -> bool:
-    """True once the page is the terminal payment wall."""
+# A page where a cross-origin frame may hold the checkout form: the scan found a large frame it cannot read, or the
+# address says checkout / payment.
+CHECKOUT_OR_PAYMENT_PATH = re.compile(r"check-?out|payment", re.IGNORECASE)
+
+
+def reads_cross_origin_frames(observed: Observation) -> bool:
+    """A shown frame the scan cannot read, on a page that may be the checkout (`CHECKOUT_OR_PAYMENT_PATH`, or a large
+    unreadable frame)."""
+    unreadable = [f for f in observed.dom.get("iframes") or []
+                  if isinstance(f, dict) and f.get("visible", True) and f.get("readable") is False]  # fmt: skip
+    path = urlsplit(observed.url or "").path
+    return bool(unreadable) and (bool(observed.dom.get("opaque_frame")) or bool(CHECKOUT_OR_PAYMENT_PATH.search(path)))
+
+
+async def is_at_checkout(page: Any, observed_elements: Observation, stagehand: Any = None) -> bool:
+    """True once the page is the terminal payment wall. With `stagehand`, the fields of the page's cross-origin frames
+    count too (read over CDP in each frame's own process), on a page where one may hold the checkout: a cross-border
+    checkout frame showed Card number / Expiry / Security code, and the run reported a block instead."""
     frames = await page_frames(page, observed_elements.dom)
+    if stagehand is not None and reads_cross_origin_frames(observed_elements):
+        shown = [str(f.get("src") or "") for f in observed_elements.dom.get("iframes") or []
+                 if isinstance(f, dict) and f.get("visible", True)]  # fmt: skip
+        frames += await cross_origin_frame_fields(stagehand, observed_elements.url, shown)
     signals = checkout_signals(frames, observed_elements, observed_elements.url)
     if signals.at_checkout:
         log.info("  Checkout reached: %s", signals.summary())
@@ -402,7 +429,8 @@ DECISION_PROMPT = (
     "invent one. Never type shopper details yourself (a phone number, an email): always the placeholder. If a field "
     "rejects it, say in your reason what the page says; never make up another value. %street_address%, %suburb% and "
     "%postcode% are only for a form with no address lookup, or after "
-    "'Enter address manually'. Choose list values (title, gender, country, state) by their value.\n\n"
+    "'Enter address manually'; a form that asks for the street number and street name in two fields takes "
+    "%street_number% and %street_name%. Choose list values (title, gender, country, state) by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Form state (from the page itself):\n{form_state}\n"
     "Observed elements (use their [index] as target_index):\n{panel}{elements}\n\n"
@@ -480,7 +508,7 @@ def unknown_placeholder_message(unknown: Sequence[str], persona: dict[str, str])
         if "suburb" in persona:
             message += (
                 " Only on a form with no address lookup (or after 'Enter address manually') are the parts typed: "
-                "%street_address%, %suburb% and %postcode%."
+                "%street_address% (or %street_number% and %street_name% in two fields), %suburb% and %postcode%."
             )
     return message
 
@@ -624,7 +652,10 @@ SUBMIT_TEXT = re.compile(r"\b(?:search|find|continue|next|submit|go)\b", re.IGNO
 # Inputs that are not part of the form being filled in (site search, newsletter, codes), or must never be typed.
 NOT_FORM_FIELD = re.compile(
     r"search|newsletter|subscribe|promo|coupon|voucher|gift\s*card|discount|referral|card\s*number|cvv|cvc|expir"
-    r"|security\s*code|quantity|\bqty\b|\bchat\b|ask\s+(?:me|us)|question|feedback",
+    r"|security\s*code|quantity|\bqty\b|\bchat\b|ask\s+(?:me|us)|question|feedback"
+    # A collection panel's store finder ('Find stores near you', 'Enter a pickup location'): home delivery never
+    # needs it, and listed as an empty field it sent the run into store search.
+    r"|\bstores?\b|pick\s*-?\s*up\s+(?:location|point|store)|collection\s+point|click\s*(?:&|and)\s*collect",
     re.IGNORECASE,
 )
 # Disabled buttons that say nothing about a form: carousel and scroller arrows.
@@ -1108,6 +1139,12 @@ def panel_line(observed: Observation) -> str:
     return f"A popup covers the page ('{text}'); its buttons aren't in the list: scroll, or look for its close button."
 
 
+STORE_FOR_STOCK_LINE = (
+    "- Store picker: this sets the store for stock checks only; still choose home delivery in the cart and checkout. "
+    "Type %postcode% into its field and choose the first store, then add the item"
+)
+
+
 def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
     """The form state, with the delivery-method line on a retail checkout that offers home delivery and collection."""
     state = form_state(observed.dom, context.get("persona") or {}, observed.url, bool(context.get("address_pending")))
@@ -1120,7 +1157,11 @@ def _form_state_text(observed: Observation, context: dict[str, Any]) -> str:
     lines = [line for line in ("" if on_product else delivery_method_line(observed.dom, context.get("archetype")),
                                delivery_minimum_line(observed.dom, context.get("archetype"),
                                                      str(context.get("delivery_minimum") or "")),
-                               location_way_line(observed.dom)) if line]  # fmt: skip
+                               location_way_line(observed.dom),
+                               STORE_FOR_STOCK_LINE if context.get("store_picker_for_stock") else "",
+                               (context.get("undeliverable") or Undeliverable()).line(context.get("archetype")),
+                               (context.get("typed_fields") or TypedFields()).line())
+             if line]  # fmt: skip
     if lines:
         return "\n".join(lines if state == NOTHING_FOUND else [state, *lines])
     return state
@@ -1264,7 +1305,24 @@ def address_part_message(lookup: dict[str, Any]) -> str:
     )
 
 
-ADDRESS_PART_KEYS = frozenset({"street_address", "suburb", "state", "postcode"})
+ADDRESS_PART_KEYS = frozenset({"street_address", "street_number", "street_name", "suburb", "state", "postcode"})
+# A field for the street number alone, or the street name alone ('Street number', 'House no.', 'Street name').
+STREET_NUMBER_FIELD = re.compile(r"\b(?:street|house|building|unit)\s*(?:no\b\.?|number|#)|^\W*(?:no\.?|number)\W*$",
+                                 re.IGNORECASE)  # fmt: skip
+STREET_NAME_FIELD = re.compile(r"\bstreet\s*name\b", re.IGNORECASE)
+
+
+def street_part_refusal(instruction: str, target: Any, persona: dict[str, str]) -> str | None:
+    """The refusal for typing the whole street line (or the whole address) into a field for its number or its name
+    alone; None otherwise, and when the persona has no split street."""
+    typed = (typed_text(instruction) or "").lower()
+    if typed not in ("%street_address%", "%address%") or "street_number" not in persona:
+        return None
+    field = typed_field(instruction, target)
+    for part, pattern in (("street_number", STREET_NUMBER_FIELD), ("street_name", STREET_NAME_FIELD)):
+        if pattern.search(field):
+            return f"that field takes only the street's {part.split('_')[1]}: type %{part}% into it, not {typed}"
+    return None
 
 
 def address_part_refusal(instruction: str, target: Any, dom: dict[str, Any]) -> str | None:
@@ -1333,6 +1391,13 @@ NOT_AN_OPTION = re.compile(
 ELEMENT_FOR = re.compile(r"['‘\"][^'’\"]+['’\"]\s+(?:[a-z]+\s+){0,2}?[a-z]+\s+for\s+['‘\"]", re.IGNORECASE)
 
 
+def clicked_labels(instruction: str) -> list[str]:
+    """The labels an instruction quotes that name what it acts on. An element list entry, "'Add to Cart' button for
+    'Click & Collect Bonus $5 voucher'", acts on its first label: the one after 'for' is only the text near it."""
+    labels = QUOTED_LABEL.findall(instruction or "")
+    return labels[:1] if ELEMENT_FOR.search(instruction or "") else labels
+
+
 def collection_choice(instruction: str, target: Any = None) -> str | None:
     """What a step chooses that is click and collect, store pickup or a collection point, shortened; None when it
     chooses no such thing. Typing steps never match, and neither do steps that close or decline the offer or only
@@ -1343,11 +1408,7 @@ def collection_choice(instruction: str, target: Any = None) -> str | None:
     chosen = NOT_CHOSEN.sub("", instruction or "")
     if DECLINES.search(chosen):
         return None
-    labels = QUOTED_LABEL.findall(chosen)
-    if ELEMENT_FOR.search(chosen):
-        # An element list entry, "'Add to Cart' button for 'Click & Collect Bonus $5 voucher'": what is clicked is the
-        # first label; the one after 'for' is only the text near it.
-        labels = labels[:1]
+    labels = clicked_labels(chosen)
     texts = list(labels) or [chosen]
     arguments = list(getattr(target, "arguments", None) or []) if target is not None else []
     if str(getattr(target, "method", "") or "") == "selectOptionFromDropdown" and arguments:
@@ -1552,10 +1613,7 @@ def repeat_add_refusal(instruction: str, target: Any, dom: dict[str, Any], arche
     the add, and for any other step."""
     if archetype not in RETAIL_ARCHETYPES or not (evidence := added_to_cart(dom)):
         return None
-    labels = QUOTED_LABEL.findall(instruction or "")
-    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
-    own = OWN_NAME.match(target_text)
-    named = labels[0] if labels else (own.group("name") if own else target_text or instruction or "")
+    named = clicked_name(instruction, target)
     if not CLICK_VERB.search(instruction or "") or not ADD_TO_CART.search(named) or ADDED_BUTTON.search(named):
         return None
     ways = [_control_name(c) for c in dom.get("controls") or [] if isinstance(c, dict) and is_cart_way(c)]
@@ -1574,14 +1632,151 @@ DELIVERY_TAB = re.compile(r"^\s*(?:home\s+)?deliver(?:y|\s+to\s+(?:me|my\s+addre
 # Please remove them below or select Click & Collect'): removing it is the way on.
 NOT_DELIVERABLE = re.compile(
     r"not\s+(?:available|eligible)\s+for\s+(?:home\s+)?delivery|(?:cannot|can'?t)\s+be\s+(?:delivered|shipped)"
-    r"|unavailable\s+for\s+(?:home\s+)?delivery|collect(?:ion)?[\s-]+only\b",
+    r"|unavailable\s+for\s+(?:home\s+)?delivery|collect(?:ion)?[\s-]+only\b"
+    r"|unable\s+to\s+(?:deliver|ship)\s+(?:it\s+|this\s+(?:item|order)\s+)?to\s+(?:this|the|your)\b",
     re.IGNORECASE,
 )
 
 
-def _says_not_deliverable(dom: dict[str, Any]) -> bool:
+def _not_deliverable_text(dom: dict[str, Any]) -> str:
+    """The page's own words that an item cannot be delivered, or ''."""
     texts = [*(dom.get("page_errors") or []), str(dom.get("overlay_text") or "")]
-    return any(NOT_DELIVERABLE.search(str(t)) for t in texts)
+    return next((str(t) for t in texts if NOT_DELIVERABLE.search(str(t))), "")
+
+
+def _says_not_deliverable(dom: dict[str, Any]) -> bool:
+    return bool(_not_deliverable_text(dom))
+
+
+UNDELIVERABLE_STEER = (
+    "remove it and choose a different kind of product priced over about $10; small cheap items are often collect-only"
+)
+# Typing the delivery address or its parts, and the clicks that choose the address or the delivery method again.
+ADDRESS_TYPED = re.compile(r"%(?:address|street_address|street_number|street_name|suburb|postcode|state)%", re.IGNORECASE)
+ADDRESS_CHOICE = re.compile(
+    r"\b(?:use|deliver\s+to|ship\s+to|save)\s+(?:this\s+)?address\b|\bhome\s+delivery\b"
+    r"|\b(?:standard|express|regular|economy)\s+(?:shipping|delivery)\b|^\s*deliver(?:y)?\s*$",
+    re.IGNORECASE,
+)
+
+
+TYPED_METHODS = frozenset({"fill", "type"})
+SEARCH_LIKE = re.compile(r"\bsearch\b|\bpromo|\bcoupon|\bvoucher|\bgift\s*card", re.IGNORECASE)
+
+
+def _field_key(control: dict[str, Any]) -> str:
+    label = str(control.get("label") or "").split(" | ")[-1]
+    return " ".join(label.lower().split())
+
+
+@dataclass
+class TypedFields:
+    """The fields typed into on this page, to tell the model when the page empties them again: one checkout re-drew
+    its guest form after the address lookup and the given and family names it had typed were empty, while the run
+    pressed CONFIRM four times."""
+
+    url: str = ""
+    typed: dict[str, str] = field(default_factory=dict)  # xpath -> the field's label key
+    cleared: list[str] = field(default_factory=list)
+
+    def record(self, decision: Any, observed: Any) -> None:
+        """After a successful step: a typing step's field is remembered."""
+        target = getattr(decision, "target", None)
+        if str(getattr(target, "method", "") or "") not in TYPED_METHODS:
+            return
+        xpath = str(getattr(target, "selector", "") or "").removeprefix("xpath=")
+        control = next((c for c in observed.controls if isinstance(c, dict) and c.get("xpath") == xpath), None)
+        if control is None or control.get("lookup") or str(control.get("type") or "") == "search":
+            return
+        if (key := _field_key(control)) and not SEARCH_LIKE.search(key):
+            if bare_url(observed.url) != self.url:
+                self.url, self.typed = bare_url(observed.url), {}
+            self.typed[xpath] = key
+
+    def see(self, observed: Any) -> None:
+        """One observed page: the remembered fields that are now empty (found by xpath, else by label)."""
+        self.cleared = []
+        if bare_url(observed.url) != self.url:
+            self.url, self.typed = bare_url(observed.url), {}
+            return
+        fields = [c for c in observed.controls if isinstance(c, dict) and c.get("tag") in ("input", "textarea")]
+        for xpath, key in self.typed.items():
+            control = next((c for c in fields if c.get("xpath") == xpath), None) or next(
+                (c for c in fields if _field_key(c) == key), None)
+            if control is not None and not str(control.get("value") or "").strip():
+                self.cleared.append(str(control.get("label") or key).split(" | ")[-1].strip()[:40])
+
+    def line(self) -> str:
+        if not self.cleared:
+            return ""
+        names = ", ".join(f"'{n}'" for n in dict.fromkeys(self.cleared))
+        return (f"- Cleared by the page since you typed them: {names}. The form was re-drawn: type them again before "
+                "pressing the step's button")
+
+
+def clicked_name(instruction: str, target: Any) -> str:
+    """What a click names: its first quoted label, else the target's own name, else the instruction."""
+    labels = QUOTED_LABEL.findall(instruction or "")
+    target_text = str(getattr(target, "description", "") or "") if target is not None else ""
+    own = OWN_NAME.match(target_text)
+    return str(labels[0]) if labels else (own.group("name") if own else target_text or instruction or "")
+
+
+def bare_url(url: str) -> str:
+    parts = urlsplit(url or "")
+    return f"{parts.netloc}{parts.path}".rstrip("/").lower()
+
+
+@dataclass
+class Undeliverable:
+    """The products a page said cannot be delivered, by product URL. One checkout said 'we are unable to deliver to
+    this address' and the run re-entered the address to the step limit; another run picked three cheap collect-only
+    items in a row; a third site would not ship a $4 item: the item has to change, not the address."""
+
+    names: dict[str, str] = field(default_factory=dict)  # product URL -> the product page's first heading
+    items: dict[str, str] = field(default_factory=dict)  # product URL -> name, of items that cannot be delivered
+    said: str = ""
+
+    def see(self, dom: dict[str, Any], url: str, product_url: str) -> None:
+        """One observed page: a product page's name is remembered; a page saying an item cannot be delivered marks
+        the last product seen."""
+        headings = [str(h).strip() for h in dom.get("headings") or [] if str(h).strip()]
+        if url and headings and is_product_page(dom, url):
+            self.names[bare_url(url)] = headings[0]
+        if (said := _not_deliverable_text(dom)) and product_url:
+            self.items[bare_url(product_url)] = self.names.get(bare_url(product_url), "")
+            self.said = said
+
+    def _item(self) -> str:
+        key, name = next(reversed(self.items.items()))
+        return f"'{name}' ({key})" if name else key
+
+    def line(self, archetype: Any) -> str:
+        """The prompt line once an item could not be delivered; '' before, and off retail."""
+        if archetype not in RETAIL_ARCHETYPES or not self.items:
+            return ""
+        return f"- Not deliverable: the page said '{_shown(self.said, 80)}' for {self._item()}; {UNDELIVERABLE_STEER}"
+
+    def refusal(self, instruction: str, target: Any, dom: dict[str, Any], url: str, archetype: Any) -> str | None:
+        """The refusal for delivering the same item again: adding it again, re-entering the address while the page
+        still says it cannot be delivered, or choosing the address or delivery method again. None otherwise."""
+        if archetype not in RETAIL_ARCHETYPES or not self.items:
+            return None
+        clicking = bool(CLICK_VERB.search(instruction or ""))
+        name = clicked_name(instruction, target)
+        here = self.names.get(bare_url(url), "")
+        same_product = bare_url(url) in self.items or (bool(here) and here in self.items.values())
+        if clicking and same_product and ADD_TO_CART.search(name) and not REMOVE_ITEM.search(name):
+            why = "adding it again will not change that"
+        elif not _says_not_deliverable(dom) or REMOVE_ITEM.search(f"{instruction} {name}"):
+            return None
+        elif TYPE_VERB.search(instruction or "") and ADDRESS_TYPED.search(instruction or ""):
+            why = "entering the address again will not change that"
+        elif clicking and ADDRESS_CHOICE.search(name):
+            why = "choosing the same address or delivery method again will not change that"
+        else:
+            return None
+        return f"{self._item()} cannot be delivered (the page said '{_shown(self.said, 80)}'); {why}: {UNDELIVERABLE_STEER}"
 
 
 def removal_refusal(instruction: str, target: Any, dom: dict[str, Any], archetype: Any) -> str | None:
@@ -1703,6 +1898,61 @@ def opened_sign_up(reason: str, history: Sequence[str]) -> bool:
     )  # fmt: skip
 
 
+# A block that says a sign-in is needed or there is no guest path.
+NO_GUEST_CLAIM = re.compile(
+    r"sign[\s-]?in|log[\s-]?in|\baccount\b|\bguest\b|register|members?\s+only|password", re.IGNORECASE
+)
+GUEST_STEP_DONE = re.compile(r"^step \d+: (?P<instruction>.+?) -> ok\b")
+STILL_A_GUEST = "you already continued as a guest; finish the form in front of you"
+
+
+def continued_as_guest(history: Sequence[str]) -> str:
+    """The guest-checkout control a click in the run's history chose and that worked ('-> ok'), '' if none did."""
+    for line in history:
+        if (found := GUEST_STEP_DONE.match(line)) is None or not CLICK_VERB.search(found.group("instruction")):
+            continue
+        instruction = found.group("instruction")
+        bare = re.sub(r"^\W*(?:click|press|tap|open)\s+(?:on\s+)?(?:the\s+)?", "", instruction, flags=re.IGNORECASE)
+        for label in [*clicked_labels(instruction), bare]:
+            if GUEST_CHECKOUT.match(label):
+                return label
+    return ""
+
+
+def guest_path_denied(decision: NextActionModel, observed: Observation, history: Sequence[str]) -> str:
+    """For a block that says sign-in is required or no guest path exists, after the run already took the page's
+    guest checkout and with no password field on the page: the guest control it chose. '' otherwise. A checkout's
+    open payment step and a cross-border checkout frame were both reported as 'sign-in required, no guest option'
+    after 'Continue as guest' had worked."""
+    reason = decision.blocked_reason or ""
+    if not NO_GUEST_CLAIM.search(reason) or HUMAN_CHECK.search(reason):
+        return ""
+    if any(str(c.get("type") or "").lower() == "password" for c in observed.controls if isinstance(c, dict)):
+        return ""
+    return continued_as_guest(history)
+
+
+FRAME_UNSEEN = (
+    "the page's own controls are inside a frame that is still rendering; the list showed only the header and footer "
+    "around it, which is no evidence of a block: look again"
+)
+CHROME_NOTE = re.compile(r"in the header / navigation|in the footer")
+
+
+def frame_page_unseen(observed: Observation, context: dict[str, Any]) -> bool:
+    """A frame holds this page (now, or earlier on this URL: context['frame_pages']) and every listed element is a
+    header or footer control (by the scan's region for its xpath, or its own note)."""
+    held = frame_holds_page(observed.dom) or bare_url(observed.url) in (context.get("frame_pages") or set())
+    if not held:
+        return False
+    regions = {str(c.get("xpath")): str(c.get("region") or "") for c in observed.controls if isinstance(c, dict)}
+    for action in observed.actions:
+        xpath = str(getattr(action, "selector", "") or "").removeprefix("xpath=")
+        if regions.get(xpath) not in ("nav", "footer") and not CHROME_NOTE.search(str(getattr(action, "description", ""))):
+            return False
+    return True
+
+
 def _blocked_outcome(
     decision: NextActionModel, observed: Observation, context: dict[str, Any], history: Sequence[str] = ()
 ) -> NextAction | None:
@@ -1719,6 +1969,16 @@ def _blocked_outcome(
                  decision.blocked_reason[:120])  # fmt: skip
         return NextAction(stuck=True, reason=f"the last click opened a sign-up panel, which is not the checkout: close it "
                           f"or go back ({decision.blocked_reason[:80]})")  # fmt: skip
+    if guest := guest_path_denied(decision, observed, history):
+        log.info("  blocked_reason %r, but the run already chose %r and the page asks for no password; stuck",
+                 decision.blocked_reason[:120], guest)  # fmt: skip
+        if (guard := context.get("guard")) is not None:
+            guard.note_violation("guest_path_denied")
+        return NextAction(stuck=True, reason=f"{STILL_A_GUEST} ({decision.blocked_reason[:80]})")
+    if frame_page_unseen(observed, context):
+        log.info("  blocked_reason %r, but a frame holds this page and the list showed only its header and footer; "
+                 "stuck", decision.blocked_reason[:120])  # fmt: skip
+        return NextAction(stuck=True, reason=f"{FRAME_UNSEEN} ({decision.blocked_reason[:80]})")
     if is_real_block(decision.blocked_reason):
         return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
     if PURCHASE_NEXT.search(decision.blocked_reason) and (button := purchase_button_on_page(observed)) is not None:

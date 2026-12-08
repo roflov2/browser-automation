@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -144,3 +145,50 @@ def test_a_chat_box_is_not_a_required_form_field() -> None:
 
     chat = {"tag": "input", "type": "text", "label": "Ask me a question", "required": True, "value": ""}
     assert form_blockers({"controls": [chat]}) == []
+
+
+def _page(url: str, *names: str, errors: tuple[str, ...] = ()) -> Observation:
+    actions = [SimpleNamespace(description=name, method="click") for name in names]
+    return Observation(actions=actions, url=url, dom={"page_errors": list(errors)})
+
+
+def test_a_click_noted_ok_that_left_the_page_as_it_was_twice_is_refused() -> None:
+    """A minimum-order banner: 'Continue' was noted '-> ok' every time, and the page never changed."""
+    guard, url = RepeatGuard(), "https://shop.example/cart"
+    press = NextAction(instruction="Click the 'Continue' button")
+    same = _page(url, "'Continue' button", "'Remove' button")
+    for step in (4, 5):
+        guard.settle(same)
+        assert not guard.refused(url, press)
+        guard.record(url, press, f"step {step}: Click the 'Continue' button -> ok", same)
+    guard.settle(same)
+    assert guard.refused(url, press)
+
+
+def test_a_click_that_changed_the_elements_is_not() -> None:
+    guard, url = RepeatGuard(), "https://shop.example/cart"
+    press = NextAction(instruction="Click the '+' button")
+    for step, quantity in ((4, "1"), (5, "2"), (6, "3")):
+        observed = Observation(url=url, dom={"controls": [{"tag": "input", "label": "Quantity", "value": quantity}]})
+        guard.settle(observed)
+        assert not guard.refused(url, press)
+        guard.record(url, press, f"step {step}: Click the '+' button -> ok", observed)
+
+
+def test_a_typing_step_between_lets_it_be_pressed_again() -> None:
+    guard, url = RepeatGuard(), "https://shop.example/cart"
+    press = NextAction(instruction="Click the 'Continue' button")
+    same = _page(url, "'Continue' button")
+    for step in (4, 5):
+        guard.settle(same)
+        guard.record(url, press, f"step {step}: Click the 'Continue' button -> ok", same)
+    guard.settle(same)
+    guard.record(url, NextAction(instruction="Type %postcode% into the 'Postcode' field"), "step 6: ... -> ok", same)
+    assert not guard.refused(url, press)
+
+
+def test_the_refusal_quotes_the_page_error() -> None:
+    url = "https://shop.example/cart"
+    observed = _page(url, "'Continue' button", errors=("Your order must include $20 or more of shippable items.",))
+    message = navigator.repeat_message(NextAction(instruction="Click the 'Continue' button"), observed, {}, 2)
+    assert "The page says 'Your order must include $20 or more of shippable items.'" in message

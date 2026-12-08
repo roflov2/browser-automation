@@ -18,8 +18,20 @@ FREE_NUDGE = """<!doctype html><html><body><p>Spend $87.00 more to get FREE stan
 <button>Proceed to Delivery Options</button></body></html>"""
 
 
+SHIPPABLE = """<!doctype html><html><body><div role="alert">Your order must include $20 or more of shippable items.
+</div><button>Continue</button></body></html>"""
+MINIMUM_ORDER = """<!doctype html><html><body><p class="banner">Minimum order of $15. Add more to continue.</p>
+<button>Checkout</button></body></html>"""
+FREE_OVER = """<!doctype html><html><body><p>Minimum order $50 for free delivery</p><button>Checkout</button></body></html>"""
+
+
 @needs_chrome
-@pytest.mark.parametrize(("html", "said"), [(IKEA, "Shop for $15 or more to qualify for delivery"), (FREE_NUDGE, None)])
+@pytest.mark.parametrize(
+    ("html", "said"),
+    [(IKEA, "Shop for $15 or more to qualify for delivery"), (FREE_NUDGE, None),
+     (SHIPPABLE, "order must include $20 or more of shippable items"), (MINIMUM_ORDER, "Minimum order of $15"),
+     (FREE_OVER, None)],
+)  # fmt: skip
 def test_the_scan_reads_a_delivery_minimum_but_not_a_free_delivery_nudge(tmp_path: Path, html: str, said: Any) -> None:
     async def check(page: Any) -> Any:
         return (await scan_dom(page)).get("delivery_minimum")

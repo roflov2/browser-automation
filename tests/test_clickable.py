@@ -162,7 +162,7 @@ def test_clickability_in_a_real_page(tmp_path: Path) -> None:
         "s4": "off-screen in a carousel",  # a narrow, overflowing track of slides
         "s5": "off-screen in a carousel",
         "s6": "off-screen in a carousel",
-        "under": "covered by 'JB Hi-Fi PERKS Want a $10 welcome coupon'",
+        "under": "covered by 'JB Hi-Fi PERKS Want a $10 welcome coupon' (its close: 'Close')",
         "gone": "hidden",
     }
     assert before == after  # the check scrolls each element into view and back

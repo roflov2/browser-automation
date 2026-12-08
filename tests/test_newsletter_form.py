@@ -88,3 +88,32 @@ def test_a_block_on_the_sign_up_panel_our_click_opened_is_only_stuck() -> None:
     assert outcome is not None and outcome.stuck and not outcome.blocked_reason
     first = _blocked_outcome(NextActionModel(instruction=None, blocked_reason=reason, reason="x"), Observation(), {}, [])
     assert first is not None and first.blocked_reason
+
+
+# A checkout's contact block: the order's email (its note names the confirmation email and tax invoice) beside a tick
+# box to join the rewards club, the rest of the form below, and a footer sign-up band. The contact block is short and
+# says 'join' and 'rewards', so its required email was refused as a newsletter sign-up and the form could not be done.
+ORDER_EMAIL = """<!doctype html><html><body><main><h1>Delivery details</h1>
+<div class="contact"><label for="em">Email address*</label><input id="em" type="email" aria-required="true">
+<p>A confirmation email and tax invoice will be sent to this address</p>
+<label><input type="checkbox"> Keep me posted and join our rewards club</label></div>
+<div class="names"><label>First name*<input name="first" required></label><label>Last name*<input name="last" required>
+</label><label>Phone*<input name="phone" type="tel" required></label><label>Address*<input name="addr" required></label>
+</div><button type="button">Continue to payment</button></main>
+<footer><div class="band"><p>Subscribe to our newsletter</p><input type="email" placeholder="Your email">
+<button>Subscribe</button></div></footer></body></html>"""
+# The same block with no order wording: a required email beside a 'join' tick box and the step's own 'Continue'.
+REQUIRED_EMAIL = ORDER_EMAIL.replace(
+    "<p>A confirmation email and tax invoice will be sent to this address</p>", "<button>Continue</button>"
+)
+
+
+@needs_chrome
+@pytest.mark.parametrize("html", [ORDER_EMAIL, REQUIRED_EMAIL], ids=["order-wording", "required"])
+def test_the_order_email_is_not_a_sign_up_but_the_band_still_is(tmp_path: Path, html: str) -> None:
+    dom = on_page(html, tmp_path, scan_dom)
+    fields = [c for c in dom["controls"] if c.get("tag") == "input" and c.get("type") == "email"]
+    order, band = (next(c for c in fields if "Email address" in c["label"]),
+                   next(c for c in fields if "Your email" in c["label"]))  # fmt: skip
+    assert not order.get("newsletter")
+    assert band.get("newsletter")

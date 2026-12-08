@@ -60,7 +60,7 @@ def test_canonical_placeholders_respell_known_keys_only(persona: dict[str, str])
 def test_message_lists_typed_placeholders_and_the_lookup(persona: dict[str, str]) -> None:
     message = unknown_placeholder_message(["zip"], persona)
     assert message.startswith("%zip% is not a shopper detail.")
-    assert "%street_address%, %suburb% and %postcode%" in message
+    assert "%street_address% (or %street_number% and %street_name% in two fields), %suburb% and %postcode%" in message
     assert ", ".join(typed_placeholders(persona)) in message
     assert "%address%" in message
     assert "%country%" not in message  # chosen from a list, not typed

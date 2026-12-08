@@ -172,3 +172,20 @@ def test_the_guest_button_and_a_page_without_one_are_left_alone() -> None:
     refuse_account_path("Click the 'Continue' button", None, _welcome_page({"tag": "a", "text": "Continue as guest"}))
     disabled = {"tag": "button", "text": "Guest checkout", "disabled": True}
     refuse_account_path("Click 'Sign In'", None, _welcome_page(disabled))
+
+
+def test_the_text_beside_what_is_clicked_is_not_what_is_clicked() -> None:
+    """A cart's 'Checkout' described by its card ('sign up $18.99', a sign-up offer beside the total) was refused five
+    times as signing up, and the run ended BLOCKED."""
+    refuse_account_creation("Click the 'Checkout' button for 'sign up $18.99'", None)
+    refuse_account_creation("Click 'Checkout' link for 'Join now and save 10%'", None)
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    ["Click 'Create account'", "Click the 'JOIN SHOPCO & CHECKOUT' button",
+     "Click the 'Create an account' button for 'Checkout'", "Click the 'Sign up' button for 'Members save 10%'"],
+)  # fmt: skip
+def test_a_sign_up_that_is_clicked_is_still_refused(instruction: str) -> None:
+    with pytest.raises(SelfExplainedRefusal, match="never create an account"):
+        refuse_account_creation(instruction, None)
