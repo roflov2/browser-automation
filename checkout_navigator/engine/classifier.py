@@ -33,6 +33,7 @@ from checkout_navigator.engine.cdp_guard import (
     with_frame_retry,
 )
 from checkout_navigator.engine.dom_elements import ADDED_BUTTON, added_to_cart, frame_holds_page, is_cart_way
+from checkout_navigator.engine.vision import STEP_IMAGE_NOTE, image_part
 
 log = logging.getLogger(__name__)
 
@@ -280,9 +281,10 @@ async def is_at_checkout(page: Any, observed_elements: Observation, stagehand: A
     checkout frame showed Card number / Expiry / Security code, and the run reported a block instead."""
     frames = await page_frames(page, observed_elements.dom)
     if stagehand is not None and reads_cross_origin_frames(observed_elements):
-        shown = [str(f.get("src") or "") for f in observed_elements.dom.get("iframes") or []
-                 if isinstance(f, dict) and f.get("visible", True)]  # fmt: skip
-        frames += await cross_origin_frame_fields(stagehand, observed_elements.url, shown)
+        iframes = [f for f in observed_elements.dom.get("iframes") or [] if isinstance(f, dict)]
+        shown = [str(f.get("src") or "") for f in iframes if f.get("visible", True)]
+        hidden = [str(f.get("src") or "") for f in iframes if not f.get("visible", True)]
+        frames += await cross_origin_frame_fields(stagehand, observed_elements.url, shown, hidden)
     signals = checkout_signals(frames, observed_elements, observed_elements.url)
     if signals.at_checkout:
         log.info("  Checkout reached: %s", signals.summary())
@@ -1310,6 +1312,7 @@ ADDRESS_PART_KEYS = frozenset({"street_address", "street_number", "street_name",
 STREET_NUMBER_FIELD = re.compile(r"\b(?:street|house|building|unit)\s*(?:no\b\.?|number|#)|^\W*(?:no\.?|number)\W*$",
                                  re.IGNORECASE)  # fmt: skip
 STREET_NAME_FIELD = re.compile(r"\bstreet\s*name\b", re.IGNORECASE)
+STREET_NUMBER_WORD = re.compile(r"\b(?:number|no\b\.?)|#", re.IGNORECASE)
 
 
 def street_part_refusal(instruction: str, target: Any, persona: dict[str, str]) -> str | None:
@@ -1319,6 +1322,8 @@ def street_part_refusal(instruction: str, target: Any, persona: dict[str, str]) 
     if typed not in ("%street_address%", "%address%") or "street_number" not in persona:
         return None
     field = typed_field(instruction, target)
+    if STREET_NAME_FIELD.search(field) and STREET_NUMBER_WORD.search(field):
+        return None  # one field for both: 'Street name and number'
     for part, pattern in (("street_number", STREET_NUMBER_FIELD), ("street_name", STREET_NAME_FIELD)):
         if pattern.search(field):
             return f"that field takes only the street's {part.split('_')[1]}: type %{part}% into it, not {typed}"
@@ -1736,16 +1741,21 @@ class Undeliverable:
     names: dict[str, str] = field(default_factory=dict)  # product URL -> the product page's first heading
     items: dict[str, str] = field(default_factory=dict)  # product URL -> name, of items that cannot be delivered
     said: str = ""
+    showing: dict[str, str] = field(default_factory=dict)  # page URL -> its not-deliverable message, last look
 
     def see(self, dom: dict[str, Any], url: str, product_url: str) -> None:
-        """One observed page: a product page's name is remembered; a page saying an item cannot be delivered marks
-        the last product seen."""
+        """One observed page: a product page's name is remembered; a not-deliverable message that this page did not
+        show last time marks the last product seen. The same message still on the same page (an old item's, left in
+        the cart while another product was added) marks nothing new."""
         headings = [str(h).strip() for h in dom.get("headings") or [] if str(h).strip()]
         if url and headings and is_product_page(dom, url):
             self.names[bare_url(url)] = headings[0]
-        if (said := _not_deliverable_text(dom)) and product_url:
+        said = _not_deliverable_text(dom)
+        page = bare_url(url)
+        if said and product_url and (said != self.showing.get(page) or not self.items):
             self.items[bare_url(product_url)] = self.names.get(bare_url(product_url), "")
             self.said = said
+        self.showing[page] = said
 
     def _item(self) -> str:
         key, name = next(reversed(self.items.items()))
@@ -1939,6 +1949,14 @@ FRAME_UNSEEN = (
 CHROME_NOTE = re.compile(r"in the header / navigation|in the footer")
 
 
+# A block that is not a sign-in the frame may hide: a bot check, a denial or a queue is on the page itself, whatever
+# the list shows.
+NOT_A_SIGN_IN = re.compile(
+    HUMAN_CHECK.pattern + r"|access\s*denied|forbidden|\b(?:403|429)\b|too\s+many\s+requests|waiting\s*room|\bqueue\b",
+    re.IGNORECASE,
+)
+
+
 def frame_page_unseen(observed: Observation, context: dict[str, Any]) -> bool:
     """A frame holds this page (now, or earlier on this URL: context['frame_pages']) and every listed element is a
     header or footer control (by the scan's region for its xpath, or its own note)."""
@@ -1975,7 +1993,7 @@ def _blocked_outcome(
         if (guard := context.get("guard")) is not None:
             guard.note_violation("guest_path_denied")
         return NextAction(stuck=True, reason=f"{STILL_A_GUEST} ({decision.blocked_reason[:80]})")
-    if frame_page_unseen(observed, context):
+    if not NOT_A_SIGN_IN.search(decision.blocked_reason) and frame_page_unseen(observed, context):
         log.info("  blocked_reason %r, but a frame holds this page and the list showed only its header and footer; "
                  "stuck", decision.blocked_reason[:120])  # fmt: skip
         return NextAction(stuck=True, reason=f"{FRAME_UNSEEN} ({decision.blocked_reason[:80]})")
@@ -1987,6 +2005,12 @@ def _blocked_outcome(
     log.info("  blocked_reason %r names no CAPTCHA / sign-in wall; treating the step as stuck",
              decision.blocked_reason)  # fmt: skip
     return NextAction(stuck=True, reason=decision.blocked_reason)
+
+
+def _with_image(prompt: str, image: bytes | None) -> str | list[dict[str, Any]]:
+    """The decision call's user message: the prompt alone, or the prompt and the step's screenshot. Only the current
+    screenshot is sent; the history stays text, so the cost per step does not grow along the run."""
+    return [{"type": "text", "text": prompt}, image_part(image)] if image else prompt
 
 
 async def determine_next_step(
@@ -2012,8 +2036,11 @@ async def determine_next_step(
             # history, so Stagehand's extract() would only add the page's whole accessibility snapshot (~30k tokens
             # on a heavy homepage) and a second metadata call.
             system = str(context.get("system_prompt") or SYSTEM_PROMPT)
+            image = context.get("step_image")  # the step's screenshot, when VISION_PER_STEP sends one
+            if image:
+                system += STEP_IMAGE_NOTE
             decision = await asyncio.wait_for(
-                llm.structured(system, prompt, NextActionModel, "next_action"), timeout_ms / 1000
+                llm.structured(system, _with_image(prompt, image), NextActionModel, "next_action"), timeout_ms / 1000
             )
             if not decision.instruction and not decision.blocked_reason:
                 # Without strict mode some models (DeepSeek on Together) drop `instruction` and put the action in
@@ -2027,7 +2054,8 @@ async def determine_next_step(
                     "'socks' into the 'Search' field\" for a text field. Null only when blocked."
                 )
                 decision = await asyncio.wait_for(
-                    llm.structured(system, again, NextActionModel, "next_action"), timeout_ms / 1000
+                    llm.structured(system, _with_image(again, image), NextActionModel, "next_action"),
+                    timeout_ms / 1000,
                 )
         else:
             result = await with_frame_retry(
