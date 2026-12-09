@@ -996,6 +996,16 @@ def _error_lines(errors: Sequence[dict[str, Any]], limit: int = 4) -> str:
     return "; ".join(parts[:limit]) + more
 
 
+def _alert_line(dom: dict[str, Any]) -> str:
+    """The form-state line for a page-level alert tied to no field (the scan's `page_alerts`) that the page messages
+    do not already quote: '- The page shows an alert (deal with it first): "..."'. '' if there is none."""
+    shown = " ".join(" ".join(str(e).split()) for e in dom.get("page_errors") or [])
+    alerts = [a for a in (" ".join(str(x).split()) for x in dom.get("page_alerts") or []) if a and a not in shown]
+    if not alerts:
+        return ""
+    return "- The page shows an alert (deal with it first): " + "; ".join(f'"{a[:160]}"' for a in alerts[:2])
+
+
 def _page_error_lines(dom: dict[str, Any], limit: int = 3) -> str:
     """The page's own messages that belong to no field (the scan's `page_errors`), quoted: '"Please select a shopping
     method"'. '' if there are none."""
@@ -1237,6 +1247,8 @@ def form_state(
     in_dialog = [c for c in controls if c.get("in_dialog")]
     submits = [c for c in controls if _is_button(c) and not c.get("disabled") and SUBMIT_TEXT.search(_control_name(c))]
     lines = _gap_lines(gaps, address_pending, _page_error_lines(dom))
+    if alerts := _alert_line(dom):
+        lines.insert(0, alerts)
     if conflicts := _conflict_line(dom, controls, persona):
         lines.insert(0, conflicts)
     if suggestions:
