@@ -1614,6 +1614,21 @@ def _same_place(text: str, wanted: str, key: str) -> bool:
     return plain == " ".join(wanted.lower().split())
 
 
+PERSONALISATION_FIELD = re.compile(r"personali[sz]|engrav|monogram|enter\s+up\s+to\s+\d+\s+characters", re.IGNORECASE)
+PERSONALISED = "this product is personalised (it asks for text to print or engrave): choose another product"
+
+
+def refuse_personalisation(instruction: str, target: Any, observed: Observation | None, archetype: Any) -> None:
+    """On a retail order, typing into a product's personalisation field ('Enter up to 11 characters', an engraving)
+    is refused: such an item was the one the site could not deliver, and it was chosen again in the next run."""
+    if archetype not in RETAIL_ARCHETYPES or not TYPE_VERB.search(instruction):
+        return
+    names = [typed_field(instruction, target)]
+    names += [scanned_name(c) for c in target_controls(instruction, target, observed)] if observed is not None else []
+    if any(PERSONALISATION_FIELD.search(name) for name in names):
+        raise SelfExplainedRefusal(PERSONALISED)
+
+
 def refuse_made_up_detail(instruction: str, target: Any, persona: dict[str, str]) -> None:
     """A phone number or email typed as literal text into its field, when the persona has a placeholder for it, is a
     detail the model made up: refused, with the placeholder to type instead. So is a postcode, suburb or state that
@@ -1872,6 +1887,7 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
         # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
         raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
     refuse_bad_typing(instruction, target, observed, bool(context.get("address_manual")))
+    refuse_personalisation(instruction, target, observed, archetype)
     refuse_made_up_detail(instruction, target, persona)
     if street := street_part_refusal(instruction, target, persona):
         raise SelfExplainedRefusal(street)
@@ -3004,7 +3020,7 @@ async def _back_to_product(
 
 RETRY_WORDING = re.compile(
     r"refresh\s+(?:the\s+page\s+)?to\s+try\s+again|please\s+(?:refresh|retry|try\s+again)"
-    r"|went\s+wrong,?\s+please\s+(?:retry|try\s+again)",
+    r"|went\s+wrong,?\s+please\s+(?:retry|try\s+again)|something\s+went\s+wrong|try\s+again\s+later",
     re.IGNORECASE,
 )
 RELOADED = (
@@ -3031,11 +3047,46 @@ def reloadable(dom: dict[str, Any], url: str) -> bool:
 
 def retry_as_page_error(dom: dict[str, Any], url: str) -> None:
     """A page that asks to retry and is not reloaded (a checkout, a cart): its request joins the page messages the
-    model reads."""
+    model reads, with the forward button to press again when the page has one."""
     said = retry_message(dom)
     errors = [str(e) for e in dom.get("page_errors") or []]
     if said and not reloadable(dom, url) and not any(said in " ".join(e.split()) for e in errors):
-        dom["page_errors"] = [*errors, said]
+        forward = forward_name(Observation(dom=dom, url=url))
+        line = f"{said} (the page asked to retry: press '{forward}' again)" if forward else said
+        dom["page_errors"] = [*errors, line]
+
+
+RETRY_FORWARD_WAIT_S = 3.0
+RETRIED_FORWARD = "the page said '{said}': pressed '{name}' again (no model call)"
+
+
+async def _retry_forward(
+    page: Any, step: int, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> bool:
+    """On a retail checkout page that asks to retry ('Something went wrong, please retry') right after a forward
+    button was pressed, press that button once more, after a short wait, without asking the model: the model pressed
+    Cancel, then Change, and reported no way forward. Once per page. True if it did (this step's action)."""
+    if context.get("archetype") not in RETAIL_ARCHETYPES:
+        return False
+    labels = QUOTED_LABEL.findall(str(context.get("last_instruction") or ""))
+    if not labels or not FORWARD_BUTTON.match(labels[0]) or not CLICK_VERB.search(str(context.get("last_instruction"))):
+        return False
+    if not (said := retry_message(dom := await scan_dom(page))):
+        return False
+    url = await _url(page)
+    if reloadable(dom, url):
+        return False  # a browse or product page is reloaded instead
+    wanted = " ".join(labels[0].lower().split())
+    button = next((c for c in dom.get("controls") or [] if isinstance(c, dict) and not c.get("disabled")
+                   and c.get("xpath") and " ".join(scanned_name(c).lower().split()) == wanted), None)  # fmt: skip
+    if button is None or not follow.allow("retry_forward", stable_url(url)):
+        return False
+    log.info("Step %d: the page asks to retry (%r); pressing %r again", step + 1, said[:80], labels[0][:60])
+    await asyncio.sleep(RETRY_FORWARD_WAIT_S)
+    await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str(button['xpath']))})")
+    await settle(page, 1000)
+    history.append(f"step {step}: {RETRIED_FORWARD.format(said=said[:80], name=labels[0][:60])}")
+    return True
 
 
 async def _reload_on_retry(
@@ -3291,7 +3342,8 @@ async def _page_move(
     """The first of these that applies, as this step's action: back to the product after an add that did not take, to
     the cart once the item is in and no way to it is shown, a reload when the page asks for a retry, back to the
     checkout after an aside page."""
-    for move in (_back_to_product, _to_cart_after_add, _to_checkout_from_cart, _reload_on_retry, _back_to_checkout):
+    for move in (_back_to_product, _to_cart_after_add, _to_checkout_from_cart, _reload_on_retry, _retry_forward,
+                 _back_to_checkout):
         if await move(page, step, context, follow, history):
             return True
     return False

@@ -2006,7 +2006,7 @@ JS_SCAN = (
     // more'), and the bag's subtotal, so the form state can say how many of the item reach it.
     const SPEND_MIN = /available\s+when\s+you\s+spend\s+\$\s?[\d,.]+(?:\s*\$\s?[\d,.]+)?\s+or\s+more/i;
     // A page that asks to be refreshed or retried ('Unable to check stock. Refresh to try again.').
-    const RETRY = /[^.!?]{0,60}\b(?:refresh\s+(?:the\s+page\s+)?to\s+try\s+again|please\s+(?:refresh|retry|try\s+again)|went\s+wrong,?\s+please\s+(?:retry|try\s+again))\b[^.!?]{0,20}[.!?]?/i;
+    const RETRY = /[^.!?]{0,60}\b(?:refresh\s+(?:the\s+page\s+)?to\s+try\s+again|please\s+(?:refresh|retry|try\s+again)|went\s+wrong,?\s+please\s+(?:retry|try\s+again)|something\s+went\s+wrong|try\s+again\s+later)\b[^.!?]{0,20}[.!?]?/i;
     const retry = bodyText.match(RETRY);
     if (retry) out.retry_message = retry[0].trim().slice(0, 120);
     // A line saying the bag cannot be delivered, wherever it sits ('All products in your bag are unavailable for Ship
