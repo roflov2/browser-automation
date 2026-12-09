@@ -88,6 +88,7 @@ from checkout_navigator.engine.classifier import (
     REMOVE_ITEM,
     RETAIL_ARCHETYPES,
     SEPARATORS,
+    STATE_NAMES,
     SUGGESTION_MATCH,
     TYPE_VERB,
     CheckoutSignals,
@@ -1572,9 +1573,53 @@ LITERAL_DETAIL = {
 }
 
 
+# Address parts typed or chosen by hand: a postcode, suburb or state that is not the shopper's.
+ADDRESS_PART_FIELDS = (
+    ("postcode", re.compile(r"post\s*code|postal|\bzip\b", re.IGNORECASE)),
+    ("suburb", re.compile(r"suburb|\bcity\b|\btown\b|locality", re.IGNORECASE)),
+    ("state", re.compile(r"\bstate\b|territory|province", re.IGNORECASE)),
+)
+STATE_CHOICE = (
+    "that is not the delivery address's state ({state}). If the page says the state does not match the postcode, the "
+    "postcode is wrong: type %postcode% into the postcode field, and keep the state {state}"
+)
+
+
+def _address_part_refusal(instruction: str, target: Any, persona: dict[str, str]) -> str | None:
+    """A postcode, suburb or state typed as literal text that is not the shopper's (the site's default postcode read
+    from the screenshot), or a state chosen that is not the address's: the message, else None."""
+    typing = bool(TYPE_VERB.search(instruction))
+    if not typing and not SELECT_VERB.search(instruction):
+        return None
+    text = typed_text(instruction) if typing else (QUOTED_LABEL.findall(instruction) or [""])[0]
+    if not text or PLACEHOLDER.fullmatch(text):
+        return None
+    field_name = typed_field(instruction, target) if typing else " ".join(QUOTED_LABEL.findall(instruction)[1:])
+    for key, pattern in ADDRESS_PART_FIELDS:
+        if not (wanted := persona.get(key)) or not pattern.search(field_name):
+            continue
+        same = _same_place(text, wanted, key)
+        if same:
+            return None
+        if key == "state" and not typing:
+            return STATE_CHOICE.format(state=wanted)
+        return f"'{text[:30]}' is not the shopper's {key}: type %{key}% into that field"
+    return None
+
+
+def _same_place(text: str, wanted: str, key: str) -> bool:
+    plain = " ".join(text.lower().split())
+    if key == "state":
+        return plain in (wanted.lower(), STATE_NAMES.get(wanted.upper(), wanted).lower())
+    return plain == " ".join(wanted.lower().split())
+
+
 def refuse_made_up_detail(instruction: str, target: Any, persona: dict[str, str]) -> None:
     """A phone number or email typed as literal text into its field, when the persona has a placeholder for it, is a
-    detail the model made up: refused, with the placeholder to type instead."""
+    detail the model made up: refused, with the placeholder to type instead. So is a postcode, suburb or state that
+    is not the shopper's (Phase 6 #9)."""
+    if (message := _address_part_refusal(instruction, target, persona)) is not None:
+        raise SelfExplainedRefusal(message)
     if not TYPE_VERB.search(instruction) or (text := typed_text(instruction)) is None or PLACEHOLDER.fullmatch(text):
         return
     field_name = typed_field(instruction, target)

@@ -1654,6 +1654,10 @@ def address_part_refusal(instruction: str, target: Any, dom: dict[str, Any]) -> 
     lookup = address_lookup(dom)
     if lookup is None or lookup_gave_no_parts(lookup):
         return None
+    if lookup.get("lookup") == "icon" and lookup.get("role") != "combobox" and not LOOKUP_WORDING.search(
+        f"{lookup.get('label') or ''} {lookup.get('text') or ''}"
+    ):
+        return None  # only a search icon beside it: not a sure lookup, so the parts may be typed
     if typed.strip("%") in ADDRESS_PART_KEYS:
         return address_part_message(lookup)
     field = typed_field(instruction, target)

@@ -1418,7 +1418,9 @@ JS_SCAN = (
         // Only the field's own wrapper (it holds no other field): a form's search icon is not this field's.
         for (let n = el.parentElement, i = 0; n && i < 2; n = n.parentElement, i++) {
             if (n.querySelectorAll('input:not([type="hidden"]), select, textarea').length > 1) break;
-            try { if (Array.from(n.querySelectorAll(SEARCH_ICON)).some(x => x !== el && !x.contains(el))) return true; } catch (e) {}
+            // Only a weak sign: 'icon', so the lookup refusals do not send the model to a lookup that may not be
+            // one (a street field with a search icon showed no suggestion).
+            try { if (Array.from(n.querySelectorAll(SEARCH_ICON)).some(x => x !== el && !x.contains(el))) return 'icon'; } catch (e) {}
         }
         return false;
     };
@@ -1859,7 +1861,8 @@ JS_SCAN = (
             if (doc === document && !inOpenPanel(el) && (tag === 'input' || tag === 'button' || control.role === 'button'
                 || (tag === 'a' && !control.href)) && signupBlock(el)) control.newsletter = true;
             if (isChoice(el)) { control.choice = true; control.group = groupOf(el, doc); control.option = optionOf(el, doc); }
-            if (isLookup(el)) control.lookup = true;
+            const lookup = isLookup(el);
+            if (lookup) control.lookup = lookup;
             if ((tag === 'input' || tag === 'textarea') && storeFinder(el)) control.store_finder = true;
             const error = fieldError(el, doc);
             if (error) control.error = error;
