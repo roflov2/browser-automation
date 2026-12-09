@@ -1466,6 +1466,28 @@ JS_SCAN = (
     // around it ('Pay Now' on PayPalBrainTree-logo.svg in .payment-option--paypalbraintree reads
     // 'Pay Now (PayPalBrainTree, paypalbraintree)'). '' for no image.
     const LOGO_NOISE = /^(?:logo|logos|icon|image|img|payment|checkout|default|svg|png|jpg|webp|aunz|\d+)$/i;
+    // An icon-only button (an SVG or icon-font magnifier beside a postcode box): named by the icon's <title>, a class
+    // word ('search', 'submit', 'go'), or the text field it sits beside ('Search icon next to <field>'). '' if none.
+    const ICON_WORD = /\b(search|submit|go|find|locate)\b|(?:^|[-_])(search|submit|find)(?:$|[-_])/i;
+    const iconName = (el, doc) => {
+        const title = el.querySelector('svg title');
+        if (title && clean(title.textContent)) return clean(title.textContent);
+        let word = '';
+        for (const n of [el, ...el.querySelectorAll('*')].slice(0, 8)) {
+            const cls = typeof n.className === 'string' ? n.className : (n.getAttribute('class') || '');
+            const m = cls.match(ICON_WORD);
+            if (m) { word = (m[1] || m[2]).toLowerCase(); break; }
+        }
+        let field = null;
+        const form = el.closest('form');
+        const TEXT = 'input[type="text"], input[type="search"], input:not([type])';
+        if (form) field = form.querySelector(TEXT);
+        for (let n = el.parentElement, i = 0; !field && n && i < 3; n = n.parentElement, i++) field = n.querySelector(TEXT);
+        const name = word ? word[0].toUpperCase() + word.slice(1) : (field ? 'Search' : '');
+        if (!name) return '';
+        const near = field ? clean(field.getAttribute('aria-label') || field.getAttribute('placeholder') || labelOf(field, doc).split(' | ')[0]) : '';
+        return near ? `${name} icon next to ${near.slice(0, 50)}` : `${name} icon`;
+    };
     const logoName = img => {
         if (!img) return '';
         const alt = clean(img.getAttribute('alt') || '');
@@ -1837,6 +1859,8 @@ JS_SCAN = (
             if (error) control.error = error;
             if (!control.text && !control.label && (tag === 'a' || tag === 'button' || control.role === 'button'))
                 control.text = logoName(el.querySelector('img')).slice(0, 100);
+            if (!control.text && !control.label && (tag === 'button' || control.role === 'button'))
+                control.text = iconName(el, doc).slice(0, 100);
             if (!control.text && !control.label && !control.option) continue;
             if (control.a11y_hidden) out.a11y_hidden_count++;
             out.controls.push(control);
