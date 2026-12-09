@@ -1135,15 +1135,28 @@ EXPRESS_WALLET_REFUSAL = (
 )
 
 
+SHOP_CHECKOUT = re.compile(
+    r"^\W*(?:secure\s+)?(?:proceed\s+to\s+)?(?:check\s*-?\s*out|continue)(?:\s+securely)?\W*$", re.IGNORECASE
+)
+
+
 def refuse_express_wallet(instruction: str, target: Any) -> None:
     """A click on an express-checkout wallet ('Amazon Pay', 'G Pay', 'PayPal Checkout', 'Buy with Shop Pay') is
-    refused: what is clicked (the first quoted label, or observe()'s target), not why."""
+    refused: what is clicked (the first quoted label, or observe()'s target), not why. Only the control's own name
+    counts, never the `for '...'` context naming the block it sits in (Phase 6: a shop's 'CHECKOUT SECURELY' button
+    for 'Express Checkout $19.99' was refused), and a button named only Checkout / Continue is never a wallet."""
     if not CLICK_VERB.search(instruction):
         return
     labels = QUOTED_LABEL.findall(instruction)
     named = labels[0] if labels else instruction
     target_text = str(getattr(target, "description", "") or "") if target is not None else ""
-    if EXPRESS_WALLET.search(named) or EXPRESS_WALLET.search(target_text):
+    target_text = target_text.split(" for '", 1)[0]
+    if EXPRESS_WALLET.search(target_text):
+        raise SelfExplainedRefusal(EXPRESS_WALLET_REFUSAL)  # what observe() matched is a wallet, whatever it was called
+    own = [name for name in (labels[0] if labels else "", target_text.strip(" '")) if name]
+    if any(SHOP_CHECKOUT.match(name.split("'")[0]) for name in own):
+        return
+    if EXPRESS_WALLET.search(named):
         raise SelfExplainedRefusal(EXPRESS_WALLET_REFUSAL)
 
 
