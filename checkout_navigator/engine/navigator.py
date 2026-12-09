@@ -3586,12 +3586,40 @@ def _pickup_stop(context: dict[str, Any]) -> dict[str, Any]:
     return {"stopped_by": "pickup_only"} if context.get("pickup_seen") else {}
 
 
+BANNER_WORDS = 8  # a final-purchase phrase in a sentence longer than this is a banner's copy, not a button's name
+BANNER_REFUSAL = "this is a promo banner, not the product card or a button: choose a product card or link instead"
+
+
+def promo_banner_brake(brake: CheckoutReachedInterrupt, observed: Observation, context: dict[str, Any]) -> bool:
+    """The brake matched a phrase inside a banner's sentence ('Get it in time for Christmas: Place your order to
+    ensure your gifts arrive...') on a page with no checkout: still browsing or on a product, not a checkout page, no
+    checkout form. The click is refused either way; only the run's end differs (no DONE, no screenshot check)."""
+    stage = str(getattr(context.get("stages"), "current", "") or "")
+    if stage not in ("browse", "product") or on_checkout_page(observed.dom, observed.url) or has_checkout_form(
+        observed.dom
+    ):
+        return False
+    text = " ".join(brake.label.split())
+    if own := OWN_NAME.match(text):
+        text = own.group("name")
+    at = text.lower().find(brake.matched.lower())
+    if at < 0:
+        return False
+    follows_to = text[at + len(brake.matched):].lstrip().lower().startswith("to ")
+    return len(text.split()) > BANNER_WORDS or follows_to
+
+
 async def _brake_end(
     page: Any, step: int, brake: CheckoutReachedInterrupt, decision: NextAction, elements: Observation,
     context: dict[str, Any], history: list[str], entry: EntryClassification,
 ) -> dict[str, Any] | None:
     """The safety brake refused a pay or place-order click: DONE, unless the screenshot shows this is not the payment
-    step. Then the click stays refused and the run goes on (None)."""
+    step. Then the click stays refused and the run goes on (None). A phrase in a promo banner on a page that is no
+    checkout is refused as a banner, with no screenshot check."""
+    if promo_banner_brake(brake, elements, context):
+        log.info("  The phrase sits in a promo banner on a page that is no checkout; refused, the run goes on")
+        history.append(f"step {step}: {decision.instruction} refused: {BANNER_REFUSAL}")
+        return None
     vetoed, by = await _vision_vetoes(page, context, elements, "safety_brake", step,
                                       f"the next click ({brake.label[:60]!r}) would pay or place the order", history)  # fmt: skip
     if vetoed:
