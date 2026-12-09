@@ -576,6 +576,8 @@ def refuse_closing_quick_view(instruction: str, target: Any, observed: Observati
     raise SelfExplainedRefusal(QUICK_VIEW_REFUSAL.format(add=add))
 
 
+# A cross-sell bundle's button: 'Add 4 Items To Basket', 'Add all 3 to cart'.
+BUNDLE_ADD = re.compile(r"\badd\s+(?:all\s+)?\d+\s+(?:items|products)\b|\badd\s+all\b", re.IGNORECASE)
 OPENED_DIALOG = "opened a dialog"
 CLOSED_DIALOG = "closed a dialog"
 REOPEN_REFUSAL = (
@@ -606,11 +608,18 @@ class QuickViews:
         if OPENED_DIALOG in history_line and (key := click_key(decision)):
             self.opener, self.chose = f"{bare_url(url)}|{key}", False
         elif CLOSED_DIALOG in history_line:
-            if self.opener and not self.chose:
+            if self.opener and not self.chose and not _cross_sell_panel(observed):
                 self.closed.add(self.opener)
             self.opener = ""
         elif self.opener and _chooses_option(decision, observed):
             self.chose = True
+
+
+def _cross_sell_panel(observed: Observation | None) -> bool:
+    """The open panel holds other products (its controls are marked cross-sell, or it offers a bundle's 'Add 4 Items'
+    button): an 'Often Bought Together' modal after an add, not the product's own options panel."""
+    panel = [c for c in (observed.controls if observed is not None else []) if isinstance(c, dict) and in_open_dialog(c)]
+    return any(c.get("cross_sell") or BUNDLE_ADD.search(scanned_name(c)) for c in panel)
 
 
 def _chooses_option(decision: NextAction | None, observed: Observation | None) -> bool:
@@ -2419,11 +2428,15 @@ def first_unflagged(observed: Observation | None, limit: int = 80) -> str | None
     """The first observed element that is neither NOT CLICKABLE nor UNAVAILABLE, as its (shortened) description."""
     if observed is None:
         return None
+    cross = {str(c.get("xpath")) for c in observed.controls if isinstance(c, dict) and c.get("cross_sell")}
     for index, action in enumerate(observed.actions[:DESCRIBE_LIMIT]):
         if index in observed.blocked or index in observed.unavailable:
             continue
+        if str(getattr(action, "selector", "") or "").removeprefix("xpath=") in cross:
+            continue  # another product's control: never the way on
         description = " ".join(str(getattr(action, "description", "") or "").split())
-        if description and not CREATE_ACCOUNT.search(description):  # never suggest creating an account
+        # Never suggest creating an account, or a bundle that adds other products ('Add 4 Items To Basket').
+        if description and not CREATE_ACCOUNT.search(description) and not BUNDLE_ADD.search(description):
             return description if len(description) <= limit else f"{description[: limit - 1]}…"
     return None
 
