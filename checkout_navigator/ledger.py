@@ -241,10 +241,10 @@ def render(entries: list[dict[str, Any]]) -> str:
     for e in sorted(entries, key=lambda e: e.get("started") or "", reverse=True):
         contract = ", ".join(f"{k} {v}" for k, v in (e.get("contract_violations") or {}).items())
         tokens = f"{int(e['tokens']):,}" if e.get("tokens") is not None else ""
-        cells = (e.get("started"), e.get("site"), e.get("archetype"), e.get("status"), e.get("failure_stage"),
+        row = (e.get("started"), e.get("site"), e.get("archetype"), e.get("status"), e.get("failure_stage"),
                  e.get("steps"), tokens, contract, e.get("code_version"), e.get("category"), e.get("diagnosis"),
                  e.get("fix"), e.get("reason"))  # fmt: skip
-        lines.append("| " + " | ".join(_cell(c) for c in cells) + " |")
+        lines.append("| " + " | ".join(_cell(c) for c in row) + " |")
     return "\n".join(lines) + "\n"
 
 

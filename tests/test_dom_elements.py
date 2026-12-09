@@ -341,7 +341,7 @@ def test_a_transparent_select_over_its_button_is_a_listed_dropdown(tmp_path: Pat
         return [(a.description, str(a.method)) for a in dom_actions(await scan_dom(page))]
 
     listed = on_page(TRANSPARENT_SELECT, tmp_path, check)
-    assert ("'City/Suburb' dropdown (empty)", "selectOptionFromDropdown") in listed
+    assert ("'City/Suburb' dropdown (empty, options: 'LATHAM')", "selectOptionFromDropdown") in listed
 
 
 SR_ONLY = "position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)"
