@@ -2215,6 +2215,7 @@ async def cdp_observe(
         dom.get("overlay"),
     )  # fmt: skip
     actions, unavailable, blocked, twins = await _checked_list(page, actions, limit, from_scan)
+    actions, unavailable, blocked, twins = await with_cover_closes(page, actions, unavailable, blocked, twins, dom)
     limit = max(len(actions), DESCRIBE_LIMIT) if from_scan else limit
     if blocked:
         log.debug("  not clickable: %s", "; ".join(
@@ -2316,6 +2317,80 @@ async def action_blocked(page: Any, action: Any) -> str:
 
 
 COVER_CLOSE = re.compile(r"\(its close: '(.+?)'\)$")
+COVER_TEXT = re.compile(r"^covered by '(.*?)'(?: \(its close: '.+?'\))?$")
+# The close control a NOT CLICKABLE note names: a close control by that name inside a fixed or sticky box (or drawn
+# over one). Its xpath, or ''.
+JS_FIND_COVER_CLOSE = (
+    "((name) => {"
+    + JS_CLOSE_CONTROL
+    + r"""
+    const label = c => {
+        const own = (c.innerText || '').replace(/\s+/g, ' ').trim();
+        const aria = (c.getAttribute('aria-label') || c.getAttribute('title') || '').trim();
+        return ((/[a-z0-9]/i.test(own) ? own : '') || aria || own || 'x').slice(0, 30);
+    };
+    const fixedBox = el => { for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+        const p = getComputedStyle(n).position; if (p === 'fixed' || p === 'sticky') return n; } return null; };
+    const xpathOf = el => {
+        const parts = [];
+        for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+            let i = 1;
+            for (let sib = n.previousElementSibling; sib; sib = sib.previousElementSibling) if (sib.tagName === n.tagName) i++;
+            parts.unshift(`${n.tagName.toLowerCase()}[${i}]`);
+        }
+        return '/' + parts.join('/');
+    };
+    for (const c of document.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON)) {
+        const b = c.getBoundingClientRect();
+        if (b.width < 1 || b.height < 1 || !isCloseControl(c) || label(c) !== name || !fixedBox(c)) continue;
+        // The outermost fixed box around it: the pop-up whose own controls are not 'covered' by it.
+        let box = fixedBox(c);
+        for (let n = box.parentElement; n && n.nodeType === 1; n = n.parentElement)
+            if (['fixed', 'sticky'].includes(getComputedStyle(n).position)) box = n;
+        return { xpath: xpathOf(c), box: xpathOf(box) };
+    }
+    return null;
+})"""
+)
+
+
+async def with_cover_closes(
+    page: Any, actions: list[Any], unavailable: dict[int, str], blocked: dict[int, str], twins: dict[int, str],
+    dom: dict[str, Any] | None = None,
+) -> tuple[list[Any], dict[int, str], dict[int, str], dict[int, str]]:
+    """When a NOT CLICKABLE note names a cover's close ('covered by ... (its close: 'x')'), that close control is
+    listed first, as its own entry, unless an entry already names it: the note told the model to click an 'x' that was
+    never listed, and the model's 15 requests for it were refused as 'not on this page'."""
+    covers: dict[str, str] = {}
+    for reason in blocked.values():
+        if (close := COVER_CLOSE.search(reason)) is not None and (over := COVER_TEXT.match(reason)) is not None:
+            covers.setdefault(close.group(1), over.group(1))
+    added: list[Any] = []
+    listed = [str(getattr(a, "description", "") or "") for a in actions]
+    selectors = {str(getattr(a, "selector", "") or "") for a in actions}
+    for name, cover in covers.items():
+        found = await safe_evaluate(page, f"{JS_FIND_COVER_CLOSE}({json.dumps(name)})", default=None)
+        if not isinstance(found, dict) or not found.get("xpath"):
+            continue
+        xpath = str(found["xpath"])
+        if dom is not None:  # for the model-free dismissal (navigator._dismiss_cover)
+            dom.setdefault("cover_closes", []).append({"name": name, "cover": cover, "xpath": xpath,
+                                                       "box": str(found.get("box") or "")})  # fmt: skip
+        if f"xpath={xpath}" in selectors or any(d.startswith(f"'{name}'") for d in listed):
+            continue
+        from stagehand import Action  # noqa: PLC0415 - the same type the element lists are built from
+
+        added.append(Action(selector=f"xpath={xpath}", description=f"'{name}' button (closes the pop-up '{cover[:40]}')",
+                            method="click", arguments=[]))  # fmt: skip
+    if not added:
+        return actions, unavailable, blocked, twins
+    shift = len(added)
+
+    def moved(found: dict[int, str]) -> dict[int, str]:
+        return {i + shift: v for i, v in found.items()}
+
+    log.info("  Listed the cover's close control first: %s", ", ".join(repr(a.description) for a in added))
+    return [*added, *actions], moved(unavailable), moved(blocked), moved(twins)
 
 
 async def _refuse_if_blocked(page: Any, action: Any) -> None:

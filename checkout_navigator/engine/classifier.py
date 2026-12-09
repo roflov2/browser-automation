@@ -1903,6 +1903,12 @@ def removal_refusal(instruction: str, target: Any, dom: dict[str, Any], archetyp
     )
 
 
+# A pop-up's close or dismiss button, by its whole label.
+CLOSE_LABEL = re.compile(
+    r"^\s*(?:[×✕✖xX]|close(?:\s+\w+)?|dismiss|ok(?:ay)?(?:,?\s*got\s+it)?|got\s+it|no\s+thanks?|not\s+now"
+    r"|maybe\s+later|continue|accept(?:\s+all)?(?:\s+cookies)?)\s*[!.>]*\s*$",
+    re.IGNORECASE,
+)
 KEY_NAME = re.compile(r"^\s*(?:enter|return|escape|esc|tab|space)\s*(?:key)?\s*$", re.IGNORECASE)
 
 
@@ -2175,10 +2181,19 @@ async def determine_next_step(
             return _fallback(observed_elements, decision.reason)
         decision.instruction = f"Click {getattr(target, 'description', 'the element')}"
     if target is None and (missing := missing_click_label(decision.instruction, observed_elements)) is not None:
-        # Acting would re-observe the page and click its first hit, whatever that is: report the miss instead.
-        log.info("  %r names %r, which is not on this page; not acting", decision.instruction, missing)
-        return NextAction(instruction=decision.instruction, reason=decision.reason, missing_label=missing)
+        return _missing_label_outcome(decision.instruction, decision.reason, missing, observed_elements)
     return NextAction(instruction=decision.instruction, target=target, reason=decision.reason)
+
+
+def _missing_label_outcome(instruction: str, reason: str, missing: str, observed: Observation) -> NextAction:
+    """A click on a label the page's lists do not carry. A pop-up's close ('x', 'OK, GOT IT') while a pop-up is open
+    is located by observe() straight away (15 refusals came before that fallback was reached); anything else is
+    reported as missing: acting would re-observe the page and click its first hit, whatever that is."""
+    if CLOSE_LABEL.match(missing) and observed.dom.get("overlay"):
+        log.info("  %r names the pop-up close %r, which is not listed; locating it with observe()", instruction, missing)
+        return NextAction(instruction=instruction, reason=reason)
+    log.info("  %r names %r, which is not on this page; not acting", instruction, missing)
+    return NextAction(instruction=instruction, reason=reason, missing_label=missing)
 
 
 def _fallback(observed: Observation, reason: str) -> NextAction:

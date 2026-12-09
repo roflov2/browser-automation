@@ -2709,6 +2709,37 @@ JS_CLICK_XPATH = r"""(xpath => {
 })"""
 
 
+async def _dismiss_cover(
+    page: Any, step: int, elements: Observation, context: dict[str, Any], history: list[str]
+) -> bool:
+    """When every listed element is covered by the same pop-up, or is one of that pop-up's own controls, and the
+    pop-up's close is known (a notification prompt or cookie notice over the whole page, never part of the purchase),
+    click that close once per page and pop-up, without asking the model. True if it did (this step's action)."""
+    closes = [c for c in elements.dom.get("cover_closes") or [] if isinstance(c, dict) and c.get("xpath")]
+    if not closes or not elements.actions:
+        return False
+    close = closes[0]
+    cover, box = str(close.get("cover") or ""), str(close.get("box") or "")
+    covered = 0
+    for index, action in enumerate(elements.actions):
+        xpath = str(getattr(action, "selector", "") or "").removeprefix("xpath=")
+        if elements.blocked.get(index, "").startswith(f"covered by '{cover}'"):
+            covered += 1
+        elif not (box and (xpath == box or xpath.startswith(f"{box}/"))) and xpath != close["xpath"]:
+            return False  # something on the page is usable: the model decides
+    done: set[str] = context.setdefault("covers_dismissed", set())
+    key = f"{stable_url(elements.url)}|{cover}"
+    if not covered or key in done:
+        return False
+    done.add(key)
+    log.info("Step %d: every element is covered by %r; clicking its %r first", step + 1, cover[:40], close["name"])
+    await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str(close['xpath']))})")
+    await settle(page, 1000)
+    history.append(f"step {step}: every element was covered by the pop-up '{cover[:40]}': closed it with its "
+                   f"'{close['name']}' (no model call)")  # fmt: skip
+    return True
+
+
 def cart_way_failed(history: list[str]) -> bool:
     """One of the last three steps clicked a way to the bag that did nothing or was refused as off-screen / covered."""
     return any(CART_WAY_FAILED.search(line) for line in history[-3:])
@@ -3090,6 +3121,10 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         # 1. Are we at checkout? If yes: done (unless the screenshot shows otherwise).
         if (result := await _payment_wall(stagehand, page, step, elements, context, history, entry)) is not None:
             return result
+
+        if await _dismiss_cover(page, step, elements, context, history):
+            prev_state = None
+            continue
 
         # Stagnation guard: only when BOTH the URL and the interactive-DOM hash are unchanged since the last step.
         current_state = (elements.url, compute_dom_hash(elements))
