@@ -1379,6 +1379,15 @@ JS_SCAN = (
             .forEach(id => { const n = doc.getElementById(id); if (n) parts.push(n.innerText); });
         if (el.id) { const l = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) parts.push(l.innerText); }
         const wrap = el.closest('label'); if (wrap) parts.push(wrap.innerText);
+        // A tick box named only by the text beside it ('I'm 18 or over. Learn more' next to an unlabelled box above
+        // Add to cart): the next sibling's words, a level or two up while the block holds no other field.
+        if (!clean(parts.filter(Boolean).join('')) && /^(checkbox|radio)$/i.test(el.type || '')) {
+            for (let n = el, i = 0; n && i < 3 && !parts.some(Boolean); n = n.parentElement, i++) {
+                if (i > 0 && n.querySelectorAll('input, select, textarea').length > 1) break;
+                const next = n.nextElementSibling, text = next ? clean(next.innerText) : '';
+                if (text && text.length <= 120) parts.push(text);
+            }
+        }
         return clean(parts.filter(Boolean).join(' | ')).slice(0, 160);
     };
     // Choice-like controls (isChoice, groupBox: JS_CHOICE). Checkboxes get a group too, but never count as one choice.

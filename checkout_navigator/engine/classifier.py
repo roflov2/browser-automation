@@ -27,6 +27,7 @@ from checkout_navigator.engine.cdp_guard import (
     DESCRIBE_LIMIT,
     OWN_NAME,
     Observation,
+    SelfExplainedRefusal,
     cross_origin_frame_fields,
     final_purchase_match,
     safe_evaluate,
@@ -996,6 +997,13 @@ def _error_lines(errors: Sequence[dict[str, Any]], limit: int = 4) -> str:
     return "; ".join(parts[:limit]) + more
 
 
+def _blocker_lines(dom: dict[str, Any], controls: Sequence[Any], url: str) -> list[str]:
+    """The form state's first lines: a product that needs an age declaration (never ticked: another product is
+    chosen), then a page-level alert tied to no field."""
+    lines = [AGE_LINE] if is_product_page(dom, url) and age_declaration(controls) else []
+    return [*lines, alert] if (alert := _alert_line(dom)) else lines
+
+
 def _alert_line(dom: dict[str, Any]) -> str:
     """The form-state line for a page-level alert tied to no field (the scan's `page_alerts`) that the page messages
     do not already quote: '- The page shows an alert (deal with it first): "..."'. '' if there is none."""
@@ -1247,8 +1255,7 @@ def form_state(
     in_dialog = [c for c in controls if c.get("in_dialog")]
     submits = [c for c in controls if _is_button(c) and not c.get("disabled") and SUBMIT_TEXT.search(_control_name(c))]
     lines = _gap_lines(gaps, address_pending, _page_error_lines(dom))
-    if alerts := _alert_line(dom):
-        lines.insert(0, alerts)
+    lines[:0] = _blocker_lines(dom, controls, url)
     if conflicts := _conflict_line(dom, controls, persona):
         lines.insert(0, conflicts)
     if suggestions:
@@ -2076,6 +2083,74 @@ def bare_url(url: str) -> str:
     return f"{parts.netloc}{parts.path}".rstrip("/").lower()
 
 
+# A control's card, as the element list names it: "'Add to cart' button for 'Ice Cream Maker $29.00'".
+CARD_CONTEXT = re.compile(r"\bfor '([^']+)'")
+
+# A self-declaration of age next to a product's add button: never ticked (the user's decision, 2026-12-10).
+AGE_DECLARATION = re.compile(
+    r"\bi(?:'|’)?m\s+(?:18|eighteen)\b|\bi\s+am\s+(?:over\s+|at\s+least\s+)?(?:18|eighteen)\b"
+    r"|\bover\s+(?:18|eighteen)\b(?!\s*(?:months?|mths?|kg|cm))|\b18\s*(?:\+(?!\s*(?:months?|mths?|m\b))"
+    r"|years?\s+(?:of\s+age\s+)?or\s+(?:over|older))"
+    r"|\bof\s+legal\s+(?:drinking\s+|purchasing\s+)?age\b|\bconfirm\s+(?:that\s+)?i\s+am\s+(?:an\s+)?adult\b",
+    re.IGNORECASE,
+)
+AGE_LINE = (
+    "- This product needs an age declaration (18+): never tick it. Go back and choose another product (not a knife, "
+    "blade, lighter, aerosol, alcohol, tobacco or vape)"
+)
+AGE_TICK = "never tick an age declaration: this product is age-restricted (18+). Go back and choose another product"
+AGE_PRODUCT = "'{name}' is age-restricted (18+, it asks for an age declaration): choose another product"
+
+
+def age_declaration(controls: Sequence[Any]) -> str:
+    """The name of an age self-declaration control ('I'm 18 or over'), '' if the page has none."""
+    for control in controls:
+        if not isinstance(control, dict):
+            continue
+        tick = _is_choice(control) or str(control.get("type") or "").lower() == "checkbox" or control.get("role") == "checkbox"
+        if tick and AGE_DECLARATION.search(name := _control_name(control)):
+            return name
+    return ""
+
+
+@dataclass
+class AgeRestricted:
+    """Products whose page asks for an age declaration, by product URL (and name): never ticked, never chosen again,
+    as the undeliverable memory works."""
+
+    items: dict[str, str] = field(default_factory=dict)  # product URL -> the product page's first heading
+
+    def see(self, dom: dict[str, Any], url: str) -> None:
+        if url and is_product_page(dom, url) and age_declaration(dom.get("controls") or []):
+            headings = [str(h).strip() for h in dom.get("headings") or [] if str(h).strip()]
+            self.items[bare_url(url)] = headings[0] if headings else ""
+
+    def refuse(self, instruction: str, target: Any, observed: Observation | None, archetype: Any) -> None:
+        """Refuse ticking an age declaration, adding a remembered product, or opening one again."""
+        if archetype not in RETAIL_ARCHETYPES or not CLICK_VERB.search(instruction or ""):
+            return
+        name = clicked_name(instruction, target)
+        description = str(getattr(target, "description", "") or "") if target is not None else ""
+        if AGE_DECLARATION.search(f"{name} {description.split(' for ', 1)[0]}"):
+            raise SelfExplainedRefusal(AGE_TICK)
+        url = observed.url if observed is not None else ""
+        if not self.items:
+            return
+        if bare_url(url) in self.items and ADD_TO_CART.search(name):
+            raise SelfExplainedRefusal(AGE_PRODUCT.format(name=self.items[bare_url(url)] or "this product"))
+        selector = str(getattr(target, "selector", "") or "").removeprefix("xpath=") if target is not None else ""
+        controls = observed.controls if observed is not None else []
+        for control in controls:
+            if not isinstance(control, dict) or control.get("tag") != "a":
+                continue
+            if not ((selector and control.get("xpath") == selector) or (not selector and _control_name(control) == name)):
+                continue
+            path = urlsplit(str(control.get("href") or "")).path.rstrip("/").lower()
+            for key, item in self.items.items():
+                if (path and key.endswith(path)) or (item and item.lower() in _control_name(control).lower()):
+                    raise SelfExplainedRefusal(AGE_PRODUCT.format(name=item or key))
+
+
 @dataclass
 class Undeliverable:
     """The products a page said cannot be delivered, by product URL. One checkout said 'we are unable to deliver to
@@ -2120,6 +2195,12 @@ class Undeliverable:
         name = clicked_name(instruction, target)
         here = self.names.get(bare_url(url), "")
         same_product = bare_url(url) in self.items or (bool(here) and here in self.items.values())
+        description = str(getattr(target, "description", "") or "") if target is not None else ""
+        if (card := CARD_CONTEXT.search(description)) is not None:
+            # An add on a product card is that card's product: refused only when the card is the undeliverable item
+            # (a search page's other card was refused as the knife set's 'cannot be delivered').
+            names = [n.lower() for n in self.items.values() if n]
+            same_product = any(n in card.group(1).lower() for n in names)
         if clicking and same_product and ADD_TO_CART.search(name) and not REMOVE_ITEM.search(name):
             why = "adding it again will not change that"
         elif not _says_not_deliverable(dom) or REMOVE_ITEM.search(f"{instruction} {name}"):
