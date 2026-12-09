@@ -243,14 +243,64 @@ async def _scroll_page(
     return True
 
 
+MISSING_LIMIT = 3  # 'not on this page' refusals on one page before the run leaves it
+
+
+def missing_note(label: str, with_image: bool, repeated: bool) -> str:
+    """The refusal for a click on a label that is not listed. With a screenshot on the step, the label is most likely
+    a picture (a product in a catalogue page's image); named a second time, it is called out as not a control."""
+    if with_image:
+        line = (f"'{label}' is only in the picture, not a control on this page. Choose a listed element, or use "
+                "search / a category link")  # fmt: skip
+    else:
+        line = f"'{label}' is not on this page; choose from the observed elements"
+    if repeated:
+        line += f". '{label}' is not a control on this page: don't name it again"
+    return line
+
+
+async def _missing_label(
+    page: Any, step: int, decision: NextAction, elements: Observation | None, context: dict[str, Any],
+    history: list[str],
+) -> None:
+    """The refusal for a missing label, counted per page: the second time the same label is named it is called out
+    as not a control, and the third refusal on one page leaves it (Back), as the stagnation guard does for clicks
+    that change nothing. One catalogue viewer took 15 such refusals for products that were only in its images."""
+    label = str(decision.missing_label)
+    page_key = bare_url(elements.url if elements is not None else await _url(page))
+    counts: dict[str, list[str]] = context.setdefault("missing_labels", {})
+    named = counts.setdefault(page_key, [])
+    named.append(label.lower())
+    note = missing_note(label, bool(context.get("step_image")), named.count(label.lower()) >= 2)
+    history.append(f"step {step}: {note}")
+    if len(named) >= MISSING_LIMIT:
+        counts[page_key] = []
+        log.info("Step %d: %d labels named on this page are not on it; going back", step + 1, len(named))
+        await _leave_page(page, context)
+        history.append(f"step {step}: {len(named)} named elements were not on this page: went back. Use the site "
+                       "search or a category link to reach a page that lists products")  # fmt: skip
+
+
+async def _leave_page(page: Any, context: dict[str, Any]) -> None:
+    """Back in history; the site's home page when there is no page to go back to."""
+    before = await _url(page)
+    try:
+        await page.go_back()
+    except Exception as error:  # noqa: BLE001 - no history entry: the home page instead
+        log.debug("  Back failed (%r)", error)
+    if await _url(page) == before and (home := str((context.get("hints") or {}).get("site_url") or "")):
+        await page.goto(home)
+    await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
+
+
 async def _without_acting(
-    page: Any, step: int, decision: NextAction, hints: dict[str, Any], history: list[str]
+    page: Any, step: int, decision: NextAction, hints: dict[str, Any], history: list[str],
+    elements: Observation | None = None, context: dict[str, Any] | None = None,
 ) -> bool:
     """A step that needs no act(): a label the page does not have (nothing clicked, so the next step decides again
     rather than scroll), or a page scroll. True if the step is done."""
     if decision.missing_label:
-        history.append(f"step {step}: '{decision.missing_label}' is not on this page; choose from the observed "
-                       "elements")  # fmt: skip
+        await _missing_label(page, step, decision, elements, context if context is not None else {}, history)
         return True
     return await _scroll_page(page, step, decision, hints, history)
 
@@ -3119,7 +3169,7 @@ async def _decide(
         history.append(f"step {step}: model saw no way forward ({decision.reason[:100]}); scrolled to recover")
         await recover_from_stagnation(page, hints)
         return None, None
-    if await _without_acting(page, step, decision, hints, history):
+    if await _without_acting(page, step, decision, hints, history, elements, context):
         return None, None
     return decision, None
 

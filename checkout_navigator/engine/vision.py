@@ -84,7 +84,10 @@ PAYMENT_EVIDENCE = re.compile(
 STEP_IMAGE_NOTE = (
     "\n\nA screenshot of the browser viewport is attached. Use it to see which dialog, panel or checkout section is "
     "open, what is covered, and what a field shows. Act only on listed elements, by their [index]. If what you need "
-    "is visible in the screenshot but not in the list, say so in `reason` and name it as it is shown."
+    "is visible in the screenshot but not in the list, say so in `reason` and name it as it is shown. Pictures of "
+    "products inside an image, a flyer, a catalogue or a banner are not controls: only listed elements can be acted "
+    "on. If the product you want appears only in the picture, go somewhere that lists products (the site search, a "
+    "category link) instead."
 )
 
 
