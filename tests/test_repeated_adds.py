@@ -64,6 +64,9 @@ def test_any_add_is_refused_once_at_checkout() -> None:
     checkout = {"controls": [_header(1), {"tag": "input", "type": "email", "label": "Email", "required": True}]}
     adds.see(checkout, "https://shop.example/checkout", PRODUCT_URL)
     message = adds.refusal(ADD, None, _product(1), "https://shop.example/p/hand-warmers", False)
+    # Off the checkout the refusal sends the run to the bag (Phase 6 #5); on it, to the checkout's next field.
+    assert message and "already in the bag" in message and "Open the cart" in message
+    message = adds.refusal(ADD, None, checkout, "https://shop.example/checkout", False)
     assert message and "reached checkout" in message
 
 

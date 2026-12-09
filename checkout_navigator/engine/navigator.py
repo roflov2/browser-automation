@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -78,6 +79,7 @@ from checkout_navigator.engine.classifier import (
     CARD_KINDS,
     CART_PANEL_BUTTON,
     CLICK_VERB,
+    COLLECTION,
     CREATE_ACCOUNT,
     GUEST_CHECKOUT,
     NO_TYPED_TEXT,
@@ -86,8 +88,10 @@ from checkout_navigator.engine.classifier import (
     REMOVE_ITEM,
     RETAIL_ARCHETYPES,
     SEPARATORS,
+    STATE_NAMES,
     SUGGESTION_MATCH,
     TYPE_VERB,
+    AgeRestricted,
     CheckoutSignals,
     NextAction,
     TypedFields,
@@ -123,6 +127,7 @@ from checkout_navigator.engine.classifier import (
     target_matches_instruction,
     typed_field,
     typed_text,
+    unchosen_groups_in_order,
     unknown_placeholder_message,
     unknown_placeholders,
 )
@@ -139,6 +144,7 @@ from checkout_navigator.engine.dom_elements import (
     usable,
 )
 from checkout_navigator.engine.dom_elements import _name as scanned_name
+from checkout_navigator.engine.form_fill import fill_rest_of_form, starts_fill
 from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import (
     PRODUCT_HREF,
@@ -464,8 +470,14 @@ def cart_panel_checkout(observed: Observation | None) -> str | None:
     # A panel button the clickable check flagged (a sign-up popup's backdrop over the cart panel's 'Go to cart') is
     # not one to use: closing that popup was refused for it, and clicking it was refused as covered, a deadlock.
     covered = flagged_xpaths(observed)
+    # Only a listed control counts: a hidden mini-cart flyout is never listed, so its 'Checkout' is never flagged
+    # either, and it refused closing a survey over the cart (Phase 6: a deadlock of 11 steps).
+    listed = {str(getattr(a, "selector", "") or "").removeprefix("xpath=")
+              for i, a in enumerate(observed.actions[: observed.describe_limit]) if i not in observed.unavailable}  # fmt: skip
     for control in observed.controls:
         if not isinstance(control, dict) or control.get("disabled") or str(control.get("xpath") or "") in covered:
+            continue
+        if control.get("xpath") and observed.actions and str(control["xpath"]) not in listed:
             continue
         if not (control.get("in_dialog") or control.get("in_popup")):
             continue
@@ -482,11 +494,16 @@ def cart_panel_checkout(observed: Observation | None) -> str | None:
     return None
 
 
+NOT_A_CART_PANEL = re.compile(r"\bsurvey\b|\bfeedback\b|questionnaire|popup in a frame", re.IGNORECASE)
+
+
 def refuse_closing_cart_panel(instruction: str, target: Any, observed: Observation | None) -> None:
     """After 'Add to cart' a cart drawer opens with a 'Checkout' button: closing it (or a popup over it) first only
     costs steps. Refused only when such a button is there and clickable."""
     if not _closes_something(instruction, target):
         return
+    if NOT_A_CART_PANEL.search(f"{instruction} {getattr(target, 'description', '') if target is not None else ''}"):
+        return  # a survey or feedback pop-up is never the cart panel: closing it is always allowed
     if observed is not None and popup_kind(observed.dom) == "empty":
         return  # an empty bag's 'View bag' leads nowhere: closing it is fine
     if (label := cart_panel_checkout(observed)) is not None:
@@ -597,8 +614,13 @@ class QuickViews:
     chose: bool = False  # an option was chosen in it
     closed: set[str] = field(default_factory=set)
 
-    def refused(self, decision: NextAction | None, url: str = "") -> bool:
-        return bool(key := click_key(decision)) and f"{bare_url(url)}|{key}" in self.closed
+    def refused(self, decision: NextAction | None, url: str = "", observed: Observation | None = None) -> bool:
+        """Reopening a panel closed with nothing chosen. Never a link to a product page, and never an option's choice
+        (a size): only the button that opened that product's panel (Phase 6: a listing's product link was refused 36
+        times, a size choice for 14 steps)."""
+        if not (key := click_key(decision)) or f"{bare_url(url)}|{key}" not in self.closed:
+            return False
+        return not (_clicks_link(decision) or _chooses_option(decision, observed))
 
     def record(
         self, decision: NextAction | None, history_line: str, observed: Observation | None, url: str = ""
@@ -611,8 +633,23 @@ class QuickViews:
             if self.opener and not self.chose and not _cross_sell_panel(observed):
                 self.closed.add(self.opener)
             self.opener = ""
-        elif self.opener and _chooses_option(decision, observed):
+        elif self.opener and (_chooses_option(decision, observed) or _added_in_panel(decision, observed)):
             self.chose = True
+
+
+def _added_in_panel(decision: NextAction | None, observed: Observation | None) -> bool:
+    """The step added the item from the panel: an add click, or the page says it is in the bag."""
+    if decision is not None and is_add_click(decision.instruction or "", decision.target):
+        return True
+    return observed is not None and bool(added_to_cart(observed.dom))
+
+
+def _clicks_link(decision: NextAction | None) -> bool:
+    """The click is on a link (to a product page), by its target's description or the instruction's words."""
+    if decision is None:
+        return False
+    description = str(getattr(decision.target, "description", "") or "") if decision.target is not None else ""
+    return bool(re.search(r"'\s+link\b", description) or re.search(r"'\s+link\b", decision.instruction or ""))
 
 
 def _cross_sell_panel(observed: Observation | None) -> bool:
@@ -798,6 +835,10 @@ async def _payment_shot(page: Any, observed: Observation) -> bytes | None:
     return jpeg
 
 
+# A delivery or pickup choice's own name, for checking the pickup check against the element list.
+PICKUP_WORDS = re.compile(r"click\s*(?:&|and|\+)\s*collect|\bpick\s*-?\s*up\b|\bcollect(?:ion)?\b|\bin[\s-]*store\b", re.I)
+DELIVERY_WORDS = re.compile(r"\bdeliver(?:y|ed)?\b|\bship(?:ping)?\b|\bcourier\b|\bpostal\b", re.I)
+
 # A checkout set to store pickup: a chosen option that says collect / pick up, a 'Collection details' heading, or an
 # order summary's 'Click and collect $5'. The site can choose it itself, so this reads the page, not the clicks.
 JS_PICKUP_CHOSEN = r"""(() => {
@@ -815,22 +856,35 @@ JS_PICKUP_CHOSEN = r"""(() => {
         }
         return clean(el.innerText || el.textContent || '');
     };
+    // Chosen means a checked input or option, an aria state equal to "true", or a selected-looking class. The
+    // attribute's presence is not enough: an unselected tab carries aria-selected="false" (Phase 6: the delivery
+    // tab beside an unselected 'Click & Collect' tab vetoed every DONE).
+    const isChosen = el => el.tagName === 'INPUT' || el.tagName === 'OPTION'
+        || ['aria-checked', 'aria-selected', 'aria-pressed'].some(a => el.getAttribute(a) === 'true')
+        || (!['aria-checked', 'aria-selected', 'aria-pressed'].some(a => el.hasAttribute(a))
+            && SELECTED_CLASS.test(typeof el.className === 'string' ? el.className : ''));
     const chosen = Array.from(document.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked, '
-        + '[aria-checked="true"], [aria-selected="true"], [aria-pressed="true"], option:checked, [class]'))
-        .filter(el => el.tagName === 'INPUT' || el.tagName === 'OPTION' || el.hasAttribute('aria-checked')
-            || el.hasAttribute('aria-selected') || el.hasAttribute('aria-pressed') || SELECTED_CLASS.test(el.className || ''));
+        + '[aria-checked="true"], [aria-selected="true"], [aria-pressed="true"], option:checked, [class]')).filter(isChosen);
+    const hiddenInput = el => el.tagName === 'INPUT' && (!shown(el) || Number(getComputedStyle(el).opacity) === 0);
+    // A styled toggle: the radio is hidden and its tile shows the choice. When a visible chosen tile says delivery, a
+    // hidden checked collect radio is stale (the toggle's own state is what the shopper sees).
+    const deliveryShown = chosen.some(el => !hiddenInput(el) && el.tagName !== 'OPTION' && shown(el)
+        && (t => t && t.length <= 160 && DELIVER.test(t) && !COLLECT.test(t))(textOf(el)));
     for (const el of chosen) {
         if (el.tagName !== 'OPTION' && !shown(el) && !(el.tagName === 'INPUT' && el.parentElement && shown(el.parentElement))) continue;
+        if (hiddenInput(el) && deliveryShown) continue;
         const t = textOf(el);
-        if (t && t.length <= 160 && COLLECT.test(t) && !DELIVER.test(t)) return t.slice(0, 100);
+        if (t && t.length <= 160 && COLLECT.test(t) && !DELIVER.test(t))
+            return { said: t.slice(0, 100), by: `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''} '${t.slice(0, 60)}'` };
     }
     for (const h of document.querySelectorAll('h1, h2, h3, h4, h5, legend, strong, [role="heading"]')) {
         const t = clean(h.innerText);
-        if (shown(h) && /^(?:collection\s+details|collect(?:ing)?\s+from\b|pick\s*-?\s*up\s+(?:details|location)\b)/i.test(t)) return t.slice(0, 100);
+        if (shown(h) && /^(?:collection\s+details|collect(?:ing)?\s+from\b|pick\s*-?\s*up\s+(?:details|location)\b)/i.test(t))
+            return { said: t.slice(0, 100), by: `heading '${t.slice(0, 60)}'` };
     }
     for (const el of document.querySelectorAll('aside, [class*="summary" i]')) {
         const m = shown(el) && clean(el.innerText).match(/click\s*(?:&|and)\s*collect\s*(?:\$\s?\d[\d.]*|free)/i);
-        if (m) return m[0];
+        if (m) return { said: m[0], by: 'order summary' };
     }
     return '';
 })()"""
@@ -841,13 +895,43 @@ PICKUP_NOTE = (
 
 
 async def _pickup_chosen(page: Any) -> str:
-    """The words of a chosen store pickup on this page, or ''."""
+    """The words of a chosen store pickup on this page, or ''. The element that matched is logged at debug level."""
     try:
         said = await safe_evaluate(page, JS_PICKUP_CHOSEN, default="")
     except Exception as error:  # noqa: BLE001 - a page that cannot be read is judged as before
         log.debug("  Could not read the delivery method: %r", error)
         return ""
+    if isinstance(said, dict):
+        log.debug("  Pickup chosen, read from %s", str(said.get("by") or "")[:120])
+        said = said.get("said")
     return said if isinstance(said, str) else ""
+
+
+def _listed_delivery_chosen(observed: Observation) -> str:
+    """The listed delivery choice marked selected when the listed pickup choice beside it is not, or ''. The element
+    list reads a toggle's state from its own attributes, so when it disagrees with the pickup check, it wins."""
+    delivery = pickup = ""
+    for control in observed.controls:
+        if not (control.get("choice") or control.get("type") == "radio" or control.get("role") in ("radio", "tab")):
+            continue
+        name = str(control.get("option") or control.get("label") or control.get("text") or "")
+        if PICKUP_WORDS.search(name) and not DELIVERY_WORDS.search(name):
+            if control.get("checked"):
+                return ""
+            pickup = pickup or name
+        elif DELIVERY_WORDS.search(name) and control.get("checked"):
+            delivery = delivery or name
+    return delivery if delivery and pickup else ""
+
+
+async def _page_pickup(page: Any, observed: Observation) -> str:
+    """The pickup check's words, unless the element list shows a delivery choice selected beside an unselected
+    pickup choice: then '' (the disagreement is logged)."""
+    said = await _pickup_chosen(page)
+    if said and (shown := _listed_delivery_chosen(observed)):
+        log.info("  The pickup check read %r, but the element list has %r selected: trusting the list", said[:60], shown)
+        return ""
+    return said
 
 
 def _pickup_veto(context: dict[str, Any], observed: Observation, step: int, said: str, history: list[str]) -> None:
@@ -872,7 +956,8 @@ async def _vision_vetoes(
     a payment element, does not veto card fields or payment choices beside a pay button. With no check, a failed one,
     or no vetoes left, the DONE stands ('dom')."""
     retail = context.get("archetype") in RETAIL_ARCHETYPES
-    if retail and (said := await _pickup_chosen(page)):
+    said = await _page_pickup(page, observed) if retail else ""
+    if said:
         _pickup_veto(context, observed, step, said, history)  # home delivery only: a pickup order is never DONE
         return True, ""
     gate = _gate(context)
@@ -1087,15 +1172,28 @@ EXPRESS_WALLET_REFUSAL = (
 )
 
 
+SHOP_CHECKOUT = re.compile(
+    r"^\W*(?:secure\s+)?(?:proceed\s+to\s+)?(?:check\s*-?\s*out|continue)(?:\s+securely)?\W*$", re.IGNORECASE
+)
+
+
 def refuse_express_wallet(instruction: str, target: Any) -> None:
     """A click on an express-checkout wallet ('Amazon Pay', 'G Pay', 'PayPal Checkout', 'Buy with Shop Pay') is
-    refused: what is clicked (the first quoted label, or observe()'s target), not why."""
+    refused: what is clicked (the first quoted label, or observe()'s target), not why. Only the control's own name
+    counts, never the `for '...'` context naming the block it sits in (Phase 6: a shop's 'CHECKOUT SECURELY' button
+    for 'Express Checkout $19.99' was refused), and a button named only Checkout / Continue is never a wallet."""
     if not CLICK_VERB.search(instruction):
         return
     labels = QUOTED_LABEL.findall(instruction)
     named = labels[0] if labels else instruction
     target_text = str(getattr(target, "description", "") or "") if target is not None else ""
-    if EXPRESS_WALLET.search(named) or EXPRESS_WALLET.search(target_text):
+    target_text = target_text.split(" for '", 1)[0]
+    if EXPRESS_WALLET.search(target_text):
+        raise SelfExplainedRefusal(EXPRESS_WALLET_REFUSAL)  # what observe() matched is a wallet, whatever it was called
+    own = [name for name in (labels[0] if labels else "", target_text.strip(" '")) if name]
+    if any(SHOP_CHECKOUT.match(name.split("'")[0]) for name in own):
+        return
+    if EXPRESS_WALLET.search(named):
         raise SelfExplainedRefusal(EXPRESS_WALLET_REFUSAL)
 
 
@@ -1386,11 +1484,12 @@ def bag_has_item(context: dict[str, Any], dom: dict[str, Any]) -> bool:
 def refuse_leaving_checkout(
     instruction: str, target: Any, observed: Observation | None, archetype: Any, in_bag: bool = True
 ) -> None:
-    """On a retail checkout page, a click on an order-summary or item-list link that leads to a product page is
-    refused, once something is in the bag (`in_bag`). A product listing is never a checkout page."""
+    """On a retail checkout or cart page, a click on an order-summary or item-list link that leads to a product page
+    is refused, once something is in the bag (`in_bag`). A product listing is never a checkout page."""
     if archetype not in RETAIL_ARCHETYPES or observed is None or not CLICK_VERB.search(instruction) or not in_bag:
         return
-    if not on_checkout_page(observed.dom, observed.url) or is_listing(observed.dom):
+    on_cart = bool(CART_PATH.search(urlparse(observed.url).path))
+    if not (on_checkout_page(observed.dom, observed.url) or on_cart) or is_listing(observed.dom):
         return
     for control in target_controls(instruction, target, observed):
         href = str(control.get("href") or "")
@@ -1496,9 +1595,68 @@ LITERAL_DETAIL = {
 }
 
 
+# Address parts typed or chosen by hand: a postcode, suburb or state that is not the shopper's.
+ADDRESS_PART_FIELDS = (
+    ("postcode", re.compile(r"post\s*code|postal|\bzip\b", re.IGNORECASE)),
+    ("suburb", re.compile(r"suburb|\bcity\b|\btown\b|locality", re.IGNORECASE)),
+    ("state", re.compile(r"\bstate\b|territory|province", re.IGNORECASE)),
+)
+STATE_CHOICE = (
+    "that is not the delivery address's state ({state}). If the page says the state does not match the postcode, the "
+    "postcode is wrong: type %postcode% into the postcode field, and keep the state {state}"
+)
+
+
+def _address_part_refusal(instruction: str, target: Any, persona: dict[str, str]) -> str | None:
+    """A postcode, suburb or state typed as literal text that is not the shopper's (the site's default postcode read
+    from the screenshot), or a state chosen that is not the address's: the message, else None."""
+    typing = bool(TYPE_VERB.search(instruction))
+    if not typing and not SELECT_VERB.search(instruction):
+        return None
+    text = typed_text(instruction) if typing else (QUOTED_LABEL.findall(instruction) or [""])[0]
+    if not text or PLACEHOLDER.fullmatch(text):
+        return None
+    field_name = typed_field(instruction, target) if typing else " ".join(QUOTED_LABEL.findall(instruction)[1:])
+    for key, pattern in ADDRESS_PART_FIELDS:
+        if not (wanted := persona.get(key)) or not pattern.search(field_name):
+            continue
+        same = _same_place(text, wanted, key)
+        if same:
+            return None
+        if key == "state" and not typing:
+            return STATE_CHOICE.format(state=wanted)
+        return f"'{text[:30]}' is not the shopper's {key}: type %{key}% into that field"
+    return None
+
+
+def _same_place(text: str, wanted: str, key: str) -> bool:
+    plain = " ".join(text.lower().split())
+    if key == "state":
+        return plain in (wanted.lower(), STATE_NAMES.get(wanted.upper(), wanted).lower())
+    return plain == " ".join(wanted.lower().split())
+
+
+PERSONALISATION_FIELD = re.compile(r"personali[sz]|engrav|monogram|enter\s+up\s+to\s+\d+\s+characters", re.IGNORECASE)
+PERSONALISED = "this product is personalised (it asks for text to print or engrave): choose another product"
+
+
+def refuse_personalisation(instruction: str, target: Any, observed: Observation | None, archetype: Any) -> None:
+    """On a retail order, typing into a product's personalisation field ('Enter up to 11 characters', an engraving)
+    is refused: such an item was the one the site could not deliver, and it was chosen again in the next run."""
+    if archetype not in RETAIL_ARCHETYPES or not TYPE_VERB.search(instruction):
+        return
+    names = [typed_field(instruction, target)]
+    names += [scanned_name(c) for c in target_controls(instruction, target, observed)] if observed is not None else []
+    if any(PERSONALISATION_FIELD.search(name) for name in names):
+        raise SelfExplainedRefusal(PERSONALISED)
+
+
 def refuse_made_up_detail(instruction: str, target: Any, persona: dict[str, str]) -> None:
     """A phone number or email typed as literal text into its field, when the persona has a placeholder for it, is a
-    detail the model made up: refused, with the placeholder to type instead."""
+    detail the model made up: refused, with the placeholder to type instead. So is a postcode, suburb or state that
+    is not the shopper's (Phase 6 #9)."""
+    if (message := _address_part_refusal(instruction, target, persona)) is not None:
+        raise SelfExplainedRefusal(message)
     if not TYPE_VERB.search(instruction) or (text := typed_text(instruction)) is None or PLACEHOLDER.fullmatch(text):
         return
     field_name = typed_field(instruction, target)
@@ -1750,7 +1908,9 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
     if unknown := unknown_placeholders(instruction, persona):
         # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
         raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
+    context.setdefault("age_restricted", AgeRestricted()).refuse(instruction, target, observed, archetype)
     refuse_bad_typing(instruction, target, observed, bool(context.get("address_manual")))
+    refuse_personalisation(instruction, target, observed, archetype)
     refuse_made_up_detail(instruction, target, persona)
     if street := street_part_refusal(instruction, target, persona):
         raise SelfExplainedRefusal(street)
@@ -1814,6 +1974,8 @@ async def do_step(
         typed = typed_value(instruction, persona)
         if note := await keep_typed_text(page, outcome.selector, typed, lookup=typing_address):
             context.setdefault("step_notes", []).append(note)
+        if starts_fill(typed_text(instruction) or "") and (more := await fill_rest_of_form(page, outcome.selector, persona)):
+            context.setdefault("step_notes", []).append(more)  # one decision fills the whole form (Phase 6 #6)
     return outcome.success
 
 
@@ -1849,11 +2011,13 @@ JS_LINK_HREF = r"""(xpath => {
     try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
     catch (e) { return ''; }
     if (!el || el.nodeType !== 1) return '';
-    const own = el.closest('a[href]');
-    if (own) return own.href;
     // A button is not a link: IKEA's postcode 'Save' sits beside the dialog's only link, its cookie policy, and the
-    // run was sent there twice. Only a card's title or picture borrows the card's link.
-    if (el.closest('button, [role="button"], input[type="submit"], input[type="button"]')) return '';
+    // run was sent there twice. Only a card's title or picture borrows the card's link. That holds for a button
+    // inside the card's <a> too (an 'Add to Bag' <form><button> in it added in place, and the card was opened).
+    const button = el.closest('button, [role="button"], input[type="submit"], input[type="button"]');
+    const own = el.closest('a[href]');
+    if (button && (!own || own.contains(button))) return '';
+    if (own) return own.href;
     for (let box = el, i = 0; box && box !== document.body && i < 4; box = box.parentElement, i++) {
         const links = Array.from(box.querySelectorAll('a[href]')).filter(a => /^https?:/.test(a.href));
         const pages = new Set(links.map(a => a.origin + a.pathname));  // '?ref=price' is the same page
@@ -1905,6 +2069,10 @@ async def _open_link_directly(page: Any, selector: str, current: str, hints: dic
     return OPENED_DIRECTLY if await _url(page) != current else ""
 
 
+ADD_WORDS = re.compile(r"\badd\s+to\s+(?:bag|cart|basket|trolley)\b", re.IGNORECASE)
+ADDED_NOTE = "ok (added to the bag: the header's cart count went from {before} to {after}; same page)"
+
+
 def _clicks_a_link(decision: NextAction | None, before: Observation) -> bool:
     """True for a click step that should open another page: the instruction or target names a product card or a
     link, the target is an <a> element, or the label it quotes belongs to a scanned <a> control."""
@@ -1912,6 +2080,8 @@ def _clicks_a_link(decision: NextAction | None, before: Observation) -> bool:
         return False
     target = decision.target
     description = str(getattr(target, "description", "") or "") if target is not None else ""
+    if is_add_click(decision.instruction, target) or ADD_WORDS.search(clicked_name(decision.instruction, target)):
+        return False  # an add button, wherever it sits (inside a card's <a>, whose words then include it)
     if PRODUCT_CARD.search(f"{decision.instruction} {description}"):
         return True  # before NOT_NAVIGATION: a product's own name may say 'colour' or 'size'
     if NOT_NAVIGATION.search(f"{decision.instruction} {description}"):
@@ -2113,6 +2283,10 @@ ADD_AT_CHECKOUT = (
     "the run has reached checkout with the item in the bag: don't add anything more. Go on with the checkout's next "
     "field or its Continue button"
 )
+IN_BAG_OPEN_CART = (
+    "the item is already in the bag: don't add anything more. Open the cart ({way}) and go on to checkout from there"
+)
+NUDGES_BEFORE_CART = 2  # 'already in the bag' refusals off the checkout before the cart is opened without the model
 QUANTITY_REFUSAL = (
     "the task needs one of this item: leave the quantity at 1 (a size such as '2' is not a quantity). Only a delivery "
     "minimum the page states is a reason to raise it"
@@ -2152,6 +2326,8 @@ class CartAdds:
     at_checkout: bool = False  # a checkout page was reached since
     badge: int | None = None  # the last count the header showed
     adding: str = ""  # an add click's product page, until the next look
+    cart_url: str = ""  # the cart page's address, once seen
+    nudges: int = 0  # adds refused off the checkout with the item in the bag, since the cart was last opened
 
     def clicked(self, decision: NextAction, url: str) -> None:
         if is_add_click(decision.instruction or "", decision.target):
@@ -2167,6 +2343,8 @@ class CartAdds:
         the click; an empty cart forgets it."""
         badge = cart_badge(dom)
         count = badge[0] if badge else None
+        if CART_PATH.search(urlparse(url).path):
+            self.cart_url, self.nudges = url, 0
         if cart_is_empty(dom, url) or count == 0:
             self.url, self.count, self.at_checkout = "", None, False
         else:
@@ -2182,8 +2360,11 @@ class CartAdds:
         """The refusal for adding again (on the same product page, unless the page says the add failed; anywhere once
         at checkout) and for raising a quantity no delivery minimum asks for. None otherwise."""
         if is_add_click(instruction, target):
-            if self.at_checkout:
+            if self.at_checkout and on_checkout_page(dom, url):
                 return ADD_AT_CHECKOUT
+            if self.at_checkout:  # off the checkout (a product page): the way on is the bag, not a checkout field
+                self.nudges += 1
+                return IN_BAG_OPEN_CART.format(way=_cart_way_name(dom))
             failed = any(ADD_FAILED.search(str(e)) for e in dom.get("page_errors") or [])
             if self.url and bare_url(url) == self.url and not failed:
                 return ALREADY_ADDED.format(count=f"; the cart shows {self.count}" if self.count else "")
@@ -2191,6 +2372,14 @@ class CartAdds:
         if not minimum and raises_quantity(instruction, target):
             return QUANTITY_REFUSAL
         return None
+
+
+def _cart_way_name(dom: dict[str, Any]) -> str:
+    """The listed control that leads to the bag, quoted ('1 Cart'), or the header's cart link in words."""
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    control = header_cart(dom) or next((c for c in controls if is_cart_way(c) and usable(c)), None)
+    name = " ".join(scanned_name(control).split()) if control is not None else ""
+    return f"'{name[:40]}'" if name else "the cart / bag link in the header"
 
 
 async def _step_zero(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> EntryClassification:
@@ -2228,13 +2417,16 @@ async def _act(
         )
         log.info("  Refused: %s", message)
         history.append(f"step {step}: {decision.instruction} refused: {message}")
+        _note_refused(context, decision)
         return None
     quick: QuickViews = context.setdefault("quick_views", QuickViews())
-    if context.get("archetype") in RETAIL_ARCHETYPES and quick.refused(decision, url_before):
+    if context.get("archetype") in RETAIL_ARCHETYPES and quick.refused(decision, url_before, elements):
         log.info("  Refused: %s", REOPEN_REFUSAL)
         history.append(f"step {step}: {decision.instruction} refused: {REOPEN_REFUSAL}")
+        _note_refused(context, decision)
         return None
     context["last_step"] = history[-1] if history else ""
+    context["last_instruction"] = decision.instruction or ""
     try:
         done = await do_step(stagehand, page, decision, context, elements)
         if await _url(page) != url_before:
@@ -2250,6 +2442,7 @@ async def _act(
     except SelfExplainedRefusal as refused:  # an unknown placeholder, a covered or off-screen target
         log.info("  Refused: %s", refused)
         history.append(f"step {step}: {decision.instruction} refused: {refused}")
+        _note_refused(context, decision)
         return None
     except ActionRefused as refused:
         log.info("  Refused: %s", refused)
@@ -2346,10 +2539,33 @@ async def _step_note(
         # The page cannot see into the frame it acted in: the same page hash says nothing (a checkout form in another
         # site's frame took every field, and each read as 'no visible effect').
         return IN_FRAME_NOTE
+    if note == NO_VISIBLE_EFFECT and (missing := _unchosen_after_forward(decision, before)):
+        return f"{note}; {missing}"
+    if note in (DID_NOT_OPEN, NO_VISIBLE_EFFECT, "ok") and (added := _cart_rose(before.dom, after)):
+        return ADDED_NOTE.format(before=added[0], after=added[1])  # the click added the item: no link to open
     if note == DID_NOT_OPEN:
         hints, headless = context.get("hints") or {}, bool(context.get("headless"))
         note = await _open_link_directly(page, selector, before.url, hints, headless) or note
     return note
+
+
+def _unchosen_after_forward(decision: NextAction, before: Observation) -> str:
+    """For a forward or add click that changed nothing: the option groups with no option chosen, as a note ("'Memory
+    and storage' has no option chosen ('16 GB RAM, 512 GB SSD', ...)"); '' when every group has its choice."""
+    name = clicked_name(decision.instruction or "", decision.target)
+    if not (FORWARD_BUTTON.match(name) or ADD_WORDS.search(name) or FORWARD_LINK.search(name)):
+        return ""
+    missing = unchosen_groups_in_order(before.controls)
+    if not missing:
+        return ""
+    groups = [part.split(" (", 1) for part in missing.split("; ")]
+    return "; ".join(f"{g[0]} has no option chosen" + (f" ({g[1]}" if len(g) > 1 else "") for g in groups)
+
+
+def _cart_rose(before: dict[str, Any], after: dict[str, Any]) -> tuple[int, int] | None:
+    """The header cart's count before and after a step, when it went up on the same page; else None."""
+    was, now = cart_badge(before), cart_badge(after) if after else None
+    return (was[0], now[0]) if was is not None and now is not None and now[0] > was[0] else None
 
 
 def browser_closed(
@@ -2424,7 +2640,7 @@ class Stagnation:
             blockers = [b for b in blockers if not b.startswith(("required but empty", "empty fields"))]
         if blockers:
             return f"{line} The form is not finished: {'; '.join(blockers)}. Fix those before pressing a submit button."
-        if (usable := first_unflagged(observed)) is not None:
+        if (usable := first_unflagged(observed, avoid=(context or {}).get("refused_labels") or ())) is not None:
             return f"{line} Try '{usable}' instead."
         return f"{line} Scroll, or choose a different element, a visible product card or the site search."
 
@@ -2433,10 +2649,18 @@ STAGNATION_HINT = re.compile(r"^step \d+: \d+ actions in a row changed nothing o
 HINT_LOOKBACK = 4  # the hint and the step it led to alternate: the previous hint is at most this far back
 
 
-def first_unflagged(observed: Observation | None, limit: int = 80) -> str | None:
-    """The first observed element that is neither NOT CLICKABLE nor UNAVAILABLE, as its (shortened) description."""
+def _note_refused(context: dict[str, Any], decision: NextAction) -> None:
+    """Remember the name of a control a refusal turned down, so no stagnation hint suggests it again."""
+    if labels := QUOTED_LABEL.findall(decision.instruction or ""):
+        context.setdefault("refused_labels", set()).add(labels[0])
+
+
+def first_unflagged(observed: Observation | None, limit: int = 80, avoid: Collection[str] = ()) -> str | None:
+    """The first observed element that is neither NOT CLICKABLE nor UNAVAILABLE, as its (shortened) description.
+    Never one whose name was refused in this run (`avoid`), and never a pickup / store control."""
     if observed is None:
         return None
+    avoid = {" ".join(a.lower().split()) for a in avoid}
     cross = {str(c.get("xpath")) for c in observed.controls if isinstance(c, dict) and c.get("cross_sell")}
     for index, action in enumerate(observed.actions[:DESCRIBE_LIMIT]):
         if index in observed.blocked or index in observed.unavailable:
@@ -2444,6 +2668,10 @@ def first_unflagged(observed: Observation | None, limit: int = 80) -> str | None
         if str(getattr(action, "selector", "") or "").removeprefix("xpath=") in cross:
             continue  # another product's control: never the way on
         description = " ".join(str(getattr(action, "description", "") or "").split())
+        names = QUOTED_LABEL.findall(description)
+        own = names[0] if names else description
+        if " ".join(own.lower().split()) in avoid or COLLECTION.search(own):
+            continue  # a control refused before, or a pickup one (the guard refuses it): never the hint
         # Never suggest creating an account, or a bundle that adds other products ('Add 4 Items To Basket').
         if description and not CREATE_ACCOUNT.search(description) and not BUNDLE_ADD.search(description):
             return description if len(description) <= limit else f"{description[: limit - 1]}…"
@@ -2846,7 +3074,7 @@ async def _back_to_product(
 
 RETRY_WORDING = re.compile(
     r"refresh\s+(?:the\s+page\s+)?to\s+try\s+again|please\s+(?:refresh|retry|try\s+again)"
-    r"|went\s+wrong,?\s+please\s+(?:retry|try\s+again)",
+    r"|went\s+wrong,?\s+please\s+(?:retry|try\s+again)|something\s+went\s+wrong|try\s+again\s+later",
     re.IGNORECASE,
 )
 RELOADED = (
@@ -2873,11 +3101,46 @@ def reloadable(dom: dict[str, Any], url: str) -> bool:
 
 def retry_as_page_error(dom: dict[str, Any], url: str) -> None:
     """A page that asks to retry and is not reloaded (a checkout, a cart): its request joins the page messages the
-    model reads."""
+    model reads, with the forward button to press again when the page has one."""
     said = retry_message(dom)
     errors = [str(e) for e in dom.get("page_errors") or []]
     if said and not reloadable(dom, url) and not any(said in " ".join(e.split()) for e in errors):
-        dom["page_errors"] = [*errors, said]
+        forward = forward_name(Observation(dom=dom, url=url))
+        line = f"{said} (the page asked to retry: press '{forward}' again)" if forward else said
+        dom["page_errors"] = [*errors, line]
+
+
+RETRY_FORWARD_WAIT_S = 3.0
+RETRIED_FORWARD = "the page said '{said}': pressed '{name}' again (no model call)"
+
+
+async def _retry_forward(
+    page: Any, step: int, context: dict[str, Any], follow: AddressFollowUp, history: list[str]
+) -> bool:
+    """On a retail checkout page that asks to retry ('Something went wrong, please retry') right after a forward
+    button was pressed, press that button once more, after a short wait, without asking the model: the model pressed
+    Cancel, then Change, and reported no way forward. Once per page. True if it did (this step's action)."""
+    if context.get("archetype") not in RETAIL_ARCHETYPES:
+        return False
+    labels = QUOTED_LABEL.findall(str(context.get("last_instruction") or ""))
+    if not labels or not FORWARD_BUTTON.match(labels[0]) or not CLICK_VERB.search(str(context.get("last_instruction"))):
+        return False
+    if not (said := retry_message(dom := await scan_dom(page))):
+        return False
+    url = await _url(page)
+    if reloadable(dom, url):
+        return False  # a browse or product page is reloaded instead
+    wanted = " ".join(labels[0].lower().split())
+    button = next((c for c in dom.get("controls") or [] if isinstance(c, dict) and not c.get("disabled")
+                   and c.get("xpath") and " ".join(scanned_name(c).lower().split()) == wanted), None)  # fmt: skip
+    if button is None or not follow.allow("retry_forward", stable_url(url)):
+        return False
+    log.info("Step %d: the page asks to retry (%r); pressing %r again", step + 1, said[:80], labels[0][:60])
+    await asyncio.sleep(RETRY_FORWARD_WAIT_S)
+    await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str(button['xpath']))})")
+    await settle(page, 1000)
+    history.append(f"step {step}: {RETRIED_FORWARD.format(said=said[:80], name=labels[0][:60])}")
+    return True
 
 
 async def _reload_on_retry(
@@ -2920,6 +3183,8 @@ async def _to_cart_after_add(
     dom = await scan_dom(page)
     url = await _url(page)
     adds = context.get("cart_adds")
+    if isinstance(adds, CartAdds) and adds.nudges >= NUDGES_BEFORE_CART:
+        return await _open_cart_after_nudges(page, step, dom, url, adds, context, history)
     said = added_to_cart(dom) or ("the header's cart count went up" if isinstance(adds, CartAdds) and adds.url else "")
     if not said:
         context.pop("cart_seen_after_add", None)  # the bag is empty again: a new add starts afresh
@@ -2932,6 +3197,9 @@ async def _to_cart_after_add(
     if context.get("cart_seen_after_add") or _undone_twice(history):
         return False
     ways = [c for c in dom.get("controls") or [] if isinstance(c, dict) and is_cart_way(c) and usable(c)]
+    if dom.get("overlay"):
+        # A quick-view panel says 'Added to bag' over the page: a way outside it (the header's) is covered.
+        ways = [c for c in ways if c.get("in_dialog") or c.get("in_popup")]
     if ways and not cart_way_failed(history):
         return False
     href = str(dom.get("cart_href") or "")
@@ -2956,6 +3224,38 @@ async def _to_cart_after_add(
     return True
 
 
+CART_AFTER_NUDGES = (
+    "adding was refused {n} times off the checkout with the item in the bag: opened the cart ({href}, no model call). "
+    "Go on to checkout from there"
+)
+
+
+async def _open_cart_after_nudges(
+    page: Any, step: int, dom: dict[str, Any], url: str, adds: CartAdds, context: dict[str, Any], history: list[str]
+) -> bool:
+    """After `NUDGES_BEFORE_CART` adds refused off the checkout (the item is in the bag), open the cart: close a
+    covering pop-up first, then the page's cart link, the cart address seen earlier, or the header's cart control."""
+    n, adds.nudges = adds.nudges, 0
+    closes = [c for c in dom.get("cover_closes") or [] if isinstance(c, dict) and c.get("xpath")]
+    if dom.get("overlay") and closes:
+        await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str(closes[0]['xpath']))})")
+        await settle(page, 500)
+    href = str(dom.get("cart_href") or "") or adds.cart_url
+    control = header_cart(dom)
+    if href and href != url:
+        log.info("Step %d: adds refused %d times off the checkout; opening the cart %s", step + 1, n, href)
+        await page.goto(href)
+    elif control is not None:
+        log.info("Step %d: adds refused %d times off the checkout; clicking the header's cart", step + 1, n)
+        await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str(control.get('xpath') or ''))})")
+        href = f"the header's '{scanned_name(control)[:40]}'"
+    else:
+        return False
+    await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
+    history.append(f"step {step}: {CART_AFTER_NUDGES.format(n=n, href=href)}")
+    return True
+
+
 def _undone_twice(history: list[str]) -> bool:
     """This move already ran twice in the last four steps, each time after the model had moved on: opening the cart
     again would undo the model's step a third time, so the next step is left to the model."""
@@ -2976,10 +3276,18 @@ JS_CLICK_XPATH = r"""(xpath => {
 })"""
 
 
+# The page's way on: a checkout or continue button. When the pop-up covers it, the pop-up is closed first even if
+# other elements (a header link) can still be clicked.
+FORWARD_BUTTON = re.compile(
+    r"^\W*(?:(?:proceed|continue|go)\s+to\s+)?(?:secure\s+)?(?:check\s*-?\s*out|continue|next|proceed)\b", re.IGNORECASE
+)
+
+
 async def _dismiss_cover(
     page: Any, step: int, elements: Observation, context: dict[str, Any], history: list[str]
 ) -> bool:
-    """When every listed element is covered by the same pop-up, or is one of that pop-up's own controls, and the
+    """When every usable listed element is covered by the same pop-up, or is one of that pop-up's own controls (or
+    the page's checkout / continue button is under it), and the
     pop-up's close is known (a notification prompt or cookie notice over the whole page, never part of the purchase),
     click that close once per page and pop-up, without asking the model. True if it did (this step's action)."""
     closes = [c for c in elements.dom.get("cover_closes") or [] if isinstance(c, dict) and c.get("xpath")]
@@ -2987,22 +3295,29 @@ async def _dismiss_cover(
         return False
     close = closes[0]
     cover, box = str(close.get("cover") or ""), str(close.get("box") or "")
-    covered = 0
+    covered, forward_covered, usable = 0, False, False
     for index, action in enumerate(elements.actions):
         xpath = str(getattr(action, "selector", "") or "").removeprefix("xpath=")
         if elements.blocked.get(index, "").startswith(f"covered by '{cover}'"):
             covered += 1
-        elif not (box and (xpath == box or xpath.startswith(f"{box}/"))) and xpath != close["xpath"]:
-            return False  # something on the page is usable: the model decides
+            names = QUOTED_LABEL.findall(str(getattr(action, "description", "") or ""))
+            forward_covered = forward_covered or bool(names and FORWARD_BUTTON.match(names[0]))
+        elif index in elements.blocked or (box and (xpath == box or xpath.startswith(f"{box}/"))) or xpath == close["xpath"]:
+            continue  # hidden or off-screen (not usable), or the pop-up's own control
+        else:
+            usable = True
+    forced = bool(context.pop("force_cover_close", False))  # the model reported the pop-up as a block
+    if usable and not forward_covered and not forced:
+        return False  # something on the page is usable and the way on is not covered: the model decides
     done: set[str] = context.setdefault("covers_dismissed", set())
     key = f"{stable_url(elements.url)}|{cover}"
-    if not covered or key in done:
+    if (not covered and not forced) or key in done:
         return False
     done.add(key)
-    log.info("Step %d: every element is covered by %r; clicking its %r first", step + 1, cover[:40], close["name"])
+    log.info("Step %d: the page is covered by %r; clicking its %r first", step + 1, cover[:40], close["name"])
     await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str(close['xpath']))})")
     await settle(page, 1000)
-    history.append(f"step {step}: every element was covered by the pop-up '{cover[:40]}': closed it with its "
+    history.append(f"step {step}: the page was covered by the pop-up '{cover[:40]}': closed it with its "
                    f"'{close['name']}' (no model call)")  # fmt: skip
     return True
 
@@ -3082,7 +3397,8 @@ async def _page_move(
     """The first of these that applies, as this step's action: back to the product after an add that did not take, to
     the cart once the item is in and no way to it is shown, a reload when the page asks for a retry, back to the
     checkout after an aside page."""
-    for move in (_back_to_product, _to_cart_after_add, _to_checkout_from_cart, _reload_on_retry, _back_to_checkout):
+    for move in (_back_to_product, _to_cart_after_add, _to_checkout_from_cart, _reload_on_retry, _retry_forward,
+                 _back_to_checkout):
         if await move(page, step, context, follow, history):
             return True
     return False
@@ -3290,6 +3606,58 @@ def drop_actions(observed: Observation, xpaths: set[str]) -> None:
     observed.twins = {new[i]: x for i, x in observed.twins.items() if i in new}
 
 
+# A step after which an order summary re-renders (the delivery fee is worked out again): an address confirmation,
+# a delivery method or address change.
+CHANGES_SUMMARY = re.compile(
+    r"confirm|address|deliver|shipping|postcode|suburb|use\s+this|%street_address%|%address%", re.IGNORECASE
+)
+FORWARD_WAIT_S = 3.0
+JS_FORWARD_SHOWN = r"""(name => {
+    const clean = t => (t || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"]')).some(el => {
+        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none'
+            && clean(el.innerText || el.value || el.getAttribute('aria-label')) === name;
+    });
+})"""
+
+
+def forward_name(observed: Observation) -> str:
+    """The page's primary forward button (Continue / Checkout / Next / Proceed, outside the header and footer), by
+    its scanned name, or ''."""
+    for control in observed.controls:
+        if not isinstance(control, dict) or control.get("region") or control.get("disabled"):
+            continue
+        if control.get("tag") in ("button", "a") or control.get("role") == "button" or control.get("type") == "submit":
+            name = " ".join(scanned_name(control).split())
+            if name and len(name) <= 60 and FORWARD_BUTTON.match(name):
+                return name
+    return ""
+
+
+async def _forward_back(
+    page: Any, elements: Observation, context: dict[str, Any], observe: Callable[[], Awaitable[Observation]]
+) -> Observation:
+    """After an address confirmation or a delivery change, the page's forward button listed on the previous scan of
+    the same page can be gone for a moment while the order summary re-renders (the run then opened the order line's
+    product link). Wait up to `FORWARD_WAIT_S` for it to come back, and scan again."""
+    key = stable_url(elements.url)
+    if name := forward_name(elements):
+        context["forward_button"] = (key, name)
+        return elements
+    before = context.get("forward_button")
+    if not before or before[0] != key or not CHANGES_SUMMARY.search(str(context.get("last_instruction") or "")):
+        return elements
+    started = time.monotonic()
+    while time.monotonic() - started < FORWARD_WAIT_S:
+        await asyncio.sleep(0.3)
+        if await safe_evaluate(page, f"{JS_FORWARD_SHOWN}({json.dumps(before[1].lower())})", default=False):
+            log.info("  waited %.1fs for '%s' to return", time.monotonic() - started, before[1][:60])
+            return await observe()
+    log.info("  '%s' did not return within %.0fs", before[1][:60], FORWARD_WAIT_S)
+    return elements
+
+
 def drop_store_finders(observed: Observation) -> None:
     """On a retail order, a click-and-collect store finder's box (found by the scan), or a text field whose only name
     is a numbered section heading ('2. DELIVERY & COLLECTION'), is neither listed nor counted as an empty field: a run
@@ -3298,8 +3666,11 @@ def drop_store_finders(observed: Observation) -> None:
     for control in observed.dom.get("controls") or []:
         if not isinstance(control, dict) or control.get("tag") not in ("input", "textarea"):
             continue
-        name = address_label(control)
-        if control.get("store_finder") or (name and NUMBERED_HEADING.match(name) and not str(control.get("value") or "")):
+        # By its label, and by the name it is listed under: a styled box's name can come from its text alone (the
+        # words of the block it sits in), with no label, and was listed as '2. DELIVERY & COLLECTION' (Phase 6 #7).
+        names = [n for n in (address_label(control), scanned_name(control)) if n]
+        heading = any(NUMBERED_HEADING.match(n) for n in names) and not str(control.get("value") or "").strip()
+        if control.get("store_finder") or heading:
             control["not_a_field"] = True
             xpaths.add(str(control.get("xpath") or ""))
     drop_actions(observed, xpaths - {""})
@@ -3340,10 +3711,13 @@ async def _observe(
         page_scan = await scan_dom(page)
     instruction = observe_instruction(entry.archetype, page_scan)
     frame_pages: set[str] = context.setdefault("frame_pages", set())
-    elements = await cdp_observe(
-        stagehand, page, instruction=instruction, from_dom=bool(context.get("observe_from_dom")), timeout=timeout,
-        frame_page=bool(frame_pages) and bare_url(await _url(page)) in frame_pages,
-    )  # fmt: skip
+    async def observe() -> Observation:
+        return await cdp_observe(
+            stagehand, page, instruction=instruction, from_dom=bool(context.get("observe_from_dom")), timeout=timeout,
+            frame_page=bool(frame_pages) and bare_url(await _url(page)) in frame_pages,
+        )  # fmt: skip
+
+    elements = await _forward_back(page, await observe(), context, observe)
     if frame_holds_page(elements.dom):
         # Sticky for this page: the frame's next step can render a few controls at a time (5 of a shipping form), and
         # a list of the header and footer around it made the model declare the page blocked.
@@ -3354,6 +3728,7 @@ async def _observe(
         retry_as_page_error(elements.dom, elements.url)
         undeliverable: Undeliverable = context.setdefault("undeliverable", Undeliverable())
         undeliverable.see(elements.dom, elements.url, tracker.product_url)
+        context.setdefault("age_restricted", AgeRestricted()).see(elements.dom, elements.url)
         adds: CartAdds = context.setdefault("cart_adds", CartAdds())
         adds.see(elements.dom, elements.url, tracker.product_url)
         context["store_picker_for_stock"] = store_picker_for_stock(elements, context)

@@ -72,9 +72,9 @@ block" isn't mistaken for a bug, and a bug isn't excused as a block:
 
 | Expectation | Sites | Why |
 | --- | --- | --- |
-| DONE expected | Bunnings, Bed Bath N' Table †, JB Hi-Fi, Toyworld †, Microsoft, Harvey Norman, Officeworks, Kitchen Warehouse †, Kogan, Chemist Warehouse, Myer, IKEA, The Good Guys, Supercheap Auto, Platypus †, EB Games, Spotlight, David Jones, Rebel, Cotton On, BCF, Fantastic Furniture, Priceline, Booktopia, Best & Less, City Beach, HP, Forever New, Oz Hair & Beauty †, Bonds, SurfStitch, Sephora, Jeanswest, Showpo, Nourished Life, Birdsnest, Marks & Spencer, Beserk, Anaconda, Dymocks †, Bing Lee †, Appliances Online †, Baby Bunting †, Kathmandu †, Decathlon †, Peter Alexander †, Country Road †, Freedom †, Universal Store †, Lovisa † | Standard browse → product → cart → guest checkout |
+| DONE expected | Bunnings, Bed Bath N' Table †, JB Hi-Fi, Toyworld †, Microsoft, Harvey Norman, Officeworks, Kitchen Warehouse †, Petbarn ‡, Chemist Warehouse, Myer, IKEA, The Good Guys, Supercheap Auto, Platypus †, EB Games, Spotlight, David Jones, Rebel, Cotton On, BCF, Fantastic Furniture, Priceline, Booktopia, Best & Less, City Beach, HP, Forever New, Oz Hair & Beauty †, Bonds, SurfStitch, Sephora, Jeanswest, Showpo, Nourished Life, Birdsnest, Marks & Spencer, Beserk, Anaconda, Dymocks †, Bing Lee †, Appliances Online †, Baby Bunting †, Kathmandu †, Lorna Jane ‡, Peter Alexander †, Country Road †, Freedom †, Universal Store †, Lovisa † | Standard browse → product → cart → guest checkout |
 
-† New to the list on 2026-12-09, with no runs in the ledger yet. Dropped on the same day: Amazon Australia, Woolworths, Kmart, Big W, Coles, Target, Catch, The Iconic, ASOS, Mecca, Ozsale, Adore Beauty, Vistaprint and GraysOnline.
+† New to the list on 2026-12-09, with no runs in the ledger yet. ‡ New since Phase 7 (2026-12-10): Petbarn and Lorna Jane replace Kogan (the user's call) and Decathlon (its checkout needs an account: a genuine login BLOCKED in both Phase 7 runs). Both reached DONE as guests in the 2026-12-08 held-out runs, but not yet on this list: the next batch is their first run here. Dropped on the same day: Amazon Australia, Woolworths, Kmart, Big W, Coles, Target, Catch, The Iconic, ASOS, Mecca, Ozsale, Adore Beauty, Vistaprint and GraysOnline.
 
 Budget for Phase 1: 50 runs × ≤200k = **≤10M tokens** worst case. Average runs should land near 100k.
 
@@ -178,7 +178,7 @@ New classes found in Phase 1 are added to this list with the sites that show the
 | 2 | ≤ 3 per failing site, ~25 sites | ≤ 15M |
 | 3 | regression + 82 confidence + 5 held-out | ≤ 20M |
 
-If the campaign passes **60M tokens**, stop and report the ledger before going on.
+If the campaign passes **100M tokens**, stop and report the ledger before going on.
 
 ## Decisions (2026-12-02)
 
