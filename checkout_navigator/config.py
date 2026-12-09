@@ -65,7 +65,10 @@ SYSTEM_PROMPT = (
     "purchases. 'Buy now' on a product page is also allowed: it is a shortcut to checkout, not a payment. For a "
     "retail order always choose home delivery: never choose click and collect, in-store or store pickup, reserve "
     "and collect or a collection point, even when it is free or already selected, and never pick a store for "
-    "collection."
+    "collection. Contact and address forms: type one of the shopper's details (for example %first_name%) into one "
+    "empty field; the run then fills that form's other empty name, email, phone, street, suburb, state and postcode "
+    "fields itself and the history says which. Don't type those again: go on with what is still empty, or the "
+    "form's Continue button."
 )
 
 

@@ -141,6 +141,7 @@ from checkout_navigator.engine.dom_elements import (
     usable,
 )
 from checkout_navigator.engine.dom_elements import _name as scanned_name
+from checkout_navigator.engine.form_fill import fill_rest_of_form, starts_fill
 from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import (
     PRODUCT_HREF,
@@ -1889,6 +1890,8 @@ async def do_step(
         typed = typed_value(instruction, persona)
         if note := await keep_typed_text(page, outcome.selector, typed, lookup=typing_address):
             context.setdefault("step_notes", []).append(note)
+        if starts_fill(typed_text(instruction) or "") and (more := await fill_rest_of_form(page, outcome.selector, persona)):
+            context.setdefault("step_notes", []).append(more)  # one decision fills the whole form (Phase 6 #6)
     return outcome.success
 
 
