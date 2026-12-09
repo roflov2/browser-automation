@@ -1458,11 +1458,12 @@ def bag_has_item(context: dict[str, Any], dom: dict[str, Any]) -> bool:
 def refuse_leaving_checkout(
     instruction: str, target: Any, observed: Observation | None, archetype: Any, in_bag: bool = True
 ) -> None:
-    """On a retail checkout page, a click on an order-summary or item-list link that leads to a product page is
-    refused, once something is in the bag (`in_bag`). A product listing is never a checkout page."""
+    """On a retail checkout or cart page, a click on an order-summary or item-list link that leads to a product page
+    is refused, once something is in the bag (`in_bag`). A product listing is never a checkout page."""
     if archetype not in RETAIL_ARCHETYPES or observed is None or not CLICK_VERB.search(instruction) or not in_bag:
         return
-    if not on_checkout_page(observed.dom, observed.url) or is_listing(observed.dom):
+    on_cart = bool(CART_PATH.search(urlparse(observed.url).path))
+    if not (on_checkout_page(observed.dom, observed.url) or on_cart) or is_listing(observed.dom):
         return
     for control in target_controls(instruction, target, observed):
         href = str(control.get("href") or "")
@@ -2185,6 +2186,10 @@ ADD_AT_CHECKOUT = (
     "the run has reached checkout with the item in the bag: don't add anything more. Go on with the checkout's next "
     "field or its Continue button"
 )
+IN_BAG_OPEN_CART = (
+    "the item is already in the bag: don't add anything more. Open the cart ({way}) and go on to checkout from there"
+)
+NUDGES_BEFORE_CART = 2  # 'already in the bag' refusals off the checkout before the cart is opened without the model
 QUANTITY_REFUSAL = (
     "the task needs one of this item: leave the quantity at 1 (a size such as '2' is not a quantity). Only a delivery "
     "minimum the page states is a reason to raise it"
@@ -2224,6 +2229,8 @@ class CartAdds:
     at_checkout: bool = False  # a checkout page was reached since
     badge: int | None = None  # the last count the header showed
     adding: str = ""  # an add click's product page, until the next look
+    cart_url: str = ""  # the cart page's address, once seen
+    nudges: int = 0  # adds refused off the checkout with the item in the bag, since the cart was last opened
 
     def clicked(self, decision: NextAction, url: str) -> None:
         if is_add_click(decision.instruction or "", decision.target):
@@ -2239,6 +2246,8 @@ class CartAdds:
         the click; an empty cart forgets it."""
         badge = cart_badge(dom)
         count = badge[0] if badge else None
+        if CART_PATH.search(urlparse(url).path):
+            self.cart_url, self.nudges = url, 0
         if cart_is_empty(dom, url) or count == 0:
             self.url, self.count, self.at_checkout = "", None, False
         else:
@@ -2254,8 +2263,11 @@ class CartAdds:
         """The refusal for adding again (on the same product page, unless the page says the add failed; anywhere once
         at checkout) and for raising a quantity no delivery minimum asks for. None otherwise."""
         if is_add_click(instruction, target):
-            if self.at_checkout:
+            if self.at_checkout and on_checkout_page(dom, url):
                 return ADD_AT_CHECKOUT
+            if self.at_checkout:  # off the checkout (a product page): the way on is the bag, not a checkout field
+                self.nudges += 1
+                return IN_BAG_OPEN_CART.format(way=_cart_way_name(dom))
             failed = any(ADD_FAILED.search(str(e)) for e in dom.get("page_errors") or [])
             if self.url and bare_url(url) == self.url and not failed:
                 return ALREADY_ADDED.format(count=f"; the cart shows {self.count}" if self.count else "")
@@ -2263,6 +2275,14 @@ class CartAdds:
         if not minimum and raises_quantity(instruction, target):
             return QUANTITY_REFUSAL
         return None
+
+
+def _cart_way_name(dom: dict[str, Any]) -> str:
+    """The listed control that leads to the bag, quoted ('1 Cart'), or the header's cart link in words."""
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    control = header_cart(dom) or next((c for c in controls if is_cart_way(c) and usable(c)), None)
+    name = " ".join(scanned_name(control).split()) if control is not None else ""
+    return f"'{name[:40]}'" if name else "the cart / bag link in the header"
 
 
 async def _step_zero(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> EntryClassification:
@@ -2992,6 +3012,8 @@ async def _to_cart_after_add(
     dom = await scan_dom(page)
     url = await _url(page)
     adds = context.get("cart_adds")
+    if isinstance(adds, CartAdds) and adds.nudges >= NUDGES_BEFORE_CART:
+        return await _open_cart_after_nudges(page, step, dom, url, adds, context, history)
     said = added_to_cart(dom) or ("the header's cart count went up" if isinstance(adds, CartAdds) and adds.url else "")
     if not said:
         context.pop("cart_seen_after_add", None)  # the bag is empty again: a new add starts afresh
@@ -3004,6 +3026,9 @@ async def _to_cart_after_add(
     if context.get("cart_seen_after_add") or _undone_twice(history):
         return False
     ways = [c for c in dom.get("controls") or [] if isinstance(c, dict) and is_cart_way(c) and usable(c)]
+    if dom.get("overlay"):
+        # A quick-view panel says 'Added to bag' over the page: a way outside it (the header's) is covered.
+        ways = [c for c in ways if c.get("in_dialog") or c.get("in_popup")]
     if ways and not cart_way_failed(history):
         return False
     href = str(dom.get("cart_href") or "")
@@ -3025,6 +3050,38 @@ async def _to_cart_after_add(
         href = f"the header's '{name[:40]}'"
     await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
     history.append(f"step {step}: {TO_CART_AFTER_ADD.format(said=said[:60], href=href)}")
+    return True
+
+
+CART_AFTER_NUDGES = (
+    "adding was refused {n} times off the checkout with the item in the bag: opened the cart ({href}, no model call). "
+    "Go on to checkout from there"
+)
+
+
+async def _open_cart_after_nudges(
+    page: Any, step: int, dom: dict[str, Any], url: str, adds: CartAdds, context: dict[str, Any], history: list[str]
+) -> bool:
+    """After `NUDGES_BEFORE_CART` adds refused off the checkout (the item is in the bag), open the cart: close a
+    covering pop-up first, then the page's cart link, the cart address seen earlier, or the header's cart control."""
+    n, adds.nudges = adds.nudges, 0
+    closes = [c for c in dom.get("cover_closes") or [] if isinstance(c, dict) and c.get("xpath")]
+    if dom.get("overlay") and closes:
+        await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str(closes[0]['xpath']))})")
+        await settle(page, 500)
+    href = str(dom.get("cart_href") or "") or adds.cart_url
+    control = header_cart(dom)
+    if href and href != url:
+        log.info("Step %d: adds refused %d times off the checkout; opening the cart %s", step + 1, n, href)
+        await page.goto(href)
+    elif control is not None:
+        log.info("Step %d: adds refused %d times off the checkout; clicking the header's cart", step + 1, n)
+        await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str(control.get('xpath') or ''))})")
+        href = f"the header's '{scanned_name(control)[:40]}'"
+    else:
+        return False
+    await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
+    history.append(f"step {step}: {CART_AFTER_NUDGES.format(n=n, href=href)}")
     return True
 
 
