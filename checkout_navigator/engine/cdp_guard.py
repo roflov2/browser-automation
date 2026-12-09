@@ -1355,6 +1355,17 @@ JS_SCAN = (
     + r"""
     const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
         return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && ownOpacity(el, s) > 0.05; };
+    // A click-and-collect store finder's box ('postcode_search', 'Find a store'), by its own id / name / class or
+    // a collection block around it: a home-delivery order never needs it.
+    const FINDER = /postcode[_-]?search|store[_-]?(?:search|finder|locator|select)|find[_-]?a[_-]?store|pick[_-]?up[_-]?(?:search|location)/i;
+    const COLLECT_BLOCK = /click[_-]?(?:and|&)?[_-]?collect|collect[_-]?in[_-]?store|store[_-]?pick[_-]?up/i;
+    const storeFinder = el => {
+        if (FINDER.test([el.id, el.getAttribute('name'), el.className].join(' '))) return true;
+        for (let n = el.parentElement, i = 0; n && n !== el.ownerDocument.body && i < 6; n = n.parentElement, i++) {
+            if (COLLECT_BLOCK.test(`${n.id} ${typeof n.className === 'string' ? n.className : ''}`)) return true;
+        }
+        return false;
+    };
     const labelOf = (el, doc) => {
         const parts = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'),
                        el.getAttribute('autocomplete'), el.getAttribute('title')];
@@ -1821,6 +1832,7 @@ JS_SCAN = (
                 || (tag === 'a' && !control.href)) && signupBlock(el)) control.newsletter = true;
             if (isChoice(el)) { control.choice = true; control.group = groupOf(el, doc); control.option = optionOf(el, doc); }
             if (isLookup(el)) control.lookup = true;
+            if ((tag === 'input' || tag === 'textarea') && storeFinder(el)) control.store_finder = true;
             const error = fieldError(el, doc);
             if (error) control.error = error;
             if (!control.text && !control.label && (tag === 'a' || tag === 'button' || control.role === 'button'))

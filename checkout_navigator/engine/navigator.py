@@ -2734,6 +2734,47 @@ def _after_manual_click(step: int, decision: NextAction, context: dict[str, Any]
         history.append(f"step {step}: {MANUAL_DONE}")
 
 
+# A forward press on a step ('CONTINUE', 'Continue to payment'), and a terms tick box ('tac', 'I agree to the terms').
+STEP_FORWARD = re.compile(r"\b(?:continue|next|proceed|confirm|save\s+and\s+continue)\b", re.IGNORECASE)
+TERMS_BOX = re.compile(r"\btac\b|\bt\s*&\s*cs?\b|terms|conditions|\bagree\b|\bconsent\b", re.IGNORECASE)
+UNTICKED_HINT = " An unticked box '{box}' on this page may be why: tick it, then press '{name}' again"
+TICKED_NOW = "'{box}' is now ticked: press '{name}' again (it did nothing before the tick)"
+
+
+def _unticked_terms(observed: Observation) -> str:
+    """The name of an unticked terms / agree checkbox on the page, '' if there is none."""
+    for control in observed.dom.get("controls") or []:
+        if not isinstance(control, dict) or control.get("checked") or control.get("newsletter"):
+            continue
+        if (str(control.get("type") or "") == "checkbox" or control.get("role") == "checkbox") and TERMS_BOX.search(
+            f"{control.get('label') or ''} {control.get('text') or ''} {control.get('option') or ''}"
+        ):
+            return scanned_name(control)[:40] or "terms"
+    return ""
+
+
+def _after_forward_or_tick(
+    step: int, decision: NextAction, observed: Observation, context: dict[str, Any], history: list[str]
+) -> None:
+    """A forward press that did nothing ('CONTINUE', same page) is remembered for this page, with a note on an unticked
+    terms box when there is one; once a terms box is then ticked, the model is sent back to that button. A run ticked
+    'tac' after two CONTINUE presses had done nothing, and then never pressed CONTINUE again."""
+    if not history or not history[-1].startswith(f"step {step}:") or not CLICK_VERB.search(decision.instruction or ""):
+        return
+    line, name = history[-1], clicked_name(decision.instruction or "", decision.target)
+    page = stable_url(observed.url)
+    if NO_VISIBLE_EFFECT in line and STEP_FORWARD.search(name):
+        context["forward_unanswered"] = (page, name[:40])
+        if box := _unticked_terms(observed):
+            history[-1] = f"{line}.{UNTICKED_HINT.format(box=box, name=name[:40])}"
+        return
+    waiting = context.get("forward_unanswered")
+    ticked = TERMS_BOX.search(f"{decision.instruction} {getattr(decision.target, 'description', '') or ''}")
+    if waiting and waiting[0] == page and ticked and "-> ok" in line:
+        context.pop("forward_unanswered")
+        history.append(f"step {step}: {TICKED_NOW.format(box=name[:40], name=waiting[1])}")
+
+
 BACK_TO_PRODUCT = (
     "the cart says it is empty, so the add to cart did not work: went back to the product page. Choose every option "
     "it still needs (size, colour...), then add it to the cart again"
@@ -3209,6 +3250,34 @@ async def _revalidate_stale(page: Any, dom: dict[str, Any], context: dict[str, A
     return touched
 
 
+def drop_actions(observed: Observation, xpaths: set[str]) -> None:
+    """Take the actions on these xpaths out of the list, keeping each other action's flags on its new index."""
+    kept = [i for i, a in enumerate(observed.actions)
+            if str(getattr(a, "selector", "") or "").removeprefix("xpath=") not in xpaths]  # fmt: skip
+    if len(kept) == len(observed.actions):
+        return
+    new = {old: index for index, old in enumerate(kept)}
+    observed.actions = [observed.actions[i] for i in kept]
+    observed.unavailable = {new[i]: r for i, r in observed.unavailable.items() if i in new}
+    observed.blocked = {new[i]: r for i, r in observed.blocked.items() if i in new}
+    observed.twins = {new[i]: x for i, x in observed.twins.items() if i in new}
+
+
+def drop_store_finders(observed: Observation) -> None:
+    """On a retail order, a click-and-collect store finder's box (found by the scan), or a text field whose only name
+    is a numbered section heading ('2. DELIVERY & COLLECTION'), is neither listed nor counted as an empty field: a run
+    sent to fill such a box never pressed CONTINUE again."""
+    xpaths = set()
+    for control in observed.dom.get("controls") or []:
+        if not isinstance(control, dict) or control.get("tag") not in ("input", "textarea"):
+            continue
+        name = address_label(control)
+        if control.get("store_finder") or (name and NUMBERED_HEADING.match(name) and not str(control.get("value") or "")):
+            control["not_a_field"] = True
+            xpaths.add(str(control.get("xpath") or ""))
+    drop_actions(observed, xpaths - {""})
+
+
 def _note(action: Any, note: str) -> None:
     text = str(action.description)
     if note not in text:
@@ -3263,6 +3332,7 @@ async def _observe(
         context["store_picker_for_stock"] = store_picker_for_stock(elements, context)
         context.setdefault("typed_fields", TypedFields()).see(elements)
         mark_address_fields(elements, context.get("persona") or {})
+        drop_store_finders(elements)
     profile = entry.profile
     hint = profile.fallback(tracker.current, tracker.steps_in_current) if profile is not None else ""
     if hint and not context.get("stage_hint"):
@@ -3421,6 +3491,7 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         await _after_typing_address(page, step, decision, context, follow, history)
         await _after_typing_locality(page, step, decision, context, follow, history)
         _after_manual_click(step, decision, context, history)
+        _after_forward_or_tick(step, decision, elements, context, history)
 
     return await _final_look(stagehand, page, context, history, entry)
 
