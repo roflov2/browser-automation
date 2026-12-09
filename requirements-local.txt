@@ -1,0 +1,5 @@
+# Optional: a local model behind llama-swap (checkout_navigator/engine/local_llm.py). jsonschema checks answers.
+-r requirements.txt
+openai==3.55.1
+jsonschema==4.26.0
+

@@ -19,7 +19,7 @@ from checkout_navigator.engine.together_llm import open_together_llm
 
 together = pytest.importorskip("together")
 
-MODEL_ENV = ("TOGETHER_API_KEY", "TOGETHER_MODEL", "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT")
+MODEL_ENV = ("TOGETHER_API_KEY", "TOGETHER_MODEL", "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT", "LOCAL")
 
 
 @pytest.fixture(autouse=True)
