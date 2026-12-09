@@ -94,7 +94,12 @@ async def _open_llm() -> AsyncIterator[Any]:
     from checkout_navigator.config import ConfigError, load_config  # noqa: PLC0415 - reads .env
 
     config = load_config()
-    if config.llm.azure is not None:
+    if config.llm.local is not None:
+        from checkout_navigator.engine.local_llm import open_local_llm  # noqa: PLC0415 - optional extras
+
+        async with open_local_llm(config.llm.local, config.llm.timeout_ms) as llm:
+            yield llm
+    elif config.llm.azure is not None:
         from checkout_navigator.engine.azure_llm import open_azure_llm  # noqa: PLC0415 - optional extras
 
         async with open_azure_llm(config.llm.azure) as llm:
@@ -105,7 +110,9 @@ async def _open_llm() -> AsyncIterator[Any]:
         async with open_together_llm(config.llm.together) as llm:
             yield llm
     else:
-        raise ConfigError("The replay needs Azure OpenAI (AZURE_OPENAI_ENDPOINT) or Together AI with a vision model")
+        raise ConfigError(
+            "The replay needs a vision model: LOCAL=true, Azure OpenAI (AZURE_OPENAI_ENDPOINT) or Together AI"
+        )
 
 
 async def replay(selected: list[tuple[dict[str, Any], bool]], llm: Any) -> list[dict[str, Any]]:

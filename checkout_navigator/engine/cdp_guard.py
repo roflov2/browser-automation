@@ -358,11 +358,17 @@ async def _close_quietly(resource: Any) -> None:
 
 
 async def _model_options(config: NavigatorConfig, stack: contextlib.AsyncExitStack) -> tuple[dict[str, Any], Any]:
-    """Stagehand's model arguments: the Azure OpenAI callback when AZURE_OPENAI_ENDPOINT is set, else the Together AI
+    """Stagehand's model arguments: the local-model callback when LOCAL=true, else the Azure OpenAI callback when
+    AZURE_OPENAI_ENDPOINT is set, else the Together AI
     callback when TOGETHER_API_KEY is set, else a model name. Also returns the callback itself (an `AzureLLM`, or None
     without one), for the calls made outside Stagehand."""
-    azure, together = config.llm.azure, config.llm.together
-    if azure is not None:
+    azure, together, local = config.llm.azure, config.llm.together, config.llm.local
+    if local is not None:
+        from checkout_navigator.engine.local_llm import open_local_llm  # noqa: PLC0415 - optional extras
+
+        llm = await stack.enter_async_context(open_local_llm(local, config.llm.timeout_ms))
+        log.info("Model: local %s at %s", local.model, local.base_url)
+    elif azure is not None:
         from checkout_navigator.engine.azure_llm import open_azure_llm  # noqa: PLC0415 - optional extras
 
         llm = await stack.enter_async_context(open_azure_llm(azure))

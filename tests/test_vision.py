@@ -263,23 +263,23 @@ def test_a_scaled_screenshot_is_smaller() -> None:
 # ---- config -------------------------------------------------------------------------------------------------------
 def _vision_env(monkeypatch: pytest.MonkeyPatch, **env: str) -> None:
     for name in ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT", "TOGETHER_API_KEY", "TOGETHER_VISION",
-                 "VISION_DONE_CHECK", "VISION_PER_STEP", "MAX_RUN_TOKENS"):  # fmt: skip
+                 "VISION_DONE_CHECK", "VISION_PER_STEP", "MAX_RUN_TOKENS", "LOCAL"):  # fmt: skip
         monkeypatch.setenv(name, env.get(name, ""))  # set, so a machine's .env cannot fill it in
 
 
 def test_with_azure_the_done_check_is_on_and_the_step_image_off(monkeypatch: pytest.MonkeyPatch) -> None:
     _vision_env(monkeypatch, AZURE_OPENAI_ENDPOINT="https://x.example", AZURE_OPENAI_DEPLOYMENT="gpt-4o")
     config = load_config()
-    assert config.vision_done_check and config.vision_per_step == "0" and config.max_run_tokens == 200_000
+    assert config.vision_done_check and config.vision_per_step == "0" and config.max_run_tokens == 350_000
 
 
 def test_the_step_image_raises_the_token_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     _vision_env(monkeypatch, AZURE_OPENAI_ENDPOINT="https://x.example", AZURE_OPENAI_DEPLOYMENT="gpt-4o",
                 VISION_PER_STEP="1")  # fmt: skip
-    assert load_config().max_run_tokens == 250_000
+    assert load_config().max_run_tokens == 400_000
     _vision_env(monkeypatch, AZURE_OPENAI_ENDPOINT="https://x.example", AZURE_OPENAI_DEPLOYMENT="gpt-4o",
-                VISION_PER_STEP="auto", MAX_RUN_TOKENS="300000")  # fmt: skip
-    assert load_config().max_run_tokens == 300_000
+                VISION_PER_STEP="auto", MAX_RUN_TOKENS="450000")  # fmt: skip
+    assert load_config().max_run_tokens == 450_000
 
 
 def test_without_a_model_that_takes_images_vision_is_off(monkeypatch: pytest.MonkeyPatch) -> None:

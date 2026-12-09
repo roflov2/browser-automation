@@ -24,6 +24,9 @@ DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
 DEFAULT_AZURE_TPM = 150_000  # the deployment's rate limit (tokens per minute)
 DEFAULT_AZURE_RPM = 900  # the deployment's rate limit (requests per minute)
 DEFAULT_TOGETHER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+DEFAULT_LOCAL_URL = "http://127.0.0.1:9292/v1"  # llama-swap's listener (not the llama-server port behind it)
+DEFAULT_LOCAL_MODEL = "qwen4-35b-fast"  # reasoning off: one decision per step; "qwen4-35b" thinks first
+DEFAULT_LOCAL_TIMEOUT_MS = 300_000  # long prefills and cold model swaps
 LLM_TIMEOUT_MS = 90_000  # Stagehand timeouts are in milliseconds
 
 # Placeholder shopper typed into contact / passenger / guest forms. The email is a real-looking mailbox on a
@@ -88,7 +91,7 @@ def _env_bool(name: str, default: bool) -> bool:
     return default if value is None else value.lower() in ("1", "true", "yes", "on")
 
 
-VISION_RUN_TOKENS = 250_000  # the token cap's default with a screenshot in the decision calls
+VISION_RUN_TOKENS = 400_000  # the token cap's default with a screenshot in the decision calls
 
 
 class ConfigError(SystemExit):
@@ -122,21 +125,39 @@ class TogetherConfig:
 
 
 @dataclass(frozen=True)
+class LocalConfig:
+    """A local OpenAI-compatible server (llama-swap / llama-server), chosen with LOCAL=true. Wins over Azure and
+    Together."""
+
+    base_url: str = DEFAULT_LOCAL_URL
+    model: str = DEFAULT_LOCAL_MODEL
+    api_key: str = "no-key-required"
+    vision: bool = True  # the model has a vision projector (mmproj) loaded, so screenshot calls work
+
+    def __post_init__(self) -> None:
+        if not self.base_url.startswith(("http://", "https://")):
+            raise ConfigError(f"LOCAL_LLM_URL must be an http(s):// URL: {self.base_url}")
+
+
+@dataclass(frozen=True)
 class LLMConfig:
     model: str = DEFAULT_MODEL
     api_key: str | None = None
     timeout_ms: int = LLM_TIMEOUT_MS
     azure: AzureConfig | None = None  # when set, every model call goes to the Azure deployment instead
     together: TogetherConfig | None = None  # when set (and Azure is not), every model call goes to Together AI
+    local: LocalConfig | None = None  # when set (LOCAL=true), every model call goes to the local server
 
     @property
-    def callback(self) -> AzureConfig | TogetherConfig | None:
-        """The provider reached through Stagehand's LLM callback, if any: Azure first, then Together."""
-        return self.azure or self.together
+    def callback(self) -> LocalConfig | AzureConfig | TogetherConfig | None:
+        """The provider reached through Stagehand's LLM callback, if any: local first, then Azure, then Together."""
+        return self.local or self.azure or self.together
 
     @property
     def description(self) -> str:
         """The model, as the run log names it."""
+        if self.local:
+            return f"Local {self.local.model} ({self.local.base_url})"
         if self.azure:
             return f"Azure deployment {self.azure.deployment} ({self.azure.endpoint})"
         if self.together:
@@ -203,13 +224,13 @@ class BrowserConfig:
 
 @dataclass(frozen=True)
 class NavigatorConfig:
-    max_steps: int = 30
+    max_steps: int = 50
     # Model tokens one run may spend before it ends as TOKEN_BUDGET (0: no cap). A looping run is cut off early;
     # an honest retail run uses well under this (~75k).
-    max_run_tokens: int = 200_000
+    max_run_tokens: int = 350_000
     # Vision (docs/vision-plan.md). A screenshot check before any DONE (on by default with a model that takes
     # images: Azure, or Together with TOGETHER_VISION=1), and the step's screenshot in the decision call: "0" off,
-    # "1" every step, "auto" where the element list is most likely wrong. With it on, the token cap defaults to 250k.
+    # "1" every step, "auto" where the element list is most likely wrong. With it on, the token cap defaults to 400k.
     vision_done_check: bool = False
     vision_per_step: str = "0"
     vision_step_scale: float = 1.0
@@ -272,7 +293,17 @@ def load_config(**overrides: Any) -> NavigatorConfig:
     model = _env("NAVIGATOR_MODEL") or _env("GEMINI_MODEL")
     if model and "/" not in model:
         model = f"google/{model}"
-    endpoint = _env("AZURE_OPENAI_ENDPOINT")
+    local = (
+        LocalConfig(
+            base_url=_env("LOCAL_LLM_URL", DEFAULT_LOCAL_URL) or DEFAULT_LOCAL_URL,
+            model=_env("LOCAL_MODEL", DEFAULT_LOCAL_MODEL) or DEFAULT_LOCAL_MODEL,
+            api_key=_env("LOCAL_API_KEY", "no-key-required") or "no-key-required",
+            vision=_env_bool("LOCAL_VISION", True),
+        )
+        if _env_bool("LOCAL", False)
+        else None
+    )
+    endpoint = None if local else _env("AZURE_OPENAI_ENDPOINT")
     azure = (
         AzureConfig(
             endpoint=endpoint,
@@ -290,10 +321,18 @@ def load_config(**overrides: Any) -> NavigatorConfig:
         TogetherConfig(
             api_key=together_key, model=_env("TOGETHER_MODEL", DEFAULT_TOGETHER_MODEL) or DEFAULT_TOGETHER_MODEL
         )
-        if together_key and azure is None
+        if together_key and azure is None and local is None
         else None
     )
-    llm = LLMConfig(model=model or DEFAULT_MODEL, api_key=api_key, azure=azure, together=together)
+    timeout_ms = int(_env("LOCAL_TIMEOUT_MS", str(DEFAULT_LOCAL_TIMEOUT_MS)) or 0) if local else LLM_TIMEOUT_MS
+    llm = LLMConfig(
+        model=model or DEFAULT_MODEL,
+        api_key=api_key,
+        timeout_ms=timeout_ms or LLM_TIMEOUT_MS,
+        azure=azure,
+        together=together,
+        local=local,
+    )
 
     chrome = _env("CHROME_PATH")
     browser = BrowserConfig(
@@ -306,17 +345,21 @@ def load_config(**overrides: Any) -> NavigatorConfig:
         chrome_args=tuple((_env("CHROME_ARGS") or "").split()),
     )
 
-    sees_images = azure is not None or (together is not None and _env_bool("TOGETHER_VISION", False))
+    sees_images = (
+        azure is not None
+        or (together is not None and _env_bool("TOGETHER_VISION", False))
+        or (local is not None and local.vision)
+    )
     per_step = (_env("VISION_PER_STEP", "0") or "0").lower()
     if per_step not in ("0", "1", "auto"):
         raise ConfigError(f"VISION_PER_STEP must be 0, 1 or auto, not {per_step!r}")
     if per_step != "0" and not sees_images:
-        log.warning("VISION_PER_STEP=%s needs a model that takes images (Azure, or Together with TOGETHER_VISION=1); "
-                    "off", per_step)  # fmt: skip
+        log.warning("VISION_PER_STEP=%s needs a model that takes images (Azure, Together with TOGETHER_VISION=1, or "
+                    "LOCAL with LOCAL_VISION=1); off", per_step)  # fmt: skip
         per_step = "0"
     default_cap = VISION_RUN_TOKENS if per_step != "0" else NavigatorConfig.max_run_tokens
     values: dict[str, Any] = {
-        "max_steps": int(_env("MAX_STEPS", "30") or 30),
+        "max_steps": int(_env("MAX_STEPS", "50") or 50),
         "max_run_tokens": int(_env("MAX_RUN_TOKENS", str(default_cap)) or 0),
         "vision_done_check": _env_bool("VISION_DONE_CHECK", sees_images) and sees_images,
         "vision_per_step": per_step,
