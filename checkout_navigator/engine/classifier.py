@@ -930,10 +930,28 @@ def stale_error(control: dict[str, Any], persona: dict[str, str]) -> str:
     return next((key for key in STALE_KEYS if (wanted := persona.get(key)) and _squashed(wanted) == value), "")
 
 
+SEARCH_WORD = re.compile(r"\bsearch\b", re.IGNORECASE)
+
+
+def is_search_field(control: dict[str, Any]) -> bool:
+    """A site search box: type=search, role search / searchbox, 'search' in its name, or a text field in the header."""
+    if control.get("tag") not in FIELD_TAGS and control.get("role") not in ("combobox", "searchbox"):
+        return False
+    return (
+        str(control.get("type") or "").lower() == "search"
+        or control.get("role") in ("search", "searchbox")
+        or bool(SEARCH_WORD.search(f"{control.get('label') or ''} {control.get('text') or ''}"))
+        or control.get("region") == "nav"
+    )
+
+
 def form_gaps(controls: Sequence[dict[str, Any]], persona: dict[str, str] | None = None) -> FormGaps:
     """`persona`: an error on a field that holds the shopper's own detail is set apart as stale, not as a gap."""
     # A sign-up band's 'required' is only its own; a store finder's box is not the order's (drop_store_finders).
-    controls = [c for c in controls if not c.get("newsletter") and not c.get("not_a_field")]
+    # A field the clickable check found hidden (a hidden pop-up's form) and a search box (the header's 'Find
+    # products...') are never the order's form.
+    controls = [c for c in controls if not c.get("newsletter") and not c.get("not_a_field")
+                and not c.get("not_clickable") and not is_search_field(c)]  # fmt: skip
     errors = [c for c in controls if str(c.get("error") or "").strip() and not c.get("disabled")]
     stale = [c for c in errors if stale_error(c, persona or {})]
     errors = [c for c in errors if c not in stale]
