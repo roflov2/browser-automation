@@ -2361,6 +2361,9 @@ def browser_closed(
                  last_url=last_url, history=history)  # fmt: skip
 
 
+GOTO_RETRY_S = 10.0  # a first page load that timed out is tried once more after this pause
+
+
 async def _open_start_page(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> None:
     """Navigate to the start URL, first clearing the site's data (unless turned off) so an earlier run's cart is gone."""
     if context.get("clear_site_data") and remembered(context.get("profile_dir"), start_url):
@@ -2368,7 +2371,13 @@ async def _open_start_page(stagehand: Any, page: Any, start_url: str, context: d
                  Path(str(context.get("profile_dir"))) / "verified_sites.json")  # fmt: skip
     elif context.get("clear_site_data"):
         await clear_site_data(stagehand, start_url)
-    await page.goto(start_url)
+    try:
+        await page.goto(start_url)
+    except TimeoutError as error:  # the site or the network was slow once: one more try before the run fails
+        log.warning("  The start page timed out (%s); trying once more in %.0fs", str(error)[:120], GOTO_RETRY_S)
+        context["start_page_retried"] = True
+        await asyncio.sleep(GOTO_RETRY_S)
+        await page.goto(start_url)
 
 
 @dataclass
@@ -3227,6 +3236,8 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         result.update(gate.report())
     if context.get("step_images"):
         result["step_images"] = context["step_images"]
+    if context.get("start_page_retried"):
+        result["start_page_retried"] = True
     if result.get("status") == "DONE":
         tracker.see("payment_gate")
         await _address_check(page, context, result)
