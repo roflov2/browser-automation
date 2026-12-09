@@ -86,6 +86,7 @@ from checkout_navigator.engine.classifier import (
     REMOVE_ITEM,
     RETAIL_ARCHETYPES,
     SEPARATORS,
+    SUGGESTION_MATCH,
     TYPE_VERB,
     CheckoutSignals,
     NextAction,
@@ -108,7 +109,9 @@ from checkout_navigator.engine.classifier import (
     form_blockers,
     is_at_checkout,
     is_cart_panel,
+    matches_address,
     names_human_check,
+    other_addresses,
     payment_options,
     persona_variables,
     popup_kind,
@@ -3134,6 +3137,16 @@ async def save_final_html(page: Any, context: dict[str, Any]) -> None:
         log.debug("  Could not save the final DOM: %s", repr(error)[:160])
 
 
+async def _address_check(page: Any, context: dict[str, Any], result: dict[str, Any]) -> None:
+    """At DONE: when the payment step shows an address ending ('SA 5085') and none with the delivery address's postcode,
+    the order may go elsewhere: `address_mismatch` warns, the result stays DONE."""
+    text = await safe_evaluate(page, "document.body ? document.body.innerText : ''", default="")
+    if shown := other_addresses(str(text or ""), context.get("persona") or {}):
+        log.warning("  The payment step shows %s, not the delivery address's postcode", ", ".join(shown))
+        result["address_mismatch"] = True
+        result["addresses_shown"] = shown
+
+
 async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dict[str, Any]) -> dict[str, Any]:
     """Navigate from `start_url` to the payment wall and stop there. Returns the terminal status dictionary, with a
     `failure_stage` (the furthest funnel stage reached, or 'infra') when it is not DONE. A run that does not end DONE
@@ -3148,6 +3161,7 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
         result["step_images"] = context["step_images"]
     if result.get("status") == "DONE":
         tracker.see("payment_gate")
+        await _address_check(page, context, result)
         return result
     result["failure_stage"] = tracker.failure_stage(result)
     if result.get("reason") == "browser closed":
@@ -3161,15 +3175,27 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     return result
 
 
-def mark_address_conflicts(observed: Observation, persona: dict[str, str]) -> None:
+def _note(action: Any, note: str) -> None:
+    text = str(action.description)
+    if note not in text:
+        action.description = f"{text[:-1]}, {note})" if text.endswith(")") else f"{text} ({note})"
+
+
+def mark_address_fields(observed: Observation, persona: dict[str, str]) -> None:
     """Note on each listed field the page filled in against the delivery address ('State VIC' for an ACT address):
-    "(…, the delivery address's is ACT, not 'VIC': change it)". The model left such a box alone for 30 steps."""
-    for control, value, wanted in address_conflicts(observed.dom.get("controls") or [], persona):
-        selector = f"xpath={control.get('xpath')}"
-        for action in observed.actions:
-            if getattr(action, "selector", "") == selector and "change it" not in str(action.description):
-                text, note = str(action.description), conflict_note(value, wanted)
-                action.description = f"{text[:-1]}, {note})" if text.endswith(")") else f"{text} ({note})"
+    "(…, the delivery address's is ACT, not 'VIC': change it)" (the model left such a box alone for 30 steps); and on
+    the open suggestion that is the delivery address, "matches the delivery address: pick this one" (a run left the
+    list open, and its click on Continue picked another street's suggestion)."""
+    notes = {f"xpath={c.get('xpath')}": conflict_note(value, wanted)
+             for c, value, wanted in address_conflicts(observed.dom.get("controls") or [], persona)}  # fmt: skip
+    for control in observed.dom.get("controls") or []:
+        if isinstance(control, dict) and control.get("role") == "option" and matches_address(
+            str(control.get("text") or control.get("label") or ""), persona
+        ):
+            notes[f"xpath={control.get('xpath')}"] = SUGGESTION_MATCH
+    for action in observed.actions:
+        if (note := notes.get(str(getattr(action, "selector", "") or ""))) is not None:
+            _note(action, note)
 
 
 async def _observe(
@@ -3200,7 +3226,7 @@ async def _observe(
         adds.see(elements.dom, elements.url, tracker.product_url)
         context["store_picker_for_stock"] = store_picker_for_stock(elements, context)
         context.setdefault("typed_fields", TypedFields()).see(elements)
-        mark_address_conflicts(elements, context.get("persona") or {})
+        mark_address_fields(elements, context.get("persona") or {})
     profile = entry.profile
     hint = profile.fallback(tracker.current, tracker.steps_in_current) if profile is not None else ""
     if hint and not context.get("stage_hint"):

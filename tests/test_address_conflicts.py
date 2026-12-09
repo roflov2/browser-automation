@@ -17,7 +17,7 @@ from checkout_navigator.engine.archetype import SiteArchetype
 from checkout_navigator.engine.cdp_guard import Observation, SelfExplainedRefusal, scan_dom
 from checkout_navigator.engine.classifier import DECISION_PROMPT, address_conflicts, address_label, form_state
 from checkout_navigator.engine.dom_elements import dom_actions
-from checkout_navigator.engine.navigator import mark_address_conflicts, refuse_address_cycle
+from checkout_navigator.engine.navigator import mark_address_fields, refuse_address_cycle
 
 PERSONA = NavigatorConfig().context()["persona"]
 
@@ -48,7 +48,7 @@ def test_a_preset_state_that_is_not_the_address_s_is_marked(tmp_path: Path) -> N
              for c, value, wanted in address_conflicts(dom["controls"], PERSONA)}  # fmt: skip
     assert found == {("State", "VIC", "ACT"), ("Region", "VIC", "ACT"), ("Postcode", "2037", "2615")}
     observed = Observation(actions=dom_actions(dom), dom=dom, url="https://shop.example/checkout/delivery")
-    mark_address_conflicts(observed, PERSONA)
+    mark_address_fields(observed, PERSONA)
     listed = [str(a.description) for a in observed.actions if "change it" in str(a.description)]
     assert any(t.startswith("'State") and "dropdown (value 'VIC'" in t and "address's is ACT" in t for t in listed)
     assert any(t.startswith("'Postcode' text field (value '2037'") for t in listed), listed
