@@ -672,6 +672,34 @@ JS_IN_QUEUE = r"""() => {
 }"""
 
 
+# A loading indicator in the page's main content (not the header or footer, not a carousel): aria-busy, a progress
+# bar, or a spinner / loader / skeleton at least 24 px, shown. A checkout's delivery options sat behind one while the
+# scan listed only footer links, and the model clicked 'Privacy Policy' because it could not wait.
+JS_LOADING = r"""() => Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"], '
+        + '[class*="spinner" i], [class*="loader" i], [class*="loading" i], [class*="skeleton" i], '
+        + '[id*="spinner" i], [id*="loader" i], [id*="loading" i]')).some(el => {
+    if (el.closest('header, footer, nav, [role="banner"], [role="contentinfo"]')) return false;
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05) return false;
+    if (r.width < 24 || r.height < 24 || r.bottom < 0 || r.top > innerHeight) return false;
+    return el.getAttribute('aria-busy') === 'true' || el.getAttribute('role') === 'progressbar' || r.width < 0.9 * innerWidth;
+})"""
+LOADING_WAIT_MS = 8000
+
+
+async def wait_for_loading(page: Any, timeout_ms: int = LOADING_WAIT_MS) -> float:
+    """Up to `timeout_ms` for a loading indicator in the main content to go before the scan. The seconds waited (0
+    when there was none)."""
+    if page is None or not await safe_evaluate(page, f"({JS_LOADING})()", default=False):
+        return 0.0
+    started = time.monotonic()
+    await wait_until(page, f"() => !({JS_LOADING})()", timeout_ms)
+    waited = time.monotonic() - started
+    log.info("  waited %.0fs for a loading indicator", waited)
+    await settle(page, 800)
+    return waited
+
+
 async def wait_until(page: Any, condition: str, timeout_ms: int) -> bool:
     try:
         await page.wait_for_function(condition, timeout=timeout_ms, polling=POLL_MS)

@@ -67,6 +67,7 @@ from checkout_navigator.engine.cdp_guard import (
     settle,
     shadow_aware,
     wait_for_hydration,
+    wait_for_loading,
     wait_for_operator_check,
     wait_for_panel,
     wait_out_bot_check,
@@ -240,6 +241,33 @@ async def _scroll_page(
         await safe_evaluate(page, f"window.scrollBy(0, {delta})")
     await settle(page, int(hints.get("settle_ms") or 1500))
     history.append(f"step {step}: {decision.instruction} -> ok (scrolled the page)")
+    return True
+
+
+# A decision that says the page is still loading and it should wait ('wait for the page to finish loading').
+WAIT_WORDS = re.compile(
+    r"\bwait\s+for\s+(?:the\s+)?(?:page|it|options|section|content|delivery\s+options)?\s*(?:to\s+)?"
+    r"(?:load|finish|complete)|\bstill\s+loading\b|\bis\s+(?:currently\s+)?(?:loading|processing)\b",
+    re.IGNORECASE,
+)
+WAIT_S = 3.0
+
+
+async def _wait_instead(
+    step: int, decision: NextAction, elements: Observation, context: dict[str, Any], history: list[str]
+) -> bool:
+    """The model says the page is still loading: wait WAIT_S and look again instead of acting (it has no wait action,
+    and once clicked a footer legal link instead). Once per page state; True if this step waited."""
+    if not WAIT_WORDS.search(f"{decision.instruction or ''} {decision.reason or ''}"):
+        return False
+    waited: set[str] = context.setdefault("waited_states", set())
+    state = f"{stable_url(elements.url)}|{compute_dom_hash(elements)}"
+    if state in waited:
+        return False
+    waited.add(state)
+    log.info("Step %d: the model says the page is still loading; waiting %.0fs", step + 1, WAIT_S)
+    await asyncio.sleep(WAIT_S)
+    history.append(f"step {step}: the page was still loading: waited {WAIT_S:.0f}s and looked again")
     return True
 
 
@@ -1357,6 +1385,40 @@ def refuse_leaving_checkout(
             raise SelfExplainedRefusal(LEAVING_CHECKOUT)
 
 
+LEGAL_LINK = re.compile(
+    r"\bprivacy\b|\bterms(?:\s+of\s+(?:use|sale|service)|\s*(?:&|and)\s*conditions)?\b|\bpci\b|whistleblower"
+    r"|\bcookie|\baccessibility\b",
+    re.IGNORECASE,
+)
+TICK_WORDS = re.compile(r"\b(?:tick|check|uncheck|agree|accept)\b|check\s*box|checkbox", re.IGNORECASE)
+LEGAL_REFUSAL = "that link leaves the checkout; wait or choose a checkout control"
+
+
+def refuse_legal_link(instruction: str, target: Any, observed: Observation | None, context: dict[str, Any]) -> None:
+    """On a checkout step (form, address or cart stage, or a checkout page), a click on a footer link or a legal
+    link (privacy, terms, PCI, cookies, accessibility) is refused, unless the step is about a terms tick box."""
+    if observed is None or not CLICK_VERB.search(instruction) or TICK_WORDS.search(instruction):
+        return
+    tracker = context.get("stages")
+    stage = str(getattr(tracker, "current", "") or "")
+    if stage not in ("form", "address", "cart") and not on_checkout_page(observed.dom, observed.url):
+        return
+    described = str(getattr(target, "description", "") or "") if target is not None else ""
+    head = described.split("(", 1)[0]
+    if " checkbox" in head or " option " in head:
+        return
+    controls = target_controls(instruction, target, observed)
+    if controls:
+        leaves = any(c.get("tag") == "a" and (c.get("region") == "footer" or LEGAL_LINK.search(scanned_name(c)))
+                     for c in controls)  # fmt: skip
+    else:
+        named = " ".join(QUOTED_LABEL.findall(instruction)) or head
+        link = " link" in head or re.search(r"\blink\b", instruction, re.IGNORECASE) is not None
+        leaves = link and ("(in the footer)" in described or bool(LEGAL_LINK.search(named)))
+    if leaves:
+        raise SelfExplainedRefusal(LEGAL_REFUSAL)
+
+
 def refuse_typing_into_heading(instruction: str, target: Any, archetype: Any) -> None:
     """On a retail order, typing into a 'field' whose only name is a numbered section heading is refused: the section
     is clicked open."""
@@ -1634,6 +1696,7 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
     refuse_marketing_opt_in(instruction, target, observed, archetype)
     refuse_business_detail(instruction, target, archetype)
     refuse_leaving_checkout(instruction, target, observed, archetype, bag_has_item(context, dom))
+    refuse_legal_link(instruction, target, observed, context)
     refuse_typing_into_heading(instruction, target, archetype)
     refuse_placeholder_value(instruction, target, observed)
 
@@ -2882,7 +2945,14 @@ async def _back_to_checkout(
         return False
     heading = next((str(h) for h in dom.get("headings") or [] if str(h).strip()), "") or urlparse(url).path
     log.info("Step %d: %s is not part of the checkout; back to %s", step + 1, url, checkout)
-    await page.goto(checkout)
+    # Back first: it keeps the checkout step the run was on; the checkout's address can reopen it at its first step.
+    try:
+        await page.go_back()
+    except Exception as error:  # noqa: BLE001 - no history entry: the checkout's address instead
+        log.debug("  Back failed (%r)", error)
+    back = await _url(page)
+    if not back or back == url or is_aside(await scan_dom(page), back):
+        await page.goto(checkout)
     await _arrive(page, context.get("hints") or {}, bool(context.get("headless")))
     history.append(f"step {step}: {BACK_TO_CHECKOUT.format(heading=heading[:60])}")
     return True
@@ -3058,6 +3128,7 @@ async def _observe(
 ) -> Observation:
     """Observe the page with the archetype's instruction, and note where the run is in the funnel."""
     await wait_for_panel(page)  # a cart drawer still 'Updating cart' has no Checkout button yet
+    await wait_for_loading(page)  # a checkout section still behind its spinner has no options yet
     # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
     page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
     instruction = observe_instruction(entry.archetype, page_scan)
@@ -3168,6 +3239,8 @@ async def _decide(
         # budget still bounds the loop, so a truly stuck run ends as MAX_STEPS_EXCEEDED.
         history.append(f"step {step}: model saw no way forward ({decision.reason[:100]}); scrolled to recover")
         await recover_from_stagnation(page, hints)
+        return None, None
+    if await _wait_instead(step, decision, elements, context, history):
         return None, None
     if await _without_acting(page, step, decision, hints, history, elements, context):
         return None, None
