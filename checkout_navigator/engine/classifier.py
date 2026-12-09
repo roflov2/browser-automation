@@ -27,6 +27,7 @@ from checkout_navigator.engine.cdp_guard import (
     DESCRIBE_LIMIT,
     OWN_NAME,
     Observation,
+    SelfExplainedRefusal,
     cross_origin_frame_fields,
     final_purchase_match,
     safe_evaluate,
@@ -86,14 +87,18 @@ PAYMENT_HEADING = re.compile(
     r"(?:\s+(?:method|methods|details|information|options?))?\s*:?\s*$",
     re.IGNORECASE,
 )
+PAYMENT_KINDS_FOR_WALL = 3
 PAYMENT_OPTION_KINDS = (
-    ("card", re.compile(r"(?:credit|debit)\s*(?:or\s+(?:credit|debit)\s*)?card|add\s+a\s+card|new\s+card", re.IGNORECASE)),
+    # A card processor's name is the card tile ('BrainTree (show, default-braintree)'), also run into class words.
+    ("card", re.compile(r"(?:credit|debit)\s*(?:or\s+(?:credit|debit)\s*)?card|add\s+a\s+card|new\s+card"
+                        r"|(?<!paypal)(?<!payin4)braintree|\bstripe\b|adyen|cybersource|checkout\.?com", re.IGNORECASE)),
     ("paypal", re.compile(r"pay\s*pal", re.IGNORECASE)),
+    ("instalments", re.compile(r"\bpay\s*in\s*(?:4|four)\b|payin4", re.IGNORECASE)),
     ("afterpay", re.compile(r"after\s*pay|clearpay", re.IGNORECASE)),
-    # Under a payment heading a bare 'Zip' (an option's whole label, a logo's alt) is the instalment service; a field's
-    # 'Zip code' / 'Postcode / Zip' is not.
-    ("zip", re.compile(r"\bzip\s*(?:pay|money|account)\b|your\s+zip\b|^\W*zip\b(?!\s*(?:code|/|-?\s*postal))",
-                       re.IGNORECASE)),
+    # Under a payment heading a bare 'Zip' (an option's whole label, a logo's alt, a class word) is the instalment
+    # service; a field's 'Zip code' / 'Postcode / Zip' is not.
+    ("zip", re.compile(r"\bzip\s*(?:pay|money|account)\b|your\s+zip\b|^\W*zip\b(?!\s*(?:code|/|-?\s*postal))"
+                       r"|\(zip[,)]|zippay", re.IGNORECASE)),
     ("payto", re.compile(r"\bpay\s*to\b(?!\s+(?:the|your|a)\b)", re.IGNORECASE)),
     ("wallet", re.compile(r"apple\s*pay|google\s*pay|g\s*pay\b", re.IGNORECASE)),
     ("klarna", re.compile(r"klarna|humm\b|latitude\b", re.IGNORECASE)),
@@ -101,18 +106,22 @@ PAYMENT_OPTION_KINDS = (
 )
 
 
-PAYMENT_KINDS_FOR_WALL = 3
-
-
 def payment_options(dom: dict[str, Any]) -> set[str]:
-    """The kinds of payment a payment-method chooser offers, or an empty set on a page with no such heading."""
+    """The kinds of payment a payment-method chooser offers, or an empty set on a page with no such heading. With no
+    heading, a checkout progress indicator (which names the payment step) and three or more kinds among the page's own
+    tiles (not the header's or footer's) count too: a numbered '3. PAYMENT' section's tiles named only by class words
+    ('Pay Now (PayPalBrainTree, show)')."""
     headings = [str(h) for h in dom.get("headings") or []]
     section = str(dom.get("payment_section") or "")  # the block under a styled payment heading (scan_dom)
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
     if not section and not any(PAYMENT_HEADING.search(h) for h in headings):
-        return set()
+        if not dom.get("checkout_progress"):
+            return set()
+        tiles = [str(c.get(k) or "") for c in controls if not c.get("region") for k in ("label", "text", "option")]
+        kinds = {kind for kind, pattern in PAYMENT_OPTION_KINDS if any(pattern.search(t) for t in tiles)}
+        return kinds if len(kinds) >= PAYMENT_KINDS_FOR_WALL else set()
     # Each of a control's label, text and option on its own, so an option that is just 'Zip' reads as one.
-    texts = [str(c.get(k) or "") for c in dom.get("controls") or [] if isinstance(c, dict)
-             for k in ("label", "text", "option")]  # fmt: skip
+    texts = [str(c.get(k) or "") for c in controls for k in ("label", "text", "option")]
     texts.append(section)
     texts += [str(logo) for logo in dom.get("payment_logos") or []]  # logo-only tiles in a payment block (scan_dom)
     return {kind for kind, pattern in PAYMENT_OPTION_KINDS if any(pattern.search(t) for t in texts)}
@@ -930,10 +939,28 @@ def stale_error(control: dict[str, Any], persona: dict[str, str]) -> str:
     return next((key for key in STALE_KEYS if (wanted := persona.get(key)) and _squashed(wanted) == value), "")
 
 
+SEARCH_WORD = re.compile(r"\bsearch\b", re.IGNORECASE)
+
+
+def is_search_field(control: dict[str, Any]) -> bool:
+    """A site search box: type=search, role search / searchbox, 'search' in its name, or a text field in the header."""
+    if control.get("tag") not in FIELD_TAGS and control.get("role") not in ("combobox", "searchbox"):
+        return False
+    return (
+        str(control.get("type") or "").lower() == "search"
+        or control.get("role") in ("search", "searchbox")
+        or bool(SEARCH_WORD.search(f"{control.get('label') or ''} {control.get('text') or ''}"))
+        or control.get("region") == "nav"
+    )
+
+
 def form_gaps(controls: Sequence[dict[str, Any]], persona: dict[str, str] | None = None) -> FormGaps:
     """`persona`: an error on a field that holds the shopper's own detail is set apart as stale, not as a gap."""
     # A sign-up band's 'required' is only its own; a store finder's box is not the order's (drop_store_finders).
-    controls = [c for c in controls if not c.get("newsletter") and not c.get("not_a_field")]
+    # A field the clickable check found hidden (a hidden pop-up's form) and a search box (the header's 'Find
+    # products...') are never the order's form.
+    controls = [c for c in controls if not c.get("newsletter") and not c.get("not_a_field")
+                and not c.get("not_clickable") and not is_search_field(c)]  # fmt: skip
     errors = [c for c in controls if str(c.get("error") or "").strip() and not c.get("disabled")]
     stale = [c for c in errors if stale_error(c, persona or {})]
     errors = [c for c in errors if c not in stale]
@@ -968,6 +995,23 @@ def _error_lines(errors: Sequence[dict[str, Any]], limit: int = 4) -> str:
             parts.append(part)
     more = f" (+{len(parts) - limit} more)" if len(parts) > limit else ""
     return "; ".join(parts[:limit]) + more
+
+
+def _blocker_lines(dom: dict[str, Any], controls: Sequence[Any], url: str) -> list[str]:
+    """The form state's first lines: a product that needs an age declaration (never ticked: another product is
+    chosen), then a page-level alert tied to no field."""
+    lines = [AGE_LINE] if is_product_page(dom, url) and age_declaration(controls) else []
+    return [*lines, alert] if (alert := _alert_line(dom)) else lines
+
+
+def _alert_line(dom: dict[str, Any]) -> str:
+    """The form-state line for a page-level alert tied to no field (the scan's `page_alerts`) that the page messages
+    do not already quote: '- The page shows an alert (deal with it first): "..."'. '' if there is none."""
+    shown = " ".join(" ".join(str(e).split()) for e in dom.get("page_errors") or [])
+    alerts = [a for a in (" ".join(str(x).split()) for x in dom.get("page_alerts") or []) if a and a not in shown]
+    if not alerts:
+        return ""
+    return "- The page shows an alert (deal with it first): " + "; ".join(f'"{a[:160]}"' for a in alerts[:2])
 
 
 def _page_error_lines(dom: dict[str, Any], limit: int = 3) -> str:
@@ -1211,6 +1255,7 @@ def form_state(
     in_dialog = [c for c in controls if c.get("in_dialog")]
     submits = [c for c in controls if _is_button(c) and not c.get("disabled") and SUBMIT_TEXT.search(_control_name(c))]
     lines = _gap_lines(gaps, address_pending, _page_error_lines(dom))
+    lines[:0] = _blocker_lines(dom, controls, url)
     if conflicts := _conflict_line(dom, controls, persona):
         lines.insert(0, conflicts)
     if suggestions:
@@ -1628,6 +1673,10 @@ def address_part_refusal(instruction: str, target: Any, dom: dict[str, Any]) -> 
     lookup = address_lookup(dom)
     if lookup is None or lookup_gave_no_parts(lookup):
         return None
+    if lookup.get("lookup") == "icon" and lookup.get("role") != "combobox" and not LOOKUP_WORDING.search(
+        f"{lookup.get('label') or ''} {lookup.get('text') or ''}"
+    ):
+        return None  # only a search icon beside it: not a sure lookup, so the parts may be typed
     if typed.strip("%") in ADDRESS_PART_KEYS:
         return address_part_message(lookup)
     field = typed_field(instruction, target)
@@ -2034,6 +2083,74 @@ def bare_url(url: str) -> str:
     return f"{parts.netloc}{parts.path}".rstrip("/").lower()
 
 
+# A control's card, as the element list names it: "'Add to cart' button for 'Ice Cream Maker $29.00'".
+CARD_CONTEXT = re.compile(r"\bfor '([^']+)'")
+
+# A self-declaration of age next to a product's add button: never ticked (the user's decision, 2026-12-10).
+AGE_DECLARATION = re.compile(
+    r"\bi(?:'|’)?m\s+(?:18|eighteen)\b|\bi\s+am\s+(?:over\s+|at\s+least\s+)?(?:18|eighteen)\b"
+    r"|\bover\s+(?:18|eighteen)\b(?!\s*(?:months?|mths?|kg|cm))|\b18\s*(?:\+(?!\s*(?:months?|mths?|m\b))"
+    r"|years?\s+(?:of\s+age\s+)?or\s+(?:over|older))"
+    r"|\bof\s+legal\s+(?:drinking\s+|purchasing\s+)?age\b|\bconfirm\s+(?:that\s+)?i\s+am\s+(?:an\s+)?adult\b",
+    re.IGNORECASE,
+)
+AGE_LINE = (
+    "- This product needs an age declaration (18+): never tick it. Go back and choose another product (not a knife, "
+    "blade, lighter, aerosol, alcohol, tobacco or vape)"
+)
+AGE_TICK = "never tick an age declaration: this product is age-restricted (18+). Go back and choose another product"
+AGE_PRODUCT = "'{name}' is age-restricted (18+, it asks for an age declaration): choose another product"
+
+
+def age_declaration(controls: Sequence[Any]) -> str:
+    """The name of an age self-declaration control ('I'm 18 or over'), '' if the page has none."""
+    for control in controls:
+        if not isinstance(control, dict):
+            continue
+        tick = _is_choice(control) or str(control.get("type") or "").lower() == "checkbox" or control.get("role") == "checkbox"
+        if tick and AGE_DECLARATION.search(name := _control_name(control)):
+            return name
+    return ""
+
+
+@dataclass
+class AgeRestricted:
+    """Products whose page asks for an age declaration, by product URL (and name): never ticked, never chosen again,
+    as the undeliverable memory works."""
+
+    items: dict[str, str] = field(default_factory=dict)  # product URL -> the product page's first heading
+
+    def see(self, dom: dict[str, Any], url: str) -> None:
+        if url and is_product_page(dom, url) and age_declaration(dom.get("controls") or []):
+            headings = [str(h).strip() for h in dom.get("headings") or [] if str(h).strip()]
+            self.items[bare_url(url)] = headings[0] if headings else ""
+
+    def refuse(self, instruction: str, target: Any, observed: Observation | None, archetype: Any) -> None:
+        """Refuse ticking an age declaration, adding a remembered product, or opening one again."""
+        if archetype not in RETAIL_ARCHETYPES or not CLICK_VERB.search(instruction or ""):
+            return
+        name = clicked_name(instruction, target)
+        description = str(getattr(target, "description", "") or "") if target is not None else ""
+        if AGE_DECLARATION.search(f"{name} {description.split(' for ', 1)[0]}"):
+            raise SelfExplainedRefusal(AGE_TICK)
+        url = observed.url if observed is not None else ""
+        if not self.items:
+            return
+        if bare_url(url) in self.items and ADD_TO_CART.search(name):
+            raise SelfExplainedRefusal(AGE_PRODUCT.format(name=self.items[bare_url(url)] or "this product"))
+        selector = str(getattr(target, "selector", "") or "").removeprefix("xpath=") if target is not None else ""
+        controls = observed.controls if observed is not None else []
+        for control in controls:
+            if not isinstance(control, dict) or control.get("tag") != "a":
+                continue
+            if not ((selector and control.get("xpath") == selector) or (not selector and _control_name(control) == name)):
+                continue
+            path = urlsplit(str(control.get("href") or "")).path.rstrip("/").lower()
+            for key, item in self.items.items():
+                if (path and key.endswith(path)) or (item and item.lower() in _control_name(control).lower()):
+                    raise SelfExplainedRefusal(AGE_PRODUCT.format(name=item or key))
+
+
 @dataclass
 class Undeliverable:
     """The products a page said cannot be delivered, by product URL. One checkout said 'we are unable to deliver to
@@ -2078,6 +2195,12 @@ class Undeliverable:
         name = clicked_name(instruction, target)
         here = self.names.get(bare_url(url), "")
         same_product = bare_url(url) in self.items or (bool(here) and here in self.items.values())
+        description = str(getattr(target, "description", "") or "") if target is not None else ""
+        if (card := CARD_CONTEXT.search(description)) is not None:
+            # An add on a product card is that card's product: refused only when the card is the undeliverable item
+            # (a search page's other card was refused as the knife set's 'cannot be delivered').
+            names = [n.lower() for n in self.items.values() if n]
+            same_product = any(n in card.group(1).lower() for n in names)
         if clicking and same_product and ADD_TO_CART.search(name) and not REMOVE_ITEM.search(name):
             why = "adding it again will not change that"
         elif not _says_not_deliverable(dom) or REMOVE_ITEM.search(f"{instruction} {name}"):
@@ -2307,6 +2430,56 @@ def promo_login(reason: str, observed: Observation, context: dict[str, Any]) -> 
     return button
 
 
+EMAIL_ONLY_STEP = (
+    "this page asks only for an email (no password, no sign-in button): it is the guest checkout's identify step, "
+    "not a login wall. Type %email% into the email field if it is empty, and press its Continue button"
+)
+EMAIL_FIELD = re.compile(r"e-?mail|user\s*name", re.IGNORECASE)
+SIGN_IN_BUTTON = re.compile(r"^\W*(?:sign|log)\s*-?\s*in\b", re.IGNORECASE)
+
+
+def email_only_step(reason: str, observed: Observation, context: dict[str, Any]) -> bool:
+    """A login BLOCKED on a page whose only field is an email ('Your Email', named 'username') with no password field
+    and no sign-in button: refused once per page (a guest checkout's 'My Details' step at '/checkout-login')."""
+    if not LOGIN_REASON.search(reason) or HUMAN_CHECK.search(reason):
+        return False
+    controls = [c for c in observed.controls if isinstance(c, dict) and not c.get("region")]
+    if any(str(c.get("type") or "").lower() == "password" for c in controls):
+        return False
+    if any(_is_button(c) and SIGN_IN_BUTTON.match(_control_name(c)) for c in controls):
+        return False
+    fields = [c for c in controls if c.get("tag") in ("input", "textarea")
+              and str(c.get("type") or "text").lower() not in ("checkbox", "radio", "submit", "button", "hidden")]  # fmt: skip
+    if not fields or not all(str(c.get("type") or "").lower() == "email" or EMAIL_FIELD.search(str(c.get("label") or ""))
+                             for c in fields):  # fmt: skip
+        return False
+    refused: set[str] = context.setdefault("email_step_refused", set())
+    if (key := observed.url.split("#")[0]) in refused:
+        return False
+    refused.add(key)
+    return True
+
+
+POPUP_REASON = re.compile(r"pop-?\s*up|overlay|modal|\bdialog\b|lightbox", re.IGNORECASE)
+POPUP_NOT_A_BLOCK = "a pop-up is not a block: it is closed with its '{close}' first; then go on with the page"
+
+
+def popup_block(reason: str, observed: Observation, context: dict[str, Any]) -> str | None:
+    """A BLOCKED whose reason is a pop-up, on a page whose covering pop-up has a known close: that close's name (the
+    next step clicks it without the model, `force_cover_close`), once per page; else None."""
+    if not POPUP_REASON.search(reason) or HUMAN_CHECK.search(reason) or NOT_A_SIGN_IN.search(reason):
+        return None
+    closes = [c for c in observed.dom.get("cover_closes") or [] if isinstance(c, dict) and c.get("xpath")]
+    if not closes:
+        return None
+    tried: set[str] = context.setdefault("popup_block_refused", set())
+    if (key := observed.url.split("#")[0]) in tried:
+        return None
+    tried.add(key)
+    context["force_cover_close"] = True
+    return str(closes[0].get("name") or "close")
+
+
 def _blocked_outcome(
     decision: NextActionModel, observed: Observation, context: dict[str, Any], history: Sequence[str] = ()
 ) -> NextAction | None:
@@ -2333,6 +2506,14 @@ def _blocked_outcome(
         log.info("  blocked_reason %r, but a frame holds this page and the list showed only its header and footer; "
                  "stuck", decision.blocked_reason[:120])  # fmt: skip
         return NextAction(stuck=True, reason=f"{FRAME_UNSEEN} ({decision.blocked_reason[:80]})")
+    if (close := popup_block(decision.blocked_reason, observed, context)) is not None:
+        log.info("  blocked_reason %r names a pop-up whose close is %r; closing it instead", decision.blocked_reason[:120],
+                 close)  # fmt: skip
+        return NextAction(stuck=True, reason=POPUP_NOT_A_BLOCK.format(close=close))
+    if email_only_step(decision.blocked_reason, observed, context):
+        log.info("  blocked_reason %r cites a login, but the page asks only for an email (no password); stuck once",
+                 decision.blocked_reason[:120])  # fmt: skip
+        return NextAction(stuck=True, reason=EMAIL_ONLY_STEP)
     if (button := promo_login(decision.blocked_reason, observed, context)) is not None:
         log.info("  blocked_reason %r cites a login, but the page has no sign-in form and offers %r; stuck once",
                  decision.blocked_reason[:120], button)  # fmt: skip

@@ -1379,6 +1379,15 @@ JS_SCAN = (
             .forEach(id => { const n = doc.getElementById(id); if (n) parts.push(n.innerText); });
         if (el.id) { const l = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) parts.push(l.innerText); }
         const wrap = el.closest('label'); if (wrap) parts.push(wrap.innerText);
+        // A tick box named only by the text beside it ('I'm 18 or over. Learn more' next to an unlabelled box above
+        // Add to cart): the next sibling's words, a level or two up while the block holds no other field.
+        if (!clean(parts.filter(Boolean).join('')) && /^(checkbox|radio)$/i.test(el.type || '')) {
+            for (let n = el, i = 0; n && i < 3 && !parts.some(Boolean); n = n.parentElement, i++) {
+                if (i > 0 && n.querySelectorAll('input, select, textarea').length > 1) break;
+                const next = n.nextElementSibling, text = next ? clean(next.innerText) : '';
+                if (text && text.length <= 120) parts.push(text);
+            }
+        }
         return clean(parts.filter(Boolean).join(' | ')).slice(0, 160);
     };
     // Choice-like controls (isChoice, groupBox: JS_CHOICE). Checkboxes get a group too, but never count as one choice.
@@ -1418,7 +1427,9 @@ JS_SCAN = (
         // Only the field's own wrapper (it holds no other field): a form's search icon is not this field's.
         for (let n = el.parentElement, i = 0; n && i < 2; n = n.parentElement, i++) {
             if (n.querySelectorAll('input:not([type="hidden"]), select, textarea').length > 1) break;
-            try { if (Array.from(n.querySelectorAll(SEARCH_ICON)).some(x => x !== el && !x.contains(el))) return true; } catch (e) {}
+            // Only a weak sign: 'icon', so the lookup refusals do not send the model to a lookup that may not be
+            // one (a street field with a search icon showed no suggestion).
+            try { if (Array.from(n.querySelectorAll(SEARCH_ICON)).some(x => x !== el && !x.contains(el))) return 'icon'; } catch (e) {}
         }
         return false;
     };
@@ -1859,7 +1870,8 @@ JS_SCAN = (
             if (doc === document && !inOpenPanel(el) && (tag === 'input' || tag === 'button' || control.role === 'button'
                 || (tag === 'a' && !control.href)) && signupBlock(el)) control.newsletter = true;
             if (isChoice(el)) { control.choice = true; control.group = groupOf(el, doc); control.option = optionOf(el, doc); }
-            if (isLookup(el)) control.lookup = true;
+            const lookup = isLookup(el);
+            if (lookup) control.lookup = lookup;
             if ((tag === 'input' || tag === 'textarea') && storeFinder(el)) control.store_finder = true;
             const error = fieldError(el, doc);
             if (error) control.error = error;
@@ -1949,6 +1961,23 @@ JS_SCAN = (
         }
     }
     out.page_errors = pageErrors.slice(0, 4);
+    // A page-level alert tied to no field ('Please enter your delivery address to calculate shipping options' in a red
+    // banner over the checkout's main column): an alert or live region, or a red banner, outside the page's chrome.
+    // It is kept apart from the page errors (which stop at four), so the form state always shows it.
+    const reddish = c => { const m = (c || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
+        return !!m && (m[4] === undefined || Number(m[4]) > 0.2) && +m[1] >= 150 && +m[2] <= 110 && +m[3] <= 110; };
+    const alerts = [];
+    for (const n of document.querySelectorAll('[role="alert"], [aria-live="assertive"], [aria-live="polite"], [class*="alert" i], [class*="banner" i], [class*="notification" i], [class*="message" i]')) {
+        if (alerts.length >= 3) break;
+        if (n.closest(CHROME_SEL) || n.closest(NOT_MESSAGE) || n.matches(FIELDS) || n.querySelector(FIELDS) || !vis(n)) continue;
+        const t = clean(n.innerText || '');
+        if (t.length < 8 || t.length > 200 || alerts.some(a => a.includes(t) || t.includes(a))) continue;
+        const s = getComputedStyle(n);
+        const alertish = n.matches('[role="alert"], [aria-live]') || reddish(s.color) || reddish(s.backgroundColor)
+            || reddish(s.borderLeftColor) || reddish(s.borderTopColor);
+        if (alertish && PAGE_ERROR.test(t)) alerts.push(t);
+    }
+    if (alerts.length) out.page_alerts = alerts;
     // A delivery minimum the order is under (IKEA: 'Shop for $15 or more to qualify for delivery. Spend $8.01 more to
     // qualify for delivery'): only collection is open until it is met. Not a free-delivery nudge ('Spend $87 more to
     // get FREE standard delivery'), which delivery does not need.
@@ -2003,7 +2032,7 @@ JS_SCAN = (
     // more'), and the bag's subtotal, so the form state can say how many of the item reach it.
     const SPEND_MIN = /available\s+when\s+you\s+spend\s+\$\s?[\d,.]+(?:\s*\$\s?[\d,.]+)?\s+or\s+more/i;
     // A page that asks to be refreshed or retried ('Unable to check stock. Refresh to try again.').
-    const RETRY = /[^.!?]{0,60}\b(?:refresh\s+(?:the\s+page\s+)?to\s+try\s+again|please\s+(?:refresh|retry|try\s+again)|went\s+wrong,?\s+please\s+(?:retry|try\s+again))\b[^.!?]{0,20}[.!?]?/i;
+    const RETRY = /[^.!?]{0,60}\b(?:refresh\s+(?:the\s+page\s+)?to\s+try\s+again|please\s+(?:refresh|retry|try\s+again)|went\s+wrong,?\s+please\s+(?:retry|try\s+again)|something\s+went\s+wrong|try\s+again\s+later)\b[^.!?]{0,20}[.!?]?/i;
     const retry = bodyText.match(RETRY);
     if (retry) out.retry_message = retry[0].trim().slice(0, 120);
     // A line saying the bag cannot be delivered, wherever it sits ('All products in your bag are unavailable for Ship
@@ -2306,10 +2335,25 @@ async def cdp_observe(
         log.debug("  hidden copies with a visible twin: %s", "; ".join(
             f"[{i}] {_short_description(actions[i])!r} -> {x}" for i, x in sorted(twins.items()) if i < len(actions)
         ))  # fmt: skip
+    mark_not_clickable(dom, actions, blocked)
     observed = Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked, twins=twins,
                            describe_limit=limit)  # fmt: skip
     log.debug("  observed elements:\n%s", observed.describe())  # the only record of what the model was offered
     return observed
+
+
+def mark_not_clickable(dom: dict[str, Any], actions: list[Any], blocked: dict[int, str]) -> None:
+    """Feed the clickable check back into the scan: a control it found hidden or off-screen carries `not_clickable`
+    (its reason), so the form and stage checks do not count it. A covered control is left alone: it is there, under a
+    pop-up. (A hidden sign-up pop-up's name, email and mobile fields made a collection page read as a checkout.)"""
+    reasons = {
+        str(getattr(actions[i], "selector", "") or "").removeprefix("xpath="): reason
+        for i, reason in blocked.items()
+        if i < len(actions) and not reason.startswith(("covered by", UNDER_SUGGESTIONS))
+    }
+    for control in dom.get("controls") or []:
+        if isinstance(control, dict) and (reason := reasons.get(str(control.get("xpath") or ""))):
+            control["not_clickable"] = reason
 
 
 MAX_FLAGGED = 5  # NOT CLICKABLE entries kept in a DOM-built list: covered or off-screen cards took 20 of 40 places
