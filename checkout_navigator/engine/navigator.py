@@ -612,8 +612,13 @@ class QuickViews:
     chose: bool = False  # an option was chosen in it
     closed: set[str] = field(default_factory=set)
 
-    def refused(self, decision: NextAction | None, url: str = "") -> bool:
-        return bool(key := click_key(decision)) and f"{bare_url(url)}|{key}" in self.closed
+    def refused(self, decision: NextAction | None, url: str = "", observed: Observation | None = None) -> bool:
+        """Reopening a panel closed with nothing chosen. Never a link to a product page, and never an option's choice
+        (a size): only the button that opened that product's panel (Phase 6: a listing's product link was refused 36
+        times, a size choice for 14 steps)."""
+        if not (key := click_key(decision)) or f"{bare_url(url)}|{key}" not in self.closed:
+            return False
+        return not (_clicks_link(decision) or _chooses_option(decision, observed))
 
     def record(
         self, decision: NextAction | None, history_line: str, observed: Observation | None, url: str = ""
@@ -626,8 +631,23 @@ class QuickViews:
             if self.opener and not self.chose and not _cross_sell_panel(observed):
                 self.closed.add(self.opener)
             self.opener = ""
-        elif self.opener and _chooses_option(decision, observed):
+        elif self.opener and (_chooses_option(decision, observed) or _added_in_panel(decision, observed)):
             self.chose = True
+
+
+def _added_in_panel(decision: NextAction | None, observed: Observation | None) -> bool:
+    """The step added the item from the panel: an add click, or the page says it is in the bag."""
+    if decision is not None and is_add_click(decision.instruction or "", decision.target):
+        return True
+    return observed is not None and bool(added_to_cart(observed.dom))
+
+
+def _clicks_link(decision: NextAction | None) -> bool:
+    """The click is on a link (to a product page), by its target's description or the instruction's words."""
+    if decision is None:
+        return False
+    description = str(getattr(decision.target, "description", "") or "") if decision.target is not None else ""
+    return bool(re.search(r"'\s+link\b", description) or re.search(r"'\s+link\b", decision.instruction or ""))
 
 
 def _cross_sell_panel(observed: Observation | None) -> bool:
@@ -2389,7 +2409,7 @@ async def _act(
         _note_refused(context, decision)
         return None
     quick: QuickViews = context.setdefault("quick_views", QuickViews())
-    if context.get("archetype") in RETAIL_ARCHETYPES and quick.refused(decision, url_before):
+    if context.get("archetype") in RETAIL_ARCHETYPES and quick.refused(decision, url_before, elements):
         log.info("  Refused: %s", REOPEN_REFUSAL)
         history.append(f"step {step}: {decision.instruction} refused: {REOPEN_REFUSAL}")
         _note_refused(context, decision)
