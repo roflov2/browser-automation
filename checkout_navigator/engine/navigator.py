@@ -798,6 +798,10 @@ async def _payment_shot(page: Any, observed: Observation) -> bytes | None:
     return jpeg
 
 
+# A delivery or pickup choice's own name, for checking the pickup check against the element list.
+PICKUP_WORDS = re.compile(r"click\s*(?:&|and|\+)\s*collect|\bpick\s*-?\s*up\b|\bcollect(?:ion)?\b|\bin[\s-]*store\b", re.I)
+DELIVERY_WORDS = re.compile(r"\bdeliver(?:y|ed)?\b|\bship(?:ping)?\b|\bcourier\b|\bpostal\b", re.I)
+
 # A checkout set to store pickup: a chosen option that says collect / pick up, a 'Collection details' heading, or an
 # order summary's 'Click and collect $5'. The site can choose it itself, so this reads the page, not the clicks.
 JS_PICKUP_CHOSEN = r"""(() => {
@@ -815,22 +819,35 @@ JS_PICKUP_CHOSEN = r"""(() => {
         }
         return clean(el.innerText || el.textContent || '');
     };
+    // Chosen means a checked input or option, an aria state equal to "true", or a selected-looking class. The
+    // attribute's presence is not enough: an unselected tab carries aria-selected="false" (Phase 6: the delivery
+    // tab beside an unselected 'Click & Collect' tab vetoed every DONE).
+    const isChosen = el => el.tagName === 'INPUT' || el.tagName === 'OPTION'
+        || ['aria-checked', 'aria-selected', 'aria-pressed'].some(a => el.getAttribute(a) === 'true')
+        || (!['aria-checked', 'aria-selected', 'aria-pressed'].some(a => el.hasAttribute(a))
+            && SELECTED_CLASS.test(typeof el.className === 'string' ? el.className : ''));
     const chosen = Array.from(document.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked, '
-        + '[aria-checked="true"], [aria-selected="true"], [aria-pressed="true"], option:checked, [class]'))
-        .filter(el => el.tagName === 'INPUT' || el.tagName === 'OPTION' || el.hasAttribute('aria-checked')
-            || el.hasAttribute('aria-selected') || el.hasAttribute('aria-pressed') || SELECTED_CLASS.test(el.className || ''));
+        + '[aria-checked="true"], [aria-selected="true"], [aria-pressed="true"], option:checked, [class]')).filter(isChosen);
+    const hiddenInput = el => el.tagName === 'INPUT' && (!shown(el) || Number(getComputedStyle(el).opacity) === 0);
+    // A styled toggle: the radio is hidden and its tile shows the choice. When a visible chosen tile says delivery, a
+    // hidden checked collect radio is stale (the toggle's own state is what the shopper sees).
+    const deliveryShown = chosen.some(el => !hiddenInput(el) && el.tagName !== 'OPTION' && shown(el)
+        && (t => t && t.length <= 160 && DELIVER.test(t) && !COLLECT.test(t))(textOf(el)));
     for (const el of chosen) {
         if (el.tagName !== 'OPTION' && !shown(el) && !(el.tagName === 'INPUT' && el.parentElement && shown(el.parentElement))) continue;
+        if (hiddenInput(el) && deliveryShown) continue;
         const t = textOf(el);
-        if (t && t.length <= 160 && COLLECT.test(t) && !DELIVER.test(t)) return t.slice(0, 100);
+        if (t && t.length <= 160 && COLLECT.test(t) && !DELIVER.test(t))
+            return { said: t.slice(0, 100), by: `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''} '${t.slice(0, 60)}'` };
     }
     for (const h of document.querySelectorAll('h1, h2, h3, h4, h5, legend, strong, [role="heading"]')) {
         const t = clean(h.innerText);
-        if (shown(h) && /^(?:collection\s+details|collect(?:ing)?\s+from\b|pick\s*-?\s*up\s+(?:details|location)\b)/i.test(t)) return t.slice(0, 100);
+        if (shown(h) && /^(?:collection\s+details|collect(?:ing)?\s+from\b|pick\s*-?\s*up\s+(?:details|location)\b)/i.test(t))
+            return { said: t.slice(0, 100), by: `heading '${t.slice(0, 60)}'` };
     }
     for (const el of document.querySelectorAll('aside, [class*="summary" i]')) {
         const m = shown(el) && clean(el.innerText).match(/click\s*(?:&|and)\s*collect\s*(?:\$\s?\d[\d.]*|free)/i);
-        if (m) return m[0];
+        if (m) return { said: m[0], by: 'order summary' };
     }
     return '';
 })()"""
@@ -841,13 +858,43 @@ PICKUP_NOTE = (
 
 
 async def _pickup_chosen(page: Any) -> str:
-    """The words of a chosen store pickup on this page, or ''."""
+    """The words of a chosen store pickup on this page, or ''. The element that matched is logged at debug level."""
     try:
         said = await safe_evaluate(page, JS_PICKUP_CHOSEN, default="")
     except Exception as error:  # noqa: BLE001 - a page that cannot be read is judged as before
         log.debug("  Could not read the delivery method: %r", error)
         return ""
+    if isinstance(said, dict):
+        log.debug("  Pickup chosen, read from %s", str(said.get("by") or "")[:120])
+        said = said.get("said")
     return said if isinstance(said, str) else ""
+
+
+def _listed_delivery_chosen(observed: Observation) -> str:
+    """The listed delivery choice marked selected when the listed pickup choice beside it is not, or ''. The element
+    list reads a toggle's state from its own attributes, so when it disagrees with the pickup check, it wins."""
+    delivery = pickup = ""
+    for control in observed.controls:
+        if not (control.get("choice") or control.get("type") == "radio" or control.get("role") in ("radio", "tab")):
+            continue
+        name = str(control.get("option") or control.get("label") or control.get("text") or "")
+        if PICKUP_WORDS.search(name) and not DELIVERY_WORDS.search(name):
+            if control.get("checked"):
+                return ""
+            pickup = pickup or name
+        elif DELIVERY_WORDS.search(name) and control.get("checked"):
+            delivery = delivery or name
+    return delivery if delivery and pickup else ""
+
+
+async def _page_pickup(page: Any, observed: Observation) -> str:
+    """The pickup check's words, unless the element list shows a delivery choice selected beside an unselected
+    pickup choice: then '' (the disagreement is logged)."""
+    said = await _pickup_chosen(page)
+    if said and (shown := _listed_delivery_chosen(observed)):
+        log.info("  The pickup check read %r, but the element list has %r selected: trusting the list", said[:60], shown)
+        return ""
+    return said
 
 
 def _pickup_veto(context: dict[str, Any], observed: Observation, step: int, said: str, history: list[str]) -> None:
@@ -872,7 +919,8 @@ async def _vision_vetoes(
     a payment element, does not veto card fields or payment choices beside a pay button. With no check, a failed one,
     or no vetoes left, the DONE stands ('dom')."""
     retail = context.get("archetype") in RETAIL_ARCHETYPES
-    if retail and (said := await _pickup_chosen(page)):
+    said = await _page_pickup(page, observed) if retail else ""
+    if said:
         _pickup_veto(context, observed, step, said, history)  # home delivery only: a pickup order is never DONE
         return True, ""
     gate = _gate(context)
