@@ -1395,7 +1395,9 @@ JS_SCAN = (
         const native = !(el.form && el.form.noValidate);
         try { invalid = invalid || (native && el.matches(':user-invalid')); } catch (e) {}
         const own = clean(labelOf(el, doc)).toLowerCase();
-        const ok = t => t && t.toLowerCase() !== own && !own.startsWith(t.toLowerCase());
+        // Promo copy beside a field ('Get 20% off! With code: NEW') is not its error.
+        const PROMO = /\b(?:get|save)\s+\d+\s*%|\bcode\s*:/i;
+        const ok = t => t && t.toLowerCase() !== own && !own.startsWith(t.toLowerCase()) && !PROMO.test(t);
         const byIds = attr => (el.getAttribute(attr) || '').split(/\s+/).filter(Boolean).map(id => doc.getElementById(id));
         for (const n of byIds('aria-errormessage')) { const t = errorText(n); if (ok(t)) return t.slice(0, 80); }
         for (const n of byIds('aria-describedby')) {
@@ -1779,6 +1781,8 @@ JS_SCAN = (
             }
             if (tag === 'select') {
                 const opts = dropdownOptions(el), bad = opts.filter(o => o.reason);
+                // Its real options (not the 'Please select' placeholder), so the model can name one.
+                if (opts.length) control.options = opts.slice(0, 12).map(o => o.reason ? `${o.text} (${o.reason})` : o.text);
                 if (bad.length) {
                     control.unavailable_options = bad.slice(0, 10).map(o => `${o.text} (${o.reason})`);
                     control.all_options_unavailable = bad.length === opts.length;

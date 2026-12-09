@@ -152,6 +152,8 @@ def describe(control: dict[str, Any]) -> str:
         notes.append(f"value '{value[:40]}'" if value else "empty")
         if control.get("required"):
             notes.append("required")
+        if kind == "dropdown" and (options := [str(o) for o in control.get("options") or []][:8]):
+            notes.append("options: " + ", ".join(f"'{o[:30]}'" for o in options))
     if control.get("choice") or kind in ("checkbox", "radio"):
         notes.append("selected" if control.get("checked") else "not selected")
     if control.get("error"):

@@ -302,19 +302,55 @@ CLOSES = re.compile(r"^\W*(?:close|dismiss)\b|\bclose\b|\bdismiss\b|[×✕✖]",
 SELECT_VERB = re.compile(r"^\s*(?:select|choose|pick)\b", re.IGNORECASE)
 
 
-def select_action(instruction: str, target: Any) -> Any:
+# A select instruction that names no option: 'Select an available option', 'the first available size', 'any size'.
+VAGUE_OPTION = re.compile(
+    r"\b(?:an?|any|the\s+first)\s+(?:available\s+|in[\s-]stock\s+)?(?:option|size|colou?r|value|one|choice)\b"
+    r"|\bfirst\s+available\b",
+    re.IGNORECASE,
+)
+SOLD_OUT_OPTION = re.compile(r"\((?:sold out|disabled|out of stock|unavailable)\)$|sold\s*out|out\s+of\s+stock|notify\s+me",
+                             re.IGNORECASE)  # fmt: skip
+
+
+def _letters_only(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _control_at(target: Any, observed: Observation | None) -> dict[str, Any] | None:
+    xpath = str(getattr(target, "selector", "") or "").removeprefix("xpath=")
+    if observed is None or not xpath:
+        return None
+    return next((c for c in observed.controls if isinstance(c, dict) and c.get("xpath") == xpath), None)
+
+
+def select_action(
+    instruction: str, target: Any, observed: Observation | None = None, pick_available: bool = False
+) -> Any:
     """A native dropdown from the DOM-built element list (dom_elements.py) carries no option: set the one the
-    instruction quotes first ("Select 'ACT' from the 'State' dropdown"). The target unchanged when it is not such a
-    dropdown or already has its option; None when it is one but the instruction names no option to pick (cdp_act then
+    instruction quotes first ("Select 'ACT' from the 'State' dropdown"); the dropdown's own name, quoted, is not an
+    option. With `pick_available` (a retail order), an instruction that names no option ('Select an available option
+    in the 'SIZE:' dropdown') gets the first option that is not sold out or disabled. The target unchanged when it is
+    not such a dropdown or already has its option; None when it is one but no option can be named (cdp_act then
     resolves the element from the instruction)."""
     if target is None or str(getattr(target, "method", "") or "") != "selectOptionFromDropdown":
         return target
     if getattr(target, "arguments", None):
         return target
-    labels = QUOTED_LABEL.findall(instruction)
-    if not SELECT_VERB.search(instruction) or not labels:
+    control = _control_at(target, observed)
+    own = {_letters_only(name) for name in QUOTED_LABEL.findall(str(getattr(target, "description", "") or ""))[:1]}
+    if control is not None:
+        own.add(_letters_only(scanned_name(control)))
+    labels = [label for label in QUOTED_LABEL.findall(instruction) if _letters_only(label) not in own]
+    chosen = labels[0] if SELECT_VERB.search(instruction) and labels else None
+    if chosen is None and pick_available and control is not None and VAGUE_OPTION.search(instruction):
+        options = [str(o) for o in control.get("options") or []]
+        bad = {str(o).split(" (")[0] for o in control.get("unavailable_options") or []}
+        chosen = next((o for o in options if o not in bad and not SOLD_OUT_OPTION.search(o)), None)
+        if chosen is not None:
+            log.info("  %r names no option; selecting the first available one, %r", instruction[:80], chosen)
+    if chosen is None:
         return None
-    return target.model_copy(update={"arguments": [labels[0]]}) if hasattr(target, "model_copy") else target
+    return target.model_copy(update={"arguments": [chosen]}) if hasattr(target, "model_copy") else target
 
 
 def _closes_something(instruction: str, target: Any) -> bool:
@@ -1571,7 +1607,7 @@ async def do_step(
     elif variables:
         action = None
     elif str(getattr(action, "method", "") or "") == "selectOptionFromDropdown":
-        action = select_action(instruction, action)
+        action = select_action(instruction, action, observed, context.get("archetype") in RETAIL_ARCHETYPES)
     elif action is None or _flagged(action, observed):
         # A panel button the observe() list did not include, or one it pointed at wrongly: on Myer 'Click the
         # 'Close' button' named a hidden 'Similar products' panel's x, off-screen, while the bag drawer's x was open.
