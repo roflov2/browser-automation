@@ -3272,11 +3272,12 @@ async def _dismiss_cover(
             continue  # hidden or off-screen (not usable), or the pop-up's own control
         else:
             usable = True
-    if usable and not forward_covered:
+    forced = bool(context.pop("force_cover_close", False))  # the model reported the pop-up as a block
+    if usable and not forward_covered and not forced:
         return False  # something on the page is usable and the way on is not covered: the model decides
     done: set[str] = context.setdefault("covers_dismissed", set())
     key = f"{stable_url(elements.url)}|{cover}"
-    if not covered or key in done:
+    if (not covered and not forced) or key in done:
         return False
     done.add(key)
     log.info("Step %d: the page is covered by %r; clicking its %r first", step + 1, cover[:40], close["name"])
