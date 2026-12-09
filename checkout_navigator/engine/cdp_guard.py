@@ -1952,6 +1952,23 @@ JS_SCAN = (
         }
     }
     out.page_errors = pageErrors.slice(0, 4);
+    // A page-level alert tied to no field ('Please enter your delivery address to calculate shipping options' in a red
+    // banner over the checkout's main column): an alert or live region, or a red banner, outside the page's chrome.
+    // It is kept apart from the page errors (which stop at four), so the form state always shows it.
+    const reddish = c => { const m = (c || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
+        return !!m && (m[4] === undefined || Number(m[4]) > 0.2) && +m[1] >= 150 && +m[2] <= 110 && +m[3] <= 110; };
+    const alerts = [];
+    for (const n of document.querySelectorAll('[role="alert"], [aria-live="assertive"], [aria-live="polite"], [class*="alert" i], [class*="banner" i], [class*="notification" i], [class*="message" i]')) {
+        if (alerts.length >= 3) break;
+        if (n.closest(CHROME_SEL) || n.closest(NOT_MESSAGE) || n.matches(FIELDS) || n.querySelector(FIELDS) || !vis(n)) continue;
+        const t = clean(n.innerText || '');
+        if (t.length < 8 || t.length > 200 || alerts.some(a => a.includes(t) || t.includes(a))) continue;
+        const s = getComputedStyle(n);
+        const alertish = n.matches('[role="alert"], [aria-live]') || reddish(s.color) || reddish(s.backgroundColor)
+            || reddish(s.borderLeftColor) || reddish(s.borderTopColor);
+        if (alertish && PAGE_ERROR.test(t)) alerts.push(t);
+    }
+    if (alerts.length) out.page_alerts = alerts;
     // A delivery minimum the order is under (IKEA: 'Shop for $15 or more to qualify for delivery. Spend $8.01 more to
     // qualify for delivery'): only collection is open until it is met. Not a free-delivery nudge ('Spend $87 more to
     // get FREE standard delivery'), which delivery does not need.
