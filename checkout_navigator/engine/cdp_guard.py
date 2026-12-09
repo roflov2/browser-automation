@@ -2306,10 +2306,25 @@ async def cdp_observe(
         log.debug("  hidden copies with a visible twin: %s", "; ".join(
             f"[{i}] {_short_description(actions[i])!r} -> {x}" for i, x in sorted(twins.items()) if i < len(actions)
         ))  # fmt: skip
+    mark_not_clickable(dom, actions, blocked)
     observed = Observation(actions=actions, dom=dom, url=url, unavailable=unavailable, blocked=blocked, twins=twins,
                            describe_limit=limit)  # fmt: skip
     log.debug("  observed elements:\n%s", observed.describe())  # the only record of what the model was offered
     return observed
+
+
+def mark_not_clickable(dom: dict[str, Any], actions: list[Any], blocked: dict[int, str]) -> None:
+    """Feed the clickable check back into the scan: a control it found hidden or off-screen carries `not_clickable`
+    (its reason), so the form and stage checks do not count it. A covered control is left alone: it is there, under a
+    pop-up. (A hidden sign-up pop-up's name, email and mobile fields made a collection page read as a checkout.)"""
+    reasons = {
+        str(getattr(actions[i], "selector", "") or "").removeprefix("xpath="): reason
+        for i, reason in blocked.items()
+        if i < len(actions) and not reason.startswith(("covered by", UNDER_SUGGESTIONS))
+    }
+    for control in dom.get("controls") or []:
+        if isinstance(control, dict) and (reason := reasons.get(str(control.get("xpath") or ""))):
+            control["not_clickable"] = reason
 
 
 MAX_FLAGGED = 5  # NOT CLICKABLE entries kept in a DOM-built list: covered or off-screen cards took 20 of 40 places

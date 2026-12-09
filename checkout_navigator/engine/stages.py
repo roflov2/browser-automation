@@ -69,6 +69,8 @@ def _form_fields(dom: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         if control.get("a11y_hidden") and not control.get("in_view"):
             continue
+        if control.get("not_clickable"):  # hidden or off-screen by the clickable check (a hidden pop-up's form)
+            continue
         name = f"{control.get('label') or ''} {control.get('text') or ''}"
         if FORM_FIELD.search(name) and not NOT_FORM_FIELD.search(name):
             fields.append(control)
