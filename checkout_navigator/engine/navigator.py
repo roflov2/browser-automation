@@ -91,6 +91,8 @@ from checkout_navigator.engine.classifier import (
     NextAction,
     TypedFields,
     Undeliverable,
+    address_conflicts,
+    address_label,
     address_part_refusal,
     bare_url,
     canonical_placeholders,
@@ -100,6 +102,7 @@ from checkout_navigator.engine.classifier import (
     clicked_labels,
     clicked_name,
     collection_refusal,
+    conflict_note,
     described_cart_button,
     determine_next_step,
     form_blockers,
@@ -1419,6 +1422,40 @@ def refuse_legal_link(instruction: str, target: Any, observed: Observation | Non
         raise SelfExplainedRefusal(LEGAL_REFUSAL)
 
 
+# A click that switches an address form between its search and its manual entry: 'enter your Australian address
+# manually.', 'Back to address lookup', 'Search for an address instead'.
+ADDRESS_MODE = re.compile(
+    r"\bmanual(?:ly)?\b|back\s+to\s+(?:the\s+)?(?:address\s+)?(?:lookup|search|finder)"
+    r"|search\s+(?:for\s+)?(?:an?|your)\s+address|address\s+(?:lookup|search|finder)\s+instead",
+    re.IGNORECASE,
+)
+MODE_SWITCHES = 4  # two rounds of search -> manual -> search on one page
+ADDRESS_CYCLE = (
+    "the address form has gone between its search and its manual entry {count} times on this page and the page "
+    "kept rejecting the address. Don't switch again: {fix}"
+)
+
+
+def refuse_address_cycle(instruction: str, target: Any, observed: Observation | None, context: dict[str, Any]) -> None:
+    """On a retail order, the fifth switch between an address form's search and its manual entry on one page is
+    refused, with the field to fix: a run went lookup -> manual -> type -> Fetch -> 'Invalid shipping address' three
+    times, never touching the State box the page had set to another state."""
+    if observed is None or context.get("archetype") not in RETAIL_ARCHETYPES or not CLICK_VERB.search(instruction):
+        return
+    named = " ".join(QUOTED_LABEL.findall(instruction)) or str(getattr(target, "description", "") or "")
+    if not ADDRESS_MODE.search(named):
+        return
+    counts: dict[str, int] = context.setdefault("address_mode_switches", {})
+    key = stable_url(observed.url)
+    if counts.get(key, 0) >= MODE_SWITCHES:
+        conflicts = address_conflicts(observed.dom.get("controls") or [], context.get("persona") or {})
+        fix = "; ".join(f"set '{address_label(c)}' to {wanted} (it is '{value}')" for c, value, wanted in conflicts)
+        raise SelfExplainedRefusal(ADDRESS_CYCLE.format(
+            count=counts[key], fix=f"{fix}, then submit." if fix else
+            "fix the field the page marks (State, Postcode or Suburb) in the form as it is, then submit."))  # fmt: skip
+    counts[key] = counts.get(key, 0) + 1
+
+
 def refuse_typing_into_heading(instruction: str, target: Any, archetype: Any) -> None:
     """On a retail order, typing into a 'field' whose only name is a numbered section heading is refused: the section
     is clicked open."""
@@ -1697,6 +1734,7 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
     refuse_business_detail(instruction, target, archetype)
     refuse_leaving_checkout(instruction, target, observed, archetype, bag_has_item(context, dom))
     refuse_legal_link(instruction, target, observed, context)
+    refuse_address_cycle(instruction, target, observed, context)
     refuse_typing_into_heading(instruction, target, archetype)
     refuse_placeholder_value(instruction, target, observed)
 
@@ -3123,6 +3161,17 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     return result
 
 
+def mark_address_conflicts(observed: Observation, persona: dict[str, str]) -> None:
+    """Note on each listed field the page filled in against the delivery address ('State VIC' for an ACT address):
+    "(…, the delivery address's is ACT, not 'VIC': change it)". The model left such a box alone for 30 steps."""
+    for control, value, wanted in address_conflicts(observed.dom.get("controls") or [], persona):
+        selector = f"xpath={control.get('xpath')}"
+        for action in observed.actions:
+            if getattr(action, "selector", "") == selector and "change it" not in str(action.description):
+                text, note = str(action.description), conflict_note(value, wanted)
+                action.description = f"{text[:-1]}, {note})" if text.endswith(")") else f"{text} ({note})"
+
+
 async def _observe(
     stagehand: Any, page: Any, entry: EntryClassification, context: dict[str, Any], timeout: int
 ) -> Observation:
@@ -3151,6 +3200,7 @@ async def _observe(
         adds.see(elements.dom, elements.url, tracker.product_url)
         context["store_picker_for_stock"] = store_picker_for_stock(elements, context)
         context.setdefault("typed_fields", TypedFields()).see(elements)
+        mark_address_conflicts(elements, context.get("persona") or {})
     profile = entry.profile
     hint = profile.fallback(tracker.current, tracker.steps_in_current) if profile is not None else ""
     if hint and not context.get("stage_hint"):

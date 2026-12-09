@@ -32,7 +32,13 @@ from checkout_navigator.engine.cdp_guard import (
     safe_evaluate,
     with_frame_retry,
 )
-from checkout_navigator.engine.dom_elements import ADDED_BUTTON, added_to_cart, frame_holds_page, is_cart_way
+from checkout_navigator.engine.dom_elements import (
+    ADDED_BUTTON,
+    PROMPT_VALUE,
+    added_to_cart,
+    frame_holds_page,
+    is_cart_way,
+)
 from checkout_navigator.engine.vision import STEP_IMAGE_NOTE, image_part
 
 log = logging.getLogger(__name__)
@@ -509,7 +515,11 @@ DECISION_PROMPT = (
     "rejects it, say in your reason what the page says; never make up another value. %street_address%, %suburb% and "
     "%postcode% are only for a form with no address lookup, or after "
     "'Enter address manually'; a form that asks for the street number and street name in two fields takes "
-    "%street_number% and %street_name%. Choose list values (title, gender, country, state) by their value.\n\n"
+    "%street_number% and %street_name%. When the page offers both an address search field and 'Enter address "
+    "manually', use the search: type %address% into it and pick the matching suggestion (it fills the state and "
+    "postcode too); enter the address manually only after the search found nothing. A state or postcode the page "
+    "filled in itself is not the shopper's: change it when Form state says it contradicts the address. Choose list "
+    "values (title, gender, country, state) by their value.\n\n"
     "Current URL: {url}\nPage headings: {headings}\nOverlay visible: {overlay}\n"
     "Form state (from the page itself):\n{form_state}\n"
     "Observed elements (use their [index] as target_index):\n{panel}{elements}\n\n"
@@ -993,6 +1003,102 @@ def _gap_lines(gaps: FormGaps, address_pending: bool, page_errors: str = "") -> 
 
 NOTHING_FOUND = "- (nothing required, disabled or selected was found)"
 
+STATE_NAMES = {
+    "ACT": "Australian Capital Territory", "NSW": "New South Wales", "NT": "Northern Territory", "QLD": "Queensland",
+    "SA": "South Australia", "TAS": "Tasmania", "VIC": "Victoria", "WA": "Western Australia",
+}  # fmt: skip
+STATE_FIELD = re.compile(r"\b(?:state|territory|province|region)\b", re.IGNORECASE)
+POSTCODE_FIELD = re.compile(r"post\s*code|postal|\bzip\b", re.IGNORECASE)
+SUBURB_FIELD = re.compile(r"\b(?:suburb|city|town|locality)\b", re.IGNORECASE)
+COUNTRY_FIELD = re.compile(r"\bcountry\b", re.IGNORECASE)
+ADDRESS_REJECTED = re.compile(r"\binvalid\b|\bnot\s+(?:a\s+)?valid\b|does\s*n[o']t\s+match|\bincorrect\b", re.IGNORECASE)
+
+
+def _plain(text: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
+
+
+def address_label(control: dict[str, Any]) -> str:
+    """A field's label as read on the page, without a dropdown's options ('State ACT NSW VIC' -> 'State')."""
+    parts = [p.strip() for p in str(control.get("label") or "").split(" | ") if p.strip()]
+    label = next((p for p in parts if not re.fullmatch(r"[\w.\[\]-]+", p) or p[:1].isupper()), parts[0] if parts else "")
+    text = " ".join(str(control.get("text") or "").split())
+    if control.get("tag") == "select" and text and label.endswith(text) and label != text:
+        label = label[: -len(text)].strip()
+    return label
+
+
+def _field_value(control: dict[str, Any], label: str) -> str:
+    """A field's value. A styled combobox has none of its own and shows it as its text, after its label when it has no
+    separate one ('State VIC' -> 'VIC'). A dropdown still on its prompt ('Please select') has none."""
+    if control.get("tag") in ("input", "select", "textarea"):
+        value = str(control.get("value") or "").strip()
+        return "" if control.get("tag") == "select" and PROMPT_VALUE.search(value) else value
+    text = " ".join(str(control.get("text") or "").split())
+    if label and text.lower().startswith(label.lower()):
+        text = text[len(label):]
+    return re.sub(r"^\W*(?:state|territory|province|region)\b\W*", "", text, flags=re.IGNORECASE).strip(" :")
+
+
+def _same_state(value: str, state: str) -> bool:
+    plain, wanted = _plain(value), state.upper()
+    return plain in (wanted.lower(), _plain(STATE_NAMES.get(wanted, wanted)))
+
+
+def address_conflicts(controls: Sequence[Any], persona: dict[str, str]) -> list[tuple[dict[str, Any], str, str]]:
+    """The address fields the page filled in with something else than the delivery address (a State box preset to
+    'VIC' for an ACT address, a postcode carried over from an earlier visit): (control, its value, the address's own).
+    A state matches by its abbreviation or its full name; an empty field or one still on its prompt is not listed."""
+    conflicts = []
+    for control in controls:
+        if not isinstance(control, dict) or control.get("cross_sell") or control.get("disabled"):
+            continue
+        tag, role, kind = control.get("tag"), str(control.get("role") or ""), str(control.get("type") or "").lower()
+        if not (tag in ("select", "input") or role == "combobox") or kind in ("checkbox", "radio", "hidden"):
+            continue
+        label = address_label(control)
+        name = label or str(control.get("text") or "")
+        if not (value := _field_value(control, label)) or COUNTRY_FIELD.search(name):
+            continue
+        if wanted := _contradicts(name, value, tag == "select" or role == "combobox", persona):
+            conflicts.append((control, value, wanted))
+    return conflicts
+
+
+def _contradicts(name: str, value: str, is_list: bool, persona: dict[str, str]) -> str:
+    """The address's own state, postcode or suburb when the field named `name` holds another; else ''."""
+    if STATE_FIELD.search(name):
+        state = persona.get("state", "")
+        return state if state and is_list and not _same_state(value, state) else ""
+    if POSTCODE_FIELD.search(name):
+        postcode = persona.get("postcode", "")
+        return postcode if postcode and re.fullmatch(r"\d{4}", value) and value != postcode else ""
+    suburb = persona.get("suburb", "")
+    if not suburb or is_list or not SUBURB_FIELD.search(name):
+        return ""
+    same = _plain(value).startswith(_plain(suburb)) or _plain(suburb).startswith(_plain(value))
+    return "" if same else suburb
+
+
+def conflict_note(value: str, wanted: str) -> str:
+    """The element list's note on a field that contradicts the address: "the delivery address's is ACT: change it"."""
+    return f"the delivery address's is {wanted}, not '{value[:30]}': change it"
+
+
+def _conflict_line(dom: dict[str, Any], controls: Sequence[Any], persona: dict[str, str]) -> str:
+    """The form-state line on fields that contradict the address; after the page rejected it, that comes first."""
+    conflicts = address_conflicts(controls, persona)
+    if not conflicts:
+        return ""
+    parts = [f"'{address_label(c) or _control_name(c)}' is '{value[:30]}' but the address's is {wanted}: set it to {wanted}"
+             for c, value, wanted in conflicts[:3]]  # fmt: skip
+    said = [str(e) for e in dom.get("page_errors") or []] + [str(c.get("error") or "") for c in controls
+                                                              if isinstance(c, dict)]  # fmt: skip
+    if any(ADDRESS_REJECTED.search(text) for text in said):
+        return "- The page rejected the address. " + "; ".join(parts)
+    return "- Filled in by the page, not matching the delivery address: " + "; ".join(parts)
+
+
 
 def form_state(
     dom: dict[str, Any], persona: dict[str, str] | None = None, url: str = "", address_pending: bool = False
@@ -1026,6 +1132,8 @@ def form_state(
     in_dialog = [c for c in controls if c.get("in_dialog")]
     submits = [c for c in controls if _is_button(c) and not c.get("disabled") and SUBMIT_TEXT.search(_control_name(c))]
     lines = _gap_lines(gaps, address_pending, _page_error_lines(dom))
+    if conflicts := _conflict_line(dom, controls, persona):
+        lines.insert(0, conflicts)
     if suggestions:
         lines.append(f"- Open suggestions (pick one to set the field): {_names(suggestions, 3)}")
     if prompting:
