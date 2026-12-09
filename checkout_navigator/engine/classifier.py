@@ -886,11 +886,33 @@ class FormGaps:
     empty_required: list[dict[str, Any]]
     empty_fields: list[dict[str, Any]]
     disabled_buttons: list[dict[str, Any]]
+    stale: list[dict[str, Any]] = field(default_factory=list)  # marked invalid while holding the shopper's own value
 
 
-def form_gaps(controls: Sequence[dict[str, Any]]) -> FormGaps:
+# Shopper details whose exact value a page's 'invalid' mark cannot be about: the test email, phone and names. Address
+# parts are left out: a right postcode can be marked invalid against a wrong state.
+STALE_KEYS = frozenset({"email", "phone", "mobile", "first_name", "last_name", "full_name", "name"})
+
+
+def _squashed(text: str) -> str:
+    return re.sub(r"\s+", "", text).lower()
+
+
+def stale_error(control: dict[str, Any], persona: dict[str, str]) -> str:
+    """The shopper detail a field marked invalid already holds exactly ('email' for the test email), so the mark is
+    likely left over from an earlier attempt; '' when it holds something else."""
+    value = _squashed(str(control.get("value") or ""))
+    if not value or not str(control.get("error") or "").strip():
+        return ""
+    return next((key for key in STALE_KEYS if (wanted := persona.get(key)) and _squashed(wanted) == value), "")
+
+
+def form_gaps(controls: Sequence[dict[str, Any]], persona: dict[str, str] | None = None) -> FormGaps:
+    """`persona`: an error on a field that holds the shopper's own detail is set apart as stale, not as a gap."""
     controls = [c for c in controls if not c.get("newsletter")]  # a sign-up band's 'required' is only its own
     errors = [c for c in controls if str(c.get("error") or "").strip() and not c.get("disabled")]
+    stale = [c for c in errors if stale_error(c, persona or {})]
+    errors = [c for c in errors if c not in stale]
     empty_required = [
         c for c in controls
         if c.get("required") and not c.get("disabled")
@@ -909,7 +931,7 @@ def form_gaps(controls: Sequence[dict[str, Any]]) -> FormGaps:
         not NOT_FORM_BUTTON.search(f"{_control_name(c)} {c.get('label') or ''}") for c in disabled_buttons
     )
     empty_fields = [c for c in controls if form_blocked and _is_empty_text_field(c) and c not in empty_required]
-    return FormGaps(errors, empty_required, empty_fields, disabled_buttons)
+    return FormGaps(errors, empty_required, empty_fields, disabled_buttons, stale)
 
 
 def _error_lines(errors: Sequence[dict[str, Any]], limit: int = 4) -> str:
@@ -959,11 +981,13 @@ def unchosen_groups_in_order(controls: Sequence[Any], limit: int = 3) -> str:
     return "; ".join(parts[:limit])
 
 
-def form_blockers(dom: dict[str, Any], address_pending: bool = False) -> list[str]:
+def form_blockers(
+    dom: dict[str, Any], address_pending: bool = False, persona: dict[str, str] | None = None
+) -> list[str]:
     """What must be fixed before a submit button can work, most important first: field errors, what the page says
     (a message that belongs to no field), an unfinished address lookup, required fields still empty, and empty fields
     while a form button is disabled. [] if nothing is known to block the form."""
-    gaps = form_gaps([c for c in dom.get("controls") or [] if isinstance(c, dict)])
+    gaps = form_gaps([c for c in dom.get("controls") or [] if isinstance(c, dict)], persona)
     blockers = []
     if gaps.errors:
         blockers.append(f"field errors: {_error_lines(gaps.errors)}")
@@ -988,6 +1012,11 @@ def _gap_lines(gaps: FormGaps, address_pending: bool, page_errors: str = "") -> 
     lines = []
     if gaps.errors:
         lines.append(f"- Field errors (fix these before any submit button): {_error_lines(gaps.errors)}")
+    if gaps.stale:
+        names = ", ".join(dict.fromkeys(f"'{_field_name(c)}'" for c in gaps.stale[:3]))
+        lines.append(f"- {names} already hold{'s' if len(gaps.stale) == 1 else ''} the shopper's own detail; the "
+                     "'invalid' mark may be stale (left from an earlier attempt). Don't retype it: press the form's "
+                     "forward button and read what the page says")  # fmt: skip
     if page_errors:
         lines.append(
             f"- Page messages (why a button may do nothing; deal with them before pressing it again): {page_errors}"
@@ -1136,7 +1165,7 @@ def form_state(
     persona = persona or {}
     # A recommendation block's fields are another product's (Target's 'Often Bought Together' size dropdowns).
     controls = [c for c in dom.get("controls") or [] if isinstance(c, dict) and not c.get("cross_sell")]
-    gaps = form_gaps(controls)
+    gaps = form_gaps(controls, persona)
     empty_required, disabled_buttons = gaps.empty_required, gaps.disabled_buttons
     # The options of an open suggestion / autocomplete list (outside a dialog): something to pick, not a selection.
     # The highlighted one carries aria-selected, so it must not read as 'Already selected'.
@@ -1530,13 +1559,32 @@ STREET_NAME_FIELD = re.compile(r"\bstreet\s*name\b", re.IGNORECASE)
 STREET_NUMBER_WORD = re.compile(r"\b(?:number|no\b\.?)|#", re.IGNORECASE)
 
 
+# An address's optional second line: 'Address line 2', 'Apartment, suite, etc.', 'Building name'. 'Unit' alone counts
+# only without 'street' beside it ('Unit and street address' is the first line).
+SECOND_LINE = re.compile(
+    r"\b(?:address\s*)?line\s*2\b|\baddress\s*2\b|apartment|\bsuite\b|\bapt\b|building|\bunit\b|\bflat\b"
+    r"|\bfloor\b|\bc/o\b|care\s+of",
+    re.IGNORECASE,
+)
+UNIT_WORD = re.compile(r"\bunit\b", re.IGNORECASE)
+STREET_WORD = re.compile(r"\bstreet\b", re.IGNORECASE)
+SECOND_LINE_REFUSAL = (
+    "that field is the address's optional second line (apartment, unit, building): leave it empty; {typed} goes in "
+    "the first address line"
+)
+
+
 def street_part_refusal(instruction: str, target: Any, persona: dict[str, str]) -> str | None:
     """The refusal for typing the whole street line (or the whole address) into a field for its number or its name
     alone; None otherwise, and when the persona has no split street."""
     typed = (typed_text(instruction) or "").lower()
-    if typed not in ("%street_address%", "%address%") or "street_number" not in persona:
+    if typed not in ("%street_address%", "%address%"):
         return None
     field = typed_field(instruction, target)
+    if SECOND_LINE.search(field) and not (UNIT_WORD.search(field) and STREET_WORD.search(field)):
+        return SECOND_LINE_REFUSAL.format(typed=typed)
+    if "street_number" not in persona:
+        return None
     if STREET_NAME_FIELD.search(field) and STREET_NUMBER_WORD.search(field):
         return None  # one field for both: 'Street name and number'
     for part, pattern in (("street_number", STREET_NUMBER_FIELD), ("street_name", STREET_NAME_FIELD)):

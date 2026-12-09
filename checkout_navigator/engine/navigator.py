@@ -117,6 +117,7 @@ from checkout_navigator.engine.classifier import (
     popup_kind,
     removal_refusal,
     repeat_add_refusal,
+    stale_error,
     street_part_refusal,
     target_matches_instruction,
     typed_field,
@@ -1532,6 +1533,16 @@ JS_BLUR = r"""(xpath => {
     return true;
 })"""
 BLUR_SETTLE_S = 0.3
+# Focus a field and leave it again, with the change event a typed value sends: a form that checks fields on blur or
+# change checks it once more (an 'invalid' mark left from an earlier attempt on a value that is now right).
+JS_REVALIDATE = r"""(xpath => {
+    const el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    if (!el || typeof el.focus !== 'function') return false;
+    el.focus();
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.blur();
+    return true;
+})"""
 JS_FOCUS_AND_SELECT = r"""(xpath => {
     let el = null;
     try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
@@ -1796,7 +1807,7 @@ async def do_step(
 
 def disabled_message(name: str, observed: Observation | None, context: dict[str, Any]) -> str:
     """Why a disabled button cannot be pressed yet: what the form still needs, as far as the scan can tell."""
-    blockers = form_blockers(observed.dom if observed else {}, bool(context.get("address_pending")))
+    blockers = form_blockers(observed.dom if observed else {}, bool(context.get("address_pending")), context.get("persona"))
     if blockers:
         return f"'{name}' is disabled until the form is finished: {'; '.join(blockers)}. Fix those first"
     return (
@@ -2059,7 +2070,7 @@ def repeat_message(
 ) -> str:
     """The refusal for a click pressed `limit` times on this page with no effect, naming what blocks the form.
     `unchosen`: the presses were on an option the page would not select (a size, a colour)."""
-    blockers = form_blockers(observed.dom, bool(context.get("address_pending")))
+    blockers = form_blockers(observed.dom, bool(context.get("address_pending")), context.get("persona"))
     line = f"it was pressed {limit} times on this page with no effect; don't press it again"
     if said := next((str(e).strip() for e in observed.dom.get("page_errors") or [] if str(e).strip()), ""):
         line = f"{line}. The page says '{' '.join(said.split())[:160]}'"
@@ -2386,7 +2397,7 @@ class Stagnation:
             if observed is not None and is_cart_panel(observed):
                 return f"{line} A cart panel is open{shown}: click its Checkout / View cart button."
             return f"{line} A popup is open{shown}: close it with its own close button first."
-        blockers = form_blockers(dom, bool((context or {}).get("address_pending")))
+        blockers = form_blockers(dom, bool((context or {}).get("address_pending")), (context or {}).get("persona"))
         if observed is not None and not on_checkout_page(dom, observed.url):
             # Empty fields on a page that is no checkout are a sign-up or search form: never the way on.
             blockers = [b for b in blockers if not b.startswith(("required but empty", "empty fields"))]
@@ -3175,6 +3186,29 @@ async def reach_checkout(stagehand: Any, page: Any, start_url: str, context: dic
     return result
 
 
+async def _revalidate_stale(page: Any, dom: dict[str, Any], context: dict[str, Any]) -> bool:
+    """Once per field: a field marked invalid that already holds the shopper's own detail (the test email) is focused
+    and left again, so the page checks it once more. A run retyped such an email three times, then left the step,
+    with 'Continue to Payment' first in the list. True if any field was."""
+    done: set[str] = context.setdefault("revalidated", set())
+    persona = context.get("persona") or {}
+    xpaths = [str(c.get("xpath")) for c in dom.get("controls") or []
+              if isinstance(c, dict) and c.get("xpath") and stale_error(c, persona)]  # fmt: skip
+    if not xpaths:
+        return False
+    touched, url = False, stable_url(await _url(page))
+    for xpath in xpaths:
+        if f"{url}|{xpath}" in done:
+            continue
+        done.add(f"{url}|{xpath}")
+        if await safe_evaluate(page, f"{JS_REVALIDATE}({json.dumps(xpath)})", default=False):
+            log.info("  A field marked invalid holds the shopper's own detail; focused and left it to re-check")
+            touched = True
+    if touched:
+        await asyncio.sleep(BLUR_SETTLE_S)
+    return touched
+
+
 def _note(action: Any, note: str) -> None:
     text = str(action.description)
     if note not in text:
@@ -3206,6 +3240,8 @@ async def _observe(
     await wait_for_loading(page)  # a checkout section still behind its spinner has no options yet
     # A store's product page gets its own observe() instruction, so one cheap DOM scan (no model call) first.
     page_scan = await scan_dom(page) if entry.archetype == SiteArchetype.CATALOG_RETAIL else None
+    if page_scan is not None and await _revalidate_stale(page, page_scan, context):
+        page_scan = await scan_dom(page)
     instruction = observe_instruction(entry.archetype, page_scan)
     frame_pages: set[str] = context.setdefault("frame_pages", set())
     elements = await cdp_observe(
