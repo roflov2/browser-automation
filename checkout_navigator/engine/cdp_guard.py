@@ -672,6 +672,34 @@ JS_IN_QUEUE = r"""() => {
 }"""
 
 
+# A loading indicator in the page's main content (not the header or footer, not a carousel): aria-busy, a progress
+# bar, or a spinner / loader / skeleton at least 24 px, shown. A checkout's delivery options sat behind one while the
+# scan listed only footer links, and the model clicked 'Privacy Policy' because it could not wait.
+JS_LOADING = r"""() => Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"], '
+        + '[class*="spinner" i], [class*="loader" i], [class*="loading" i], [class*="skeleton" i], '
+        + '[id*="spinner" i], [id*="loader" i], [id*="loading" i]')).some(el => {
+    if (el.closest('header, footer, nav, [role="banner"], [role="contentinfo"]')) return false;
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') < 0.05) return false;
+    if (r.width < 24 || r.height < 24 || r.bottom < 0 || r.top > innerHeight) return false;
+    return el.getAttribute('aria-busy') === 'true' || el.getAttribute('role') === 'progressbar' || r.width < 0.9 * innerWidth;
+})"""
+LOADING_WAIT_MS = 8000
+
+
+async def wait_for_loading(page: Any, timeout_ms: int = LOADING_WAIT_MS) -> float:
+    """Up to `timeout_ms` for a loading indicator in the main content to go before the scan. The seconds waited (0
+    when there was none)."""
+    if page is None or not await safe_evaluate(page, f"({JS_LOADING})()", default=False):
+        return 0.0
+    started = time.monotonic()
+    await wait_until(page, f"() => !({JS_LOADING})()", timeout_ms)
+    waited = time.monotonic() - started
+    log.info("  waited %.0fs for a loading indicator", waited)
+    await settle(page, 800)
+    return waited
+
+
 async def wait_until(page: Any, condition: str, timeout_ms: int) -> bool:
     try:
         await page.wait_for_function(condition, timeout=timeout_ms, polling=POLL_MS)
@@ -1327,6 +1355,17 @@ JS_SCAN = (
     + r"""
     const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
         return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && ownOpacity(el, s) > 0.05; };
+    // A click-and-collect store finder's box ('postcode_search', 'Find a store'), by its own id / name / class or
+    // a collection block around it: a home-delivery order never needs it.
+    const FINDER = /postcode[_-]?search|store[_-]?(?:search|finder|locator|select)|find[_-]?a[_-]?store|pick[_-]?up[_-]?(?:search|location)/i;
+    const COLLECT_BLOCK = /click[_-]?(?:and|&)?[_-]?collect|collect[_-]?in[_-]?store|store[_-]?pick[_-]?up/i;
+    const storeFinder = el => {
+        if (FINDER.test([el.id, el.getAttribute('name'), el.className].join(' '))) return true;
+        for (let n = el.parentElement, i = 0; n && n !== el.ownerDocument.body && i < 6; n = n.parentElement, i++) {
+            if (COLLECT_BLOCK.test(`${n.id} ${typeof n.className === 'string' ? n.className : ''}`)) return true;
+        }
+        return false;
+    };
     const labelOf = (el, doc) => {
         const parts = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('name'),
                        el.getAttribute('autocomplete'), el.getAttribute('title')];
@@ -1395,7 +1434,9 @@ JS_SCAN = (
         const native = !(el.form && el.form.noValidate);
         try { invalid = invalid || (native && el.matches(':user-invalid')); } catch (e) {}
         const own = clean(labelOf(el, doc)).toLowerCase();
-        const ok = t => t && t.toLowerCase() !== own && !own.startsWith(t.toLowerCase());
+        // Promo copy beside a field ('Get 20% off! With code: NEW') is not its error.
+        const PROMO = /\b(?:get|save)\s+\d+\s*%|\bcode\s*:/i;
+        const ok = t => t && t.toLowerCase() !== own && !own.startsWith(t.toLowerCase()) && !PROMO.test(t);
         const byIds = attr => (el.getAttribute(attr) || '').split(/\s+/).filter(Boolean).map(id => doc.getElementById(id));
         for (const n of byIds('aria-errormessage')) { const t = errorText(n); if (ok(t)) return t.slice(0, 80); }
         for (const n of byIds('aria-describedby')) {
@@ -1425,6 +1466,28 @@ JS_SCAN = (
     // around it ('Pay Now' on PayPalBrainTree-logo.svg in .payment-option--paypalbraintree reads
     // 'Pay Now (PayPalBrainTree, paypalbraintree)'). '' for no image.
     const LOGO_NOISE = /^(?:logo|logos|icon|image|img|payment|checkout|default|svg|png|jpg|webp|aunz|\d+)$/i;
+    // An icon-only button (an SVG or icon-font magnifier beside a postcode box): named by the icon's <title>, a class
+    // word ('search', 'submit', 'go'), or the text field it sits beside ('Search icon next to <field>'). '' if none.
+    const ICON_WORD = /\b(search|submit|go|find|locate)\b|(?:^|[-_])(search|submit|find)(?:$|[-_])/i;
+    const iconName = (el, doc) => {
+        const title = el.querySelector('svg title');
+        if (title && clean(title.textContent)) return clean(title.textContent);
+        let word = '';
+        for (const n of [el, ...el.querySelectorAll('*')].slice(0, 8)) {
+            const cls = typeof n.className === 'string' ? n.className : (n.getAttribute('class') || '');
+            const m = cls.match(ICON_WORD);
+            if (m) { word = (m[1] || m[2]).toLowerCase(); break; }
+        }
+        let field = null;
+        const form = el.closest('form');
+        const TEXT = 'input[type="text"], input[type="search"], input:not([type])';
+        if (form) field = form.querySelector(TEXT);
+        for (let n = el.parentElement, i = 0; !field && n && i < 3; n = n.parentElement, i++) field = n.querySelector(TEXT);
+        const name = word ? word[0].toUpperCase() + word.slice(1) : (field ? 'Search' : '');
+        if (!name) return '';
+        const near = field ? clean(field.getAttribute('aria-label') || field.getAttribute('placeholder') || labelOf(field, doc).split(' | ')[0]) : '';
+        return near ? `${name} icon next to ${near.slice(0, 50)}` : `${name} icon`;
+    };
     const logoName = img => {
         if (!img) return '';
         const alt = clean(img.getAttribute('alt') || '');
@@ -1593,9 +1656,24 @@ JS_SCAN = (
     const isRequired = f => !!(f.required || f.getAttribute('aria-required') === 'true');
     // A band's own button sends the sign-up ('Go', 'Subscribe'); a checkout step's button moves the order on.
     const STEP_BUTTON = /^\s*(?:continue|next|proceed|check\s*out|checkout|save|confirm|deliver|ship|use\s+this)/i;
+    // An identify-yourself checkout step ('Enter your email address so we can find your account (if you have one) or
+    // help you sign up'): its 'sign up' is not a newsletter's.
+    const ACCOUNT_LOOKUP = /find\s+your\s+.{0,20}account|sign\s+in\s+or\s+(?:create|sign\s*up)|continue\s+as\s+(?:a\s+)?guest|guest\s+check\s*out/i;
+    // A checkout page by its address and its heading or step list ('Guest Checkout', '1. Order Details - 2. Payment'):
+    // nothing on it is a sign-up band.
+    let checkoutPage = null;
+    const onCheckoutPage = () => {
+        if (checkoutPage === null) {
+            const heads = Array.from(document.querySelectorAll('h1, h2, [role="heading"], ol, [class*="progress" i], [class*="step" i]'))
+                .slice(0, 40).map(h => clean(h.innerText || '').slice(0, 200)).join(' | ');
+            checkoutPage = /check-?out/i.test(location.pathname) && /check\s*-?\s*out|\bpayment\b|order\s+details/i.test(heads);
+        }
+        return checkoutPage;
+    };
     const signupBlocks = new Map();
     const signupBlock = el => {
         if (!el.closest('form, section, div, footer, aside') || el.closest('[role="dialog"], [aria-modal="true"]')) return null;
+        if (onCheckoutPage()) return null;
         for (let n = el.parentElement, i = 0; n && n !== document.body && i < 5; n = n.parentElement, i++) {
             if (signupBlocks.has(n)) return signupBlocks.get(n);
             const fields = n.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), select, textarea');
@@ -1608,11 +1686,13 @@ JS_SCAN = (
             if (CHECKOUT_WORDS.test(text)) return null;
             if (emails.length && text.length <= 400 && SIGNUP_WORDS.test(text)) {
                 if (emails.some(f => ORDER_WORDS.test(labelOf(f, document))) || ORDER_WORDS.test(text)) return null;
-                // A required email is the form's own, unless it is a band's one field beside the band's own button
-                // (a loyalty band's '<input required>' and 'Go').
+                if (ACCOUNT_LOOKUP.test(text)) return null;
+                // A block whose own button moves a step on ('Next', 'Continue') is a checkout step, required email or
+                // not; a required email is also the form's own unless it is a band's one field beside the band's own
+                // button (a loyalty band's '<input required>' and 'Go').
                 const buttons = Array.from(n.querySelectorAll('button, input[type="submit"], [role="button"]'));
-                const band = fields.length === 1 && buttons.length > 0
-                    && !buttons.some(b => STEP_BUTTON.test(b.innerText || b.value || ''));
+                if (buttons.some(b => STEP_BUTTON.test(b.innerText || b.value || ''))) return null;
+                const band = fields.length === 1 && buttons.length > 0;
                 if (emails.some(isRequired) && !band) return null;
                 signupBlocks.set(n, n); return n;
             }
@@ -1762,6 +1842,8 @@ JS_SCAN = (
             }
             if (tag === 'select') {
                 const opts = dropdownOptions(el), bad = opts.filter(o => o.reason);
+                // Its real options (not the 'Please select' placeholder), so the model can name one.
+                if (opts.length) control.options = opts.slice(0, 12).map(o => o.reason ? `${o.text} (${o.reason})` : o.text);
                 if (bad.length) {
                     control.unavailable_options = bad.slice(0, 10).map(o => `${o.text} (${o.reason})`);
                     control.all_options_unavailable = bad.length === opts.length;
@@ -1772,10 +1854,13 @@ JS_SCAN = (
                 || (tag === 'a' && !control.href)) && signupBlock(el)) control.newsletter = true;
             if (isChoice(el)) { control.choice = true; control.group = groupOf(el, doc); control.option = optionOf(el, doc); }
             if (isLookup(el)) control.lookup = true;
+            if ((tag === 'input' || tag === 'textarea') && storeFinder(el)) control.store_finder = true;
             const error = fieldError(el, doc);
             if (error) control.error = error;
             if (!control.text && !control.label && (tag === 'a' || tag === 'button' || control.role === 'button'))
                 control.text = logoName(el.querySelector('img')).slice(0, 100);
+            if (!control.text && !control.label && (tag === 'button' || control.role === 'button'))
+                control.text = iconName(el, doc).slice(0, 100);
             if (!control.text && !control.label && !control.option) continue;
             if (control.a11y_hidden) out.a11y_hidden_count++;
             out.controls.push(control);
@@ -1915,6 +2000,11 @@ JS_SCAN = (
     const RETRY = /[^.!?]{0,60}\b(?:refresh\s+(?:the\s+page\s+)?to\s+try\s+again|please\s+(?:refresh|retry|try\s+again)|went\s+wrong,?\s+please\s+(?:retry|try\s+again))\b[^.!?]{0,20}[.!?]?/i;
     const retry = bodyText.match(RETRY);
     if (retry) out.retry_message = retry[0].trim().slice(0, 120);
+    // A line saying the bag cannot be delivered, wherever it sits ('All products in your bag are unavailable for Ship
+    // To Address' in red under a saved address card; a delivery tile's '1/1 items unavailable').
+    const UNDELIVERABLE = /[^.!?\n]{0,60}(?:unavailable\s+for\s+(?:ship(?:ping)?|deliver(?:y)?)\b|not\s+available\s+for\s+(?:home\s+)?delivery|(?:cannot|can'?t)\s+be\s+(?:shipped|delivered)|\b\d+\s*\/\s*\d+\s+items?\s+unavailable\b)[^.!?\n]{0,40}/i;
+    const undeliverable = bodyText.match(UNDELIVERABLE);
+    if (undeliverable) out.undeliverable = undeliverable[0].trim().slice(0, 140);
     const minimum = bodyText.match(DELIVERY_MIN) || bodyText.match(SPEND_MIN);
     if (minimum) out.delivery_minimum = minimum[0];
     const subtotal = bodyText.match(/\bsub-?\s?total\b[^$\d]{0,40}\$\s?([\d,]+(?:\.\d{2})?)/i);
@@ -1935,6 +2025,17 @@ JS_SCAN = (
     if (popups.length) {
         out.overlay = true; out.overlay_text = popups[0].text; out.popup_controls = popups[0].controls.slice(0, 12);
         out.overlay_long = popups[0].long;
+    }
+    // A checkout progress indicator ('1 Bag ● 2 Deliver/Collect ○ 3 Address ○ 4 Payment'): a short step list that
+    // names Payment and at least two other checkout steps. A checkout step whose address says nothing of checkout
+    // (a '/default.aspx?action=delivery' page) is still a checkout step.
+    const STEP_WORDS = [/\b(?:bag|cart|basket|trolley)\b/i, /\b(?:deliver(?:y)?|shipping|collect(?:ion)?)\b/i,
+        /\b(?:address|details|customer|contact|information)\b/i, /\b(?:review|confirm(?:ation)?)\b/i];
+    for (const el of document.querySelectorAll('ol, ul, nav, [class*="progress" i], [class*="stepper" i], [class*="steps" i], [aria-label*="progress" i], [aria-label*="step" i]')) {
+        if (!vis(el) || el.closest('footer, [class*="footer" i]')) continue;
+        const t = clean(el.innerText || '');
+        if (t.length < 12 || t.length > 160 || !/\bpayment\b/i.test(t)) continue;
+        if (STEP_WORDS.filter(w => w.test(t)).length >= 2) { out.checkout_progress = t.slice(0, 120); break; }
     }
     const headings = Array.from(document.querySelectorAll('h1, h2, [role="heading"]')).filter(vis);
     out.headings = headings.map(h => clean(h.innerText).slice(0, 80)).filter(Boolean).slice(0, 8);
@@ -2017,6 +2118,11 @@ class Observation:
         return "\n".join(lines) or "(no elements observed)"
 
 
+UNDER_SUGGESTIONS = "under an open suggestion list"  # JS_CLICKABLE's reason for a control an address list lies over
+SUGGESTIONS_COVER = (
+    "a suggestion list covers this button ({first}); pick the suggestion that matches the address, or press Escape "
+    "to close the list first"
+)
 OFF_SCREEN = "off-screen"  # JS_CLICKABLE's reasons for an element past the viewport's or a clipping box's edge
 OFF_SCREEN_IN_CAROUSEL = "off-screen in a carousel"
 
@@ -2028,6 +2134,8 @@ def is_off_screen(reason: str) -> bool:
 
 def not_clickable_hint(reason: str) -> str:
     """The NOT CLICKABLE flag's text for a JS_CLICKABLE reason."""
+    if reason.startswith(UNDER_SUGGESTIONS):
+        return f"{reason}: pick a suggestion or press Escape first; do not choose"
     if reason.startswith("covered by"):
         return f"{reason}; do not choose"  # not 'close that first': a cart drawer is used, not closed
     if reason == OFF_SCREEN_IN_CAROUSEL:
@@ -2182,6 +2290,7 @@ async def cdp_observe(
         dom.get("overlay"),
     )  # fmt: skip
     actions, unavailable, blocked, twins = await _checked_list(page, actions, limit, from_scan)
+    actions, unavailable, blocked, twins = await with_cover_closes(page, actions, unavailable, blocked, twins, dom)
     limit = max(len(actions), DESCRIBE_LIMIT) if from_scan else limit
     if blocked:
         log.debug("  not clickable: %s", "; ".join(
@@ -2283,6 +2392,80 @@ async def action_blocked(page: Any, action: Any) -> str:
 
 
 COVER_CLOSE = re.compile(r"\(its close: '(.+?)'\)$")
+COVER_TEXT = re.compile(r"^covered by '(.*?)'(?: \(its close: '.+?'\))?$")
+# The close control a NOT CLICKABLE note names: a close control by that name inside a fixed or sticky box (or drawn
+# over one). Its xpath, or ''.
+JS_FIND_COVER_CLOSE = (
+    "((name) => {"
+    + JS_CLOSE_CONTROL
+    + r"""
+    const label = c => {
+        const own = (c.innerText || '').replace(/\s+/g, ' ').trim();
+        const aria = (c.getAttribute('aria-label') || c.getAttribute('title') || '').trim();
+        return ((/[a-z0-9]/i.test(own) ? own : '') || aria || own || 'x').slice(0, 30);
+    };
+    const fixedBox = el => { for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+        const p = getComputedStyle(n).position; if (p === 'fixed' || p === 'sticky') return n; } return null; };
+    const xpathOf = el => {
+        const parts = [];
+        for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+            let i = 1;
+            for (let sib = n.previousElementSibling; sib; sib = sib.previousElementSibling) if (sib.tagName === n.tagName) i++;
+            parts.unshift(`${n.tagName.toLowerCase()}[${i}]`);
+        }
+        return '/' + parts.join('/');
+    };
+    for (const c of document.querySelectorAll('button, [role="button"], a, [aria-label], ' + CLOSE_ICON)) {
+        const b = c.getBoundingClientRect();
+        if (b.width < 1 || b.height < 1 || !isCloseControl(c) || label(c) !== name || !fixedBox(c)) continue;
+        // The outermost fixed box around it: the pop-up whose own controls are not 'covered' by it.
+        let box = fixedBox(c);
+        for (let n = box.parentElement; n && n.nodeType === 1; n = n.parentElement)
+            if (['fixed', 'sticky'].includes(getComputedStyle(n).position)) box = n;
+        return { xpath: xpathOf(c), box: xpathOf(box) };
+    }
+    return null;
+})"""
+)
+
+
+async def with_cover_closes(
+    page: Any, actions: list[Any], unavailable: dict[int, str], blocked: dict[int, str], twins: dict[int, str],
+    dom: dict[str, Any] | None = None,
+) -> tuple[list[Any], dict[int, str], dict[int, str], dict[int, str]]:
+    """When a NOT CLICKABLE note names a cover's close ('covered by ... (its close: 'x')'), that close control is
+    listed first, as its own entry, unless an entry already names it: the note told the model to click an 'x' that was
+    never listed, and the model's 15 requests for it were refused as 'not on this page'."""
+    covers: dict[str, str] = {}
+    for reason in blocked.values():
+        if (close := COVER_CLOSE.search(reason)) is not None and (over := COVER_TEXT.match(reason)) is not None:
+            covers.setdefault(close.group(1), over.group(1))
+    added: list[Any] = []
+    listed = [str(getattr(a, "description", "") or "") for a in actions]
+    selectors = {str(getattr(a, "selector", "") or "") for a in actions}
+    for name, cover in covers.items():
+        found = await safe_evaluate(page, f"{JS_FIND_COVER_CLOSE}({json.dumps(name)})", default=None)
+        if not isinstance(found, dict) or not found.get("xpath"):
+            continue
+        xpath = str(found["xpath"])
+        if dom is not None:  # for the model-free dismissal (navigator._dismiss_cover)
+            dom.setdefault("cover_closes", []).append({"name": name, "cover": cover, "xpath": xpath,
+                                                       "box": str(found.get("box") or "")})  # fmt: skip
+        if f"xpath={xpath}" in selectors or any(d.startswith(f"'{name}'") for d in listed):
+            continue
+        from stagehand import Action  # noqa: PLC0415 - the same type the element lists are built from
+
+        added.append(Action(selector=f"xpath={xpath}", description=f"'{name}' button (closes the pop-up '{cover[:40]}')",
+                            method="click", arguments=[]))  # fmt: skip
+    if not added:
+        return actions, unavailable, blocked, twins
+    shift = len(added)
+
+    def moved(found: dict[int, str]) -> dict[int, str]:
+        return {i + shift: v for i, v in found.items()}
+
+    log.info("  Listed the cover's close control first: %s", ", ".join(repr(a.description) for a in added))
+    return [*added, *actions], moved(unavailable), moved(blocked), moved(twins)
 
 
 async def _refuse_if_blocked(page: Any, action: Any) -> None:
@@ -2290,6 +2473,9 @@ async def _refuse_if_blocked(page: Any, action: Any) -> None:
     click would land on the popup or on nothing. Hidden targets are left to Stagehand (it may still reach them)."""
     reason = await action_blocked(page, action)
     name = _short_description(action)
+    if reason.startswith(UNDER_SUGGESTIONS):
+        log.info("  Not acting: %r is %s", name, reason)
+        raise TargetNotClickable(SUGGESTIONS_COVER.format(first=reason[len(UNDER_SUGGESTIONS):].strip(" ()")))
     if reason.startswith("covered by"):
         log.info("  Not acting: %r is %s", name, reason)
         if (close := COVER_CLOSE.search(reason)) is not None:
@@ -2551,6 +2737,8 @@ JS_ELEMENTS_UNAVAILABLE = (
 #   covered by '<text>'  after scrolling it to the vertical centre, the point at its centre belongs to a fixed or
 #               sticky element that does not contain it (a popup), and that is not part of the element's own fixed
 #               box (a drawer's sticky header over its own close button). The scroll positions are restored.
+#   under an open suggestion list ('<first option>')  the point at its centre belongs to a field's suggestion list
+#               (a listbox, an autocomplete dropdown) laid over the form: a click there would pick a suggestion.
 # aria-hidden alone does not count: a closed modal can leave it on a page whose controls still work.
 JS_CLICKABLE = (
     JS_CAROUSEL
@@ -2591,6 +2779,8 @@ JS_CLICKABLE = (
         }
         return false;
     };
+    const SUGGESTION_LIST = '[role="listbox"], [role="option"], .pac-container, [class*="suggestion" i], [class*="autocomplete" i]';
+    const UNDER_SUGGESTIONS = 'under an open suggestion list';  // UNDER_SUGGESTIONS
     const clickableReason = el => {
         if (!el || el.nodeType !== 1 || !el.isConnected) return '';
         const doc = el.ownerDocument, view = doc.defaultView;
@@ -2664,6 +2854,13 @@ JS_CLICKABLE = (
                     reason = `covered by '${text || (framed ? 'a popup in a frame; close it first' : 'a fixed element')}'`;
                     const close = closeOf(cover, doc);
                     if (close) reason += ` (its close: '${close}')`;
+                }
+                // An address field's suggestion list, laid over the form below it (not fixed, so not a cover above):
+                // a click there picks a suggestion, not this control.
+                const list = reason ? null : hit.closest(SUGGESTION_LIST);
+                if (list && !list.contains(el)) {
+                    const first = clean((list.querySelector('[role="option"], li') || list).innerText).slice(0, 40);
+                    reason = `${UNDER_SUGGESTIONS} ('${first}')`;
                 }
             }
         } finally {

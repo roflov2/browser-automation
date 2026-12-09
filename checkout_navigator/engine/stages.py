@@ -29,6 +29,13 @@ FORM_FIELD = re.compile(
     re.IGNORECASE,
 )
 MIN_FORM_FIELDS = 2
+# A link to a product page, by its address ('/p/…', '/product/…', '…-12345.html').
+PRODUCT_HREF = re.compile(r"/(?:p|product|products|item|items|dp|pd)/|[-_/]\d{5,}(?:\.html?)?$|/[\w-]+-p\d+", re.IGNORECASE)
+PRICE = re.compile(r"\$\s?\d")
+LISTING_LINKS = 8  # product links that make a page a listing
+# The fields only a delivery checkout asks for: a sign-up form (email and name) has none of them.
+DELIVERY_FIELD = re.compile(r"address|street|suburb|post\s*code|postal|\bzip\b|\bcity\b|\bstate\b|phone|mobile",
+                            re.IGNORECASE)  # fmt: skip
 # The stages of the checkout itself: a page the run can be sent back to after a detour (`is_aside`).
 CHECKOUT_STAGES = frozenset({"cart", "form", "address"})
 # Pages beside the funnel that a click can open by mistake (Bunnings' "Terms and Conditions of Sale", reached through
@@ -56,15 +63,42 @@ def _form_fields(dom: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         if str(control.get("type") or "").lower() in TEXT_FIELD_SKIP_TYPES:
             continue
+        # A closed header sign-in drop-down (disabled Email and Password), a store picker in the navigation, a
+        # newsletter band, a hidden leftover: none is the page's own form.
+        if control.get("disabled") or control.get("region") in ("nav", "footer") or control.get("newsletter"):
+            continue
+        if control.get("a11y_hidden") and not control.get("in_view"):
+            continue
         name = f"{control.get('label') or ''} {control.get('text') or ''}"
         if FORM_FIELD.search(name) and not NOT_FORM_FIELD.search(name):
             fields.append(control)
     return fields
 
 
+def product_links(dom: dict[str, Any]) -> int:
+    """How many listed links look like products: a product address, or a price in the link's words."""
+    count = 0
+    for control in dom.get("controls") or []:
+        if not isinstance(control, dict) or control.get("tag") != "a" or control.get("region"):
+            continue
+        href = str(control.get("href") or "")
+        words = f"{control.get('text') or ''} {control.get('label') or ''} {control.get('card') or ''}"
+        if PRODUCT_HREF.search(urlsplit(href).path) or PRICE.search(words):
+            count += 1
+    return count
+
+
+def is_listing(dom: dict[str, Any]) -> bool:
+    """A page of products (`LISTING_LINKS` or more product links) whose fields ask for no delivery detail: a category
+    or collection page, perhaps with a sign-up form (email, first and last name) on it. Not a checkout."""
+    if product_links(dom) < LISTING_LINKS:
+        return False
+    return not any(DELIVERY_FIELD.search(f"{c.get('label') or ''} {c.get('text') or ''}") for c in _form_fields(dom))
+
+
 def has_checkout_form(dom: dict[str, Any]) -> bool:
-    """Two or more contact / name / delivery fields are on screen."""
-    return len(_form_fields(dom)) >= MIN_FORM_FIELDS
+    """Two or more contact / name / delivery fields are on screen, on a page that is not a product listing."""
+    return len(_form_fields(dom)) >= MIN_FORM_FIELDS and not is_listing(dom)
 
 
 def page_stage(dom: dict[str, Any], url: str = "") -> str:
