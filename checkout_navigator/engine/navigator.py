@@ -91,6 +91,7 @@ from checkout_navigator.engine.classifier import (
     STATE_NAMES,
     SUGGESTION_MATCH,
     TYPE_VERB,
+    AgeRestricted,
     CheckoutSignals,
     NextAction,
     TypedFields,
@@ -1906,6 +1907,7 @@ def refuse_step(instruction: str, target: Any, observed: Observation | None, con
     if unknown := unknown_placeholders(instruction, persona):
         # Stagehand replaces only the variables it is given: any other %name% would reach the page as literal text.
         raise UnknownPlaceholder(unknown_placeholder_message(unknown, persona))
+    context.setdefault("age_restricted", AgeRestricted()).refuse(instruction, target, observed, archetype)
     refuse_bad_typing(instruction, target, observed, bool(context.get("address_manual")))
     refuse_personalisation(instruction, target, observed, archetype)
     refuse_made_up_detail(instruction, target, persona)
@@ -3710,6 +3712,7 @@ async def _observe(
         retry_as_page_error(elements.dom, elements.url)
         undeliverable: Undeliverable = context.setdefault("undeliverable", Undeliverable())
         undeliverable.see(elements.dom, elements.url, tracker.product_url)
+        context.setdefault("age_restricted", AgeRestricted()).see(elements.dom, elements.url)
         adds: CartAdds = context.setdefault("cart_adds", CartAdds())
         adds.see(elements.dom, elements.url, tracker.product_url)
         context["store_picker_for_stock"] = store_picker_for_stock(elements, context)
