@@ -459,8 +459,31 @@ def challenge_as_block(decision: NextAction) -> NextAction:
     return replace(decision, instruction=None, target=None, blocked_reason=reason)
 
 
+# The site's online shop is shut ('<Store> online is temporarily unavailable', 'We're currently undergoing
+# maintenance'): the site's own reason to stop, not a challenge to wait out.
+SHOP_CLOSED = re.compile(
+    r"\b(?:online|website|web\s*site|site|store|shop(?:ping)?|checkout|online\s+ordering)\b.{0,30}?"
+    r"\b(?:unavailable|offline|down|closed|under\s+maintenance|undergoing\s+maintenance)\b"
+    r"|\bwe(?:'|\u2019|\s+a)re\s+(?:currently\s+)?(?:down|offline|unavailable|undergoing\s+maintenance)\b",
+    re.IGNORECASE,
+)
+# What a closed-shop sentence must not be about: one product, a size, stock, a store's pickup or a delivery slot.
+NOT_SHOP_CLOSED = re.compile(
+    r"\b(?:item|product|size|colou?r|stock|pick\s*-?\s*up|collect(?:ion)?|delivery|postcode|payment|this\s+option)\b",
+    re.IGNORECASE,
+)
+
+
+def shop_closed(text: str) -> str:
+    """The sentence of `text` that says the online shop is closed, '' if none does."""
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text or ""):
+        if SHOP_CLOSED.search(sentence) and not NOT_SHOP_CLOSED.search(sentence):
+            return " ".join(sentence.split())[:160]
+    return ""
+
+
 def is_real_block(reason: str | None) -> bool:
-    return bool(reason and BLOCK_PATTERN.search(reason))
+    return bool(reason and (BLOCK_PATTERN.search(reason) or shop_closed(reason)))
 
 
 DECISION_PROMPT = (

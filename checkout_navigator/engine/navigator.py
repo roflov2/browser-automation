@@ -117,6 +117,7 @@ from checkout_navigator.engine.classifier import (
     popup_kind,
     removal_refusal,
     repeat_add_refusal,
+    shop_closed,
     stale_error,
     street_part_refusal,
     target_matches_instruction,
@@ -127,6 +128,7 @@ from checkout_navigator.engine.classifier import (
 )
 from checkout_navigator.engine.dom_elements import (
     ADDED_BUTTON,
+    CART_NAME,
     CART_PATH,
     added_to_cart,
     checkout_fallback_href,
@@ -145,6 +147,7 @@ from checkout_navigator.engine.stages import (
     is_aside,
     is_listing,
     page_stage,
+    product_links,
     stage_index,
 )
 from checkout_navigator.engine.verification import code_requested, remembered, wait_for_code
@@ -3459,8 +3462,8 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         elements = await _observe(stagehand, page, entry, context, timeout)
         await _step_image(page, elements, context, prev_state)
 
-        # 1. Are we at checkout? If yes: done (unless the screenshot shows otherwise).
-        if (result := await _payment_wall(stagehand, page, step, elements, context, history, entry)) is not None:
+        # 1. Are we at checkout? If yes: done (unless the screenshot shows otherwise). A closed shop ends the run first.
+        if (result := await _page_end(stagehand, page, step, elements, context, history, entry)) is not None:
             return result
 
         if await _dismiss_cover(page, step, elements, context, history):
@@ -3494,6 +3497,44 @@ async def _walk(stagehand: Any, page: Any, start_url: str, context: dict[str, An
         _after_forward_or_tick(step, decision, elements, context, history)
 
     return await _final_look(stagehand, page, context, history, entry)
+
+
+CLOSED_SHOP_CONTROLS = 8  # a shop-closed notice page lists a few links (a partner store, a catalogue, a phone number)
+JS_PAGE_TEXT = "(() => (document.body ? document.body.innerText : '').slice(0, 3000))()"
+
+
+async def _shop_closed(
+    page: Any, step: int, observed: Observation, context: dict[str, Any], history: list[str],
+    entry: EntryClassification,
+) -> dict[str, Any] | None:  # fmt: skip
+    """BLOCKED when the site says its online shop is closed ('<Store> online is temporarily unavailable') on a page
+    with no product, cart or add to cart: the site's own reason to stop. A run spent 30 steps on such a notice and
+    the in-store catalogue it linked to. A home page with products and a small 'some services are unavailable'
+    banner goes on."""
+    dom = observed.dom
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
+    if len(controls) > CLOSED_SHOP_CONTROLS or product_links(dom) or any(
+        CART_NAME.search(scanned_name(c)) or ADD_TO_CART.search(scanned_name(c)) for c in controls
+    ):
+        return None
+    headings = "\n".join(str(h) for h in dom.get("headings") or [])
+    text = f"{headings}\n{await safe_evaluate(page, JS_PAGE_TEXT, default='') or ''}"
+    if not (said := shop_closed(text)):
+        return None
+    log.warning("Step %d: the site says its online shop is closed: %r", step + 1, said)
+    await snapshot(page, context, f"step-{step + 1:02d}_closed")
+    context["stages"].see("browse", observed.url)
+    return _done("BLOCKED", step, observed.url, reason=f"site says: '{said}'", history=history, entry=entry)
+
+
+async def _page_end(
+    stagehand: Any, page: Any, step: int, observed: Observation, context: dict[str, Any], history: list[str],
+    entry: EntryClassification,
+) -> dict[str, Any] | None:  # fmt: skip
+    """The run's end read from this page: the site's own 'shop closed' notice, else the payment wall."""
+    if (closed := await _shop_closed(page, step, observed, context, history, entry)) is not None:
+        return closed
+    return await _payment_wall(stagehand, page, step, observed, context, history, entry)
 
 
 async def _payment_wall(
