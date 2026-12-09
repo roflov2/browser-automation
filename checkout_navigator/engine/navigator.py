@@ -464,8 +464,14 @@ def cart_panel_checkout(observed: Observation | None) -> str | None:
     # A panel button the clickable check flagged (a sign-up popup's backdrop over the cart panel's 'Go to cart') is
     # not one to use: closing that popup was refused for it, and clicking it was refused as covered, a deadlock.
     covered = flagged_xpaths(observed)
+    # Only a listed control counts: a hidden mini-cart flyout is never listed, so its 'Checkout' is never flagged
+    # either, and it refused closing a survey over the cart (Phase 6: a deadlock of 11 steps).
+    listed = {str(getattr(a, "selector", "") or "").removeprefix("xpath=")
+              for i, a in enumerate(observed.actions[: observed.describe_limit]) if i not in observed.unavailable}  # fmt: skip
     for control in observed.controls:
         if not isinstance(control, dict) or control.get("disabled") or str(control.get("xpath") or "") in covered:
+            continue
+        if control.get("xpath") and observed.actions and str(control["xpath"]) not in listed:
             continue
         if not (control.get("in_dialog") or control.get("in_popup")):
             continue
@@ -482,11 +488,16 @@ def cart_panel_checkout(observed: Observation | None) -> str | None:
     return None
 
 
+NOT_A_CART_PANEL = re.compile(r"\bsurvey\b|\bfeedback\b|questionnaire|popup in a frame", re.IGNORECASE)
+
+
 def refuse_closing_cart_panel(instruction: str, target: Any, observed: Observation | None) -> None:
     """After 'Add to cart' a cart drawer opens with a 'Checkout' button: closing it (or a popup over it) first only
     costs steps. Refused only when such a button is there and clickable."""
     if not _closes_something(instruction, target):
         return
+    if NOT_A_CART_PANEL.search(f"{instruction} {getattr(target, 'description', '') if target is not None else ''}"):
+        return  # a survey or feedback pop-up is never the cart panel: closing it is always allowed
     if observed is not None and popup_kind(observed.dom) == "empty":
         return  # an empty bag's 'View bag' leads nowhere: closing it is fine
     if (label := cart_panel_checkout(observed)) is not None:
@@ -3037,10 +3048,18 @@ JS_CLICK_XPATH = r"""(xpath => {
 })"""
 
 
+# The page's way on: a checkout or continue button. When the pop-up covers it, the pop-up is closed first even if
+# other elements (a header link) can still be clicked.
+FORWARD_BUTTON = re.compile(
+    r"^\W*(?:(?:proceed|continue|go)\s+to\s+)?(?:secure\s+)?(?:check\s*-?\s*out|continue|next|proceed)\b", re.IGNORECASE
+)
+
+
 async def _dismiss_cover(
     page: Any, step: int, elements: Observation, context: dict[str, Any], history: list[str]
 ) -> bool:
-    """When every listed element is covered by the same pop-up, or is one of that pop-up's own controls, and the
+    """When every usable listed element is covered by the same pop-up, or is one of that pop-up's own controls (or
+    the page's checkout / continue button is under it), and the
     pop-up's close is known (a notification prompt or cookie notice over the whole page, never part of the purchase),
     click that close once per page and pop-up, without asking the model. True if it did (this step's action)."""
     closes = [c for c in elements.dom.get("cover_closes") or [] if isinstance(c, dict) and c.get("xpath")]
@@ -3048,22 +3067,28 @@ async def _dismiss_cover(
         return False
     close = closes[0]
     cover, box = str(close.get("cover") or ""), str(close.get("box") or "")
-    covered = 0
+    covered, forward_covered, usable = 0, False, False
     for index, action in enumerate(elements.actions):
         xpath = str(getattr(action, "selector", "") or "").removeprefix("xpath=")
         if elements.blocked.get(index, "").startswith(f"covered by '{cover}'"):
             covered += 1
-        elif not (box and (xpath == box or xpath.startswith(f"{box}/"))) and xpath != close["xpath"]:
-            return False  # something on the page is usable: the model decides
+            names = QUOTED_LABEL.findall(str(getattr(action, "description", "") or ""))
+            forward_covered = forward_covered or bool(names and FORWARD_BUTTON.match(names[0]))
+        elif index in elements.blocked or (box and (xpath == box or xpath.startswith(f"{box}/"))) or xpath == close["xpath"]:
+            continue  # hidden or off-screen (not usable), or the pop-up's own control
+        else:
+            usable = True
+    if usable and not forward_covered:
+        return False  # something on the page is usable and the way on is not covered: the model decides
     done: set[str] = context.setdefault("covers_dismissed", set())
     key = f"{stable_url(elements.url)}|{cover}"
     if not covered or key in done:
         return False
     done.add(key)
-    log.info("Step %d: every element is covered by %r; clicking its %r first", step + 1, cover[:40], close["name"])
+    log.info("Step %d: the page is covered by %r; clicking its %r first", step + 1, cover[:40], close["name"])
     await safe_evaluate(page, f"{JS_CLICK_XPATH}({json.dumps(str(close['xpath']))})")
     await settle(page, 1000)
-    history.append(f"step {step}: every element was covered by the pop-up '{cover[:40]}': closed it with its "
+    history.append(f"step {step}: the page was covered by the pop-up '{cover[:40]}': closed it with its "
                    f"'{close['name']}' (no model call)")  # fmt: skip
     return True
 
