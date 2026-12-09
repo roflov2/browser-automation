@@ -2349,6 +2349,56 @@ def promo_login(reason: str, observed: Observation, context: dict[str, Any]) -> 
     return button
 
 
+EMAIL_ONLY_STEP = (
+    "this page asks only for an email (no password, no sign-in button): it is the guest checkout's identify step, "
+    "not a login wall. Type %email% into the email field if it is empty, and press its Continue button"
+)
+EMAIL_FIELD = re.compile(r"e-?mail|user\s*name", re.IGNORECASE)
+SIGN_IN_BUTTON = re.compile(r"^\W*(?:sign|log)\s*-?\s*in\b", re.IGNORECASE)
+
+
+def email_only_step(reason: str, observed: Observation, context: dict[str, Any]) -> bool:
+    """A login BLOCKED on a page whose only field is an email ('Your Email', named 'username') with no password field
+    and no sign-in button: refused once per page (a guest checkout's 'My Details' step at '/checkout-login')."""
+    if not LOGIN_REASON.search(reason) or HUMAN_CHECK.search(reason):
+        return False
+    controls = [c for c in observed.controls if isinstance(c, dict) and not c.get("region")]
+    if any(str(c.get("type") or "").lower() == "password" for c in controls):
+        return False
+    if any(_is_button(c) and SIGN_IN_BUTTON.match(_control_name(c)) for c in controls):
+        return False
+    fields = [c for c in controls if c.get("tag") in ("input", "textarea")
+              and str(c.get("type") or "text").lower() not in ("checkbox", "radio", "submit", "button", "hidden")]  # fmt: skip
+    if not fields or not all(str(c.get("type") or "").lower() == "email" or EMAIL_FIELD.search(str(c.get("label") or ""))
+                             for c in fields):  # fmt: skip
+        return False
+    refused: set[str] = context.setdefault("email_step_refused", set())
+    if (key := observed.url.split("#")[0]) in refused:
+        return False
+    refused.add(key)
+    return True
+
+
+POPUP_REASON = re.compile(r"pop-?\s*up|overlay|modal|\bdialog\b|lightbox", re.IGNORECASE)
+POPUP_NOT_A_BLOCK = "a pop-up is not a block: it is closed with its '{close}' first; then go on with the page"
+
+
+def popup_block(reason: str, observed: Observation, context: dict[str, Any]) -> str | None:
+    """A BLOCKED whose reason is a pop-up, on a page whose covering pop-up has a known close: that close's name (the
+    next step clicks it without the model, `force_cover_close`), once per page; else None."""
+    if not POPUP_REASON.search(reason) or HUMAN_CHECK.search(reason) or NOT_A_SIGN_IN.search(reason):
+        return None
+    closes = [c for c in observed.dom.get("cover_closes") or [] if isinstance(c, dict) and c.get("xpath")]
+    if not closes:
+        return None
+    tried: set[str] = context.setdefault("popup_block_refused", set())
+    if (key := observed.url.split("#")[0]) in tried:
+        return None
+    tried.add(key)
+    context["force_cover_close"] = True
+    return str(closes[0].get("name") or "close")
+
+
 def _blocked_outcome(
     decision: NextActionModel, observed: Observation, context: dict[str, Any], history: Sequence[str] = ()
 ) -> NextAction | None:
@@ -2375,6 +2425,14 @@ def _blocked_outcome(
         log.info("  blocked_reason %r, but a frame holds this page and the list showed only its header and footer; "
                  "stuck", decision.blocked_reason[:120])  # fmt: skip
         return NextAction(stuck=True, reason=f"{FRAME_UNSEEN} ({decision.blocked_reason[:80]})")
+    if (close := popup_block(decision.blocked_reason, observed, context)) is not None:
+        log.info("  blocked_reason %r names a pop-up whose close is %r; closing it instead", decision.blocked_reason[:120],
+                 close)  # fmt: skip
+        return NextAction(stuck=True, reason=POPUP_NOT_A_BLOCK.format(close=close))
+    if email_only_step(decision.blocked_reason, observed, context):
+        log.info("  blocked_reason %r cites a login, but the page asks only for an email (no password); stuck once",
+                 decision.blocked_reason[:120])  # fmt: skip
+        return NextAction(stuck=True, reason=EMAIL_ONLY_STEP)
     if (button := promo_login(decision.blocked_reason, observed, context)) is not None:
         log.info("  blocked_reason %r cites a login, but the page has no sign-in form and offers %r; stuck once",
                  decision.blocked_reason[:120], button)  # fmt: skip
