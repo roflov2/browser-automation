@@ -178,7 +178,7 @@ New classes found in Phase 1 are added to this list with the sites that show the
 | 2 | ≤ 3 per failing site, ~25 sites | ≤ 15M |
 | 3 | regression + 82 confidence + 5 held-out | ≤ 20M |
 
-If the campaign passes **60M tokens**, stop and report the ledger before going on.
+If the campaign passes **100M tokens**, stop and report the ledger before going on.
 
 ## Decisions (2026-12-02)
 
