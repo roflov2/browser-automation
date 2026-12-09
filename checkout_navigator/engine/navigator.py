@@ -22,7 +22,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -2334,6 +2334,7 @@ async def _act(
         _note_refused(context, decision)
         return None
     context["last_step"] = history[-1] if history else ""
+    context["last_instruction"] = decision.instruction or ""
     try:
         done = await do_step(stagehand, page, decision, context, elements)
         if await _url(page) != url_before:
@@ -3453,6 +3454,58 @@ def drop_actions(observed: Observation, xpaths: set[str]) -> None:
     observed.twins = {new[i]: x for i, x in observed.twins.items() if i in new}
 
 
+# A step after which an order summary re-renders (the delivery fee is worked out again): an address confirmation,
+# a delivery method or address change.
+CHANGES_SUMMARY = re.compile(
+    r"confirm|address|deliver|shipping|postcode|suburb|use\s+this|%street_address%|%address%", re.IGNORECASE
+)
+FORWARD_WAIT_S = 3.0
+JS_FORWARD_SHOWN = r"""(name => {
+    const clean = t => (t || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"]')).some(el => {
+        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none'
+            && clean(el.innerText || el.value || el.getAttribute('aria-label')) === name;
+    });
+})"""
+
+
+def forward_name(observed: Observation) -> str:
+    """The page's primary forward button (Continue / Checkout / Next / Proceed, outside the header and footer), by
+    its scanned name, or ''."""
+    for control in observed.controls:
+        if not isinstance(control, dict) or control.get("region") or control.get("disabled"):
+            continue
+        if control.get("tag") in ("button", "a") or control.get("role") == "button" or control.get("type") == "submit":
+            name = " ".join(scanned_name(control).split())
+            if name and len(name) <= 60 and FORWARD_BUTTON.match(name):
+                return name
+    return ""
+
+
+async def _forward_back(
+    page: Any, elements: Observation, context: dict[str, Any], observe: Callable[[], Awaitable[Observation]]
+) -> Observation:
+    """After an address confirmation or a delivery change, the page's forward button listed on the previous scan of
+    the same page can be gone for a moment while the order summary re-renders (the run then opened the order line's
+    product link). Wait up to `FORWARD_WAIT_S` for it to come back, and scan again."""
+    key = stable_url(elements.url)
+    if name := forward_name(elements):
+        context["forward_button"] = (key, name)
+        return elements
+    before = context.get("forward_button")
+    if not before or before[0] != key or not CHANGES_SUMMARY.search(str(context.get("last_instruction") or "")):
+        return elements
+    started = time.monotonic()
+    while time.monotonic() - started < FORWARD_WAIT_S:
+        await asyncio.sleep(0.3)
+        if await safe_evaluate(page, f"{JS_FORWARD_SHOWN}({json.dumps(before[1].lower())})", default=False):
+            log.info("  waited %.1fs for '%s' to return", time.monotonic() - started, before[1][:60])
+            return await observe()
+    log.info("  '%s' did not return within %.0fs", before[1][:60], FORWARD_WAIT_S)
+    return elements
+
+
 def drop_store_finders(observed: Observation) -> None:
     """On a retail order, a click-and-collect store finder's box (found by the scan), or a text field whose only name
     is a numbered section heading ('2. DELIVERY & COLLECTION'), is neither listed nor counted as an empty field: a run
@@ -3506,10 +3559,13 @@ async def _observe(
         page_scan = await scan_dom(page)
     instruction = observe_instruction(entry.archetype, page_scan)
     frame_pages: set[str] = context.setdefault("frame_pages", set())
-    elements = await cdp_observe(
-        stagehand, page, instruction=instruction, from_dom=bool(context.get("observe_from_dom")), timeout=timeout,
-        frame_page=bool(frame_pages) and bare_url(await _url(page)) in frame_pages,
-    )  # fmt: skip
+    async def observe() -> Observation:
+        return await cdp_observe(
+            stagehand, page, instruction=instruction, from_dom=bool(context.get("observe_from_dom")), timeout=timeout,
+            frame_page=bool(frame_pages) and bare_url(await _url(page)) in frame_pages,
+        )  # fmt: skip
+
+    elements = await _forward_back(page, await observe(), context, observe)
     if frame_holds_page(elements.dom):
         # Sticky for this page: the frame's next step can render a few controls at a time (5 of a shipping form), and
         # a list of the header and footer around it made the model declare the page blocked.
