@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -78,6 +79,7 @@ from checkout_navigator.engine.classifier import (
     CARD_KINDS,
     CART_PANEL_BUTTON,
     CLICK_VERB,
+    COLLECTION,
     CREATE_ACCOUNT,
     GUEST_CHECKOUT,
     NO_TYPED_TEXT,
@@ -2320,11 +2322,13 @@ async def _act(
         )
         log.info("  Refused: %s", message)
         history.append(f"step {step}: {decision.instruction} refused: {message}")
+        _note_refused(context, decision)
         return None
     quick: QuickViews = context.setdefault("quick_views", QuickViews())
     if context.get("archetype") in RETAIL_ARCHETYPES and quick.refused(decision, url_before):
         log.info("  Refused: %s", REOPEN_REFUSAL)
         history.append(f"step {step}: {decision.instruction} refused: {REOPEN_REFUSAL}")
+        _note_refused(context, decision)
         return None
     context["last_step"] = history[-1] if history else ""
     try:
@@ -2342,6 +2346,7 @@ async def _act(
     except SelfExplainedRefusal as refused:  # an unknown placeholder, a covered or off-screen target
         log.info("  Refused: %s", refused)
         history.append(f"step {step}: {decision.instruction} refused: {refused}")
+        _note_refused(context, decision)
         return None
     except ActionRefused as refused:
         log.info("  Refused: %s", refused)
@@ -2516,7 +2521,7 @@ class Stagnation:
             blockers = [b for b in blockers if not b.startswith(("required but empty", "empty fields"))]
         if blockers:
             return f"{line} The form is not finished: {'; '.join(blockers)}. Fix those before pressing a submit button."
-        if (usable := first_unflagged(observed)) is not None:
+        if (usable := first_unflagged(observed, avoid=(context or {}).get("refused_labels") or ())) is not None:
             return f"{line} Try '{usable}' instead."
         return f"{line} Scroll, or choose a different element, a visible product card or the site search."
 
@@ -2525,10 +2530,18 @@ STAGNATION_HINT = re.compile(r"^step \d+: \d+ actions in a row changed nothing o
 HINT_LOOKBACK = 4  # the hint and the step it led to alternate: the previous hint is at most this far back
 
 
-def first_unflagged(observed: Observation | None, limit: int = 80) -> str | None:
-    """The first observed element that is neither NOT CLICKABLE nor UNAVAILABLE, as its (shortened) description."""
+def _note_refused(context: dict[str, Any], decision: NextAction) -> None:
+    """Remember the name of a control a refusal turned down, so no stagnation hint suggests it again."""
+    if labels := QUOTED_LABEL.findall(decision.instruction or ""):
+        context.setdefault("refused_labels", set()).add(labels[0])
+
+
+def first_unflagged(observed: Observation | None, limit: int = 80, avoid: Collection[str] = ()) -> str | None:
+    """The first observed element that is neither NOT CLICKABLE nor UNAVAILABLE, as its (shortened) description.
+    Never one whose name was refused in this run (`avoid`), and never a pickup / store control."""
     if observed is None:
         return None
+    avoid = {" ".join(a.lower().split()) for a in avoid}
     cross = {str(c.get("xpath")) for c in observed.controls if isinstance(c, dict) and c.get("cross_sell")}
     for index, action in enumerate(observed.actions[:DESCRIBE_LIMIT]):
         if index in observed.blocked or index in observed.unavailable:
@@ -2536,6 +2549,10 @@ def first_unflagged(observed: Observation | None, limit: int = 80) -> str | None
         if str(getattr(action, "selector", "") or "").removeprefix("xpath=") in cross:
             continue  # another product's control: never the way on
         description = " ".join(str(getattr(action, "description", "") or "").split())
+        names = QUOTED_LABEL.findall(description)
+        own = names[0] if names else description
+        if " ".join(own.lower().split()) in avoid or COLLECTION.search(own):
+            continue  # a control refused before, or a pickup one (the guard refuses it): never the hint
         # Never suggest creating an account, or a bundle that adds other products ('Add 4 Items To Basket').
         if description and not CREATE_ACCOUNT.search(description) and not BUNDLE_ADD.search(description):
             return description if len(description) <= limit else f"{description[: limit - 1]}…"
@@ -3441,8 +3458,11 @@ def drop_store_finders(observed: Observation) -> None:
     for control in observed.dom.get("controls") or []:
         if not isinstance(control, dict) or control.get("tag") not in ("input", "textarea"):
             continue
-        name = address_label(control)
-        if control.get("store_finder") or (name and NUMBERED_HEADING.match(name) and not str(control.get("value") or "")):
+        # By its label, and by the name it is listed under: a styled box's name can come from its text alone (the
+        # words of the block it sits in), with no label, and was listed as '2. DELIVERY & COLLECTION' (Phase 6 #7).
+        names = [n for n in (address_label(control), scanned_name(control)) if n]
+        heading = any(NUMBERED_HEADING.match(n) for n in names) and not str(control.get("value") or "").strip()
+        if control.get("store_finder") or heading:
             control["not_a_field"] = True
             xpaths.add(str(control.get("xpath") or ""))
     drop_actions(observed, xpaths - {""})

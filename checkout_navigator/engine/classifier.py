@@ -86,14 +86,18 @@ PAYMENT_HEADING = re.compile(
     r"(?:\s+(?:method|methods|details|information|options?))?\s*:?\s*$",
     re.IGNORECASE,
 )
+PAYMENT_KINDS_FOR_WALL = 3
 PAYMENT_OPTION_KINDS = (
-    ("card", re.compile(r"(?:credit|debit)\s*(?:or\s+(?:credit|debit)\s*)?card|add\s+a\s+card|new\s+card", re.IGNORECASE)),
+    # A card processor's name is the card tile ('BrainTree (show, default-braintree)'), also run into class words.
+    ("card", re.compile(r"(?:credit|debit)\s*(?:or\s+(?:credit|debit)\s*)?card|add\s+a\s+card|new\s+card"
+                        r"|(?<!paypal)(?<!payin4)braintree|\bstripe\b|adyen|cybersource|checkout\.?com", re.IGNORECASE)),
     ("paypal", re.compile(r"pay\s*pal", re.IGNORECASE)),
+    ("instalments", re.compile(r"\bpay\s*in\s*(?:4|four)\b|payin4", re.IGNORECASE)),
     ("afterpay", re.compile(r"after\s*pay|clearpay", re.IGNORECASE)),
-    # Under a payment heading a bare 'Zip' (an option's whole label, a logo's alt) is the instalment service; a field's
-    # 'Zip code' / 'Postcode / Zip' is not.
-    ("zip", re.compile(r"\bzip\s*(?:pay|money|account)\b|your\s+zip\b|^\W*zip\b(?!\s*(?:code|/|-?\s*postal))",
-                       re.IGNORECASE)),
+    # Under a payment heading a bare 'Zip' (an option's whole label, a logo's alt, a class word) is the instalment
+    # service; a field's 'Zip code' / 'Postcode / Zip' is not.
+    ("zip", re.compile(r"\bzip\s*(?:pay|money|account)\b|your\s+zip\b|^\W*zip\b(?!\s*(?:code|/|-?\s*postal))"
+                       r"|\(zip[,)]|zippay", re.IGNORECASE)),
     ("payto", re.compile(r"\bpay\s*to\b(?!\s+(?:the|your|a)\b)", re.IGNORECASE)),
     ("wallet", re.compile(r"apple\s*pay|google\s*pay|g\s*pay\b", re.IGNORECASE)),
     ("klarna", re.compile(r"klarna|humm\b|latitude\b", re.IGNORECASE)),
@@ -101,18 +105,22 @@ PAYMENT_OPTION_KINDS = (
 )
 
 
-PAYMENT_KINDS_FOR_WALL = 3
-
-
 def payment_options(dom: dict[str, Any]) -> set[str]:
-    """The kinds of payment a payment-method chooser offers, or an empty set on a page with no such heading."""
+    """The kinds of payment a payment-method chooser offers, or an empty set on a page with no such heading. With no
+    heading, a checkout progress indicator (which names the payment step) and three or more kinds among the page's own
+    tiles (not the header's or footer's) count too: a numbered '3. PAYMENT' section's tiles named only by class words
+    ('Pay Now (PayPalBrainTree, show)')."""
     headings = [str(h) for h in dom.get("headings") or []]
     section = str(dom.get("payment_section") or "")  # the block under a styled payment heading (scan_dom)
+    controls = [c for c in dom.get("controls") or [] if isinstance(c, dict)]
     if not section and not any(PAYMENT_HEADING.search(h) for h in headings):
-        return set()
+        if not dom.get("checkout_progress"):
+            return set()
+        tiles = [str(c.get(k) or "") for c in controls if not c.get("region") for k in ("label", "text", "option")]
+        kinds = {kind for kind, pattern in PAYMENT_OPTION_KINDS if any(pattern.search(t) for t in tiles)}
+        return kinds if len(kinds) >= PAYMENT_KINDS_FOR_WALL else set()
     # Each of a control's label, text and option on its own, so an option that is just 'Zip' reads as one.
-    texts = [str(c.get(k) or "") for c in dom.get("controls") or [] if isinstance(c, dict)
-             for k in ("label", "text", "option")]  # fmt: skip
+    texts = [str(c.get(k) or "") for c in controls for k in ("label", "text", "option")]
     texts.append(section)
     texts += [str(logo) for logo in dom.get("payment_logos") or []]  # logo-only tiles in a payment block (scan_dom)
     return {kind for kind, pattern in PAYMENT_OPTION_KINDS if any(pattern.search(t) for t in texts)}
