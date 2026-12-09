@@ -2008,11 +2008,13 @@ JS_LINK_HREF = r"""(xpath => {
     try { el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; }
     catch (e) { return ''; }
     if (!el || el.nodeType !== 1) return '';
-    const own = el.closest('a[href]');
-    if (own) return own.href;
     // A button is not a link: IKEA's postcode 'Save' sits beside the dialog's only link, its cookie policy, and the
-    // run was sent there twice. Only a card's title or picture borrows the card's link.
-    if (el.closest('button, [role="button"], input[type="submit"], input[type="button"]')) return '';
+    // run was sent there twice. Only a card's title or picture borrows the card's link. That holds for a button
+    // inside the card's <a> too (an 'Add to Bag' <form><button> in it added in place, and the card was opened).
+    const button = el.closest('button, [role="button"], input[type="submit"], input[type="button"]');
+    const own = el.closest('a[href]');
+    if (button && (!own || own.contains(button))) return '';
+    if (own) return own.href;
     for (let box = el, i = 0; box && box !== document.body && i < 4; box = box.parentElement, i++) {
         const links = Array.from(box.querySelectorAll('a[href]')).filter(a => /^https?:/.test(a.href));
         const pages = new Set(links.map(a => a.origin + a.pathname));  // '?ref=price' is the same page
@@ -2064,6 +2066,10 @@ async def _open_link_directly(page: Any, selector: str, current: str, hints: dic
     return OPENED_DIRECTLY if await _url(page) != current else ""
 
 
+ADD_WORDS = re.compile(r"\badd\s+to\s+(?:bag|cart|basket|trolley)\b", re.IGNORECASE)
+ADDED_NOTE = "ok (added to the bag: the header's cart count went from {before} to {after}; same page)"
+
+
 def _clicks_a_link(decision: NextAction | None, before: Observation) -> bool:
     """True for a click step that should open another page: the instruction or target names a product card or a
     link, the target is an <a> element, or the label it quotes belongs to a scanned <a> control."""
@@ -2071,6 +2077,8 @@ def _clicks_a_link(decision: NextAction | None, before: Observation) -> bool:
         return False
     target = decision.target
     description = str(getattr(target, "description", "") or "") if target is not None else ""
+    if is_add_click(decision.instruction, target) or ADD_WORDS.search(clicked_name(decision.instruction, target)):
+        return False  # an add button, wherever it sits (inside a card's <a>, whose words then include it)
     if PRODUCT_CARD.search(f"{decision.instruction} {description}"):
         return True  # before NOT_NAVIGATION: a product's own name may say 'colour' or 'size'
     if NOT_NAVIGATION.search(f"{decision.instruction} {description}"):
@@ -2528,10 +2536,18 @@ async def _step_note(
         # The page cannot see into the frame it acted in: the same page hash says nothing (a checkout form in another
         # site's frame took every field, and each read as 'no visible effect').
         return IN_FRAME_NOTE
+    if note in (DID_NOT_OPEN, NO_VISIBLE_EFFECT, "ok") and (added := _cart_rose(before.dom, after)):
+        return ADDED_NOTE.format(before=added[0], after=added[1])  # the click added the item: no link to open
     if note == DID_NOT_OPEN:
         hints, headless = context.get("hints") or {}, bool(context.get("headless"))
         note = await _open_link_directly(page, selector, before.url, hints, headless) or note
     return note
+
+
+def _cart_rose(before: dict[str, Any], after: dict[str, Any]) -> tuple[int, int] | None:
+    """The header cart's count before and after a step, when it went up on the same page; else None."""
+    was, now = cart_badge(before), cart_badge(after) if after else None
+    return (was[0], now[0]) if was is not None and now is not None and now[0] > was[0] else None
 
 
 def browser_closed(
