@@ -1411,7 +1411,8 @@ def panel_line(observed: Observation) -> str:
 
 STORE_FOR_STOCK_LINE = (
     "- Store picker: this sets the store for stock checks only; still choose home delivery in the cart and checkout. "
-    "Type %postcode% into its field and choose the first store, then add the item"
+    "Type %postcode% into its field, run its search (its search icon, or Enter), choose the first store, then add the "
+    "item. A store set here is a region for prices and stock, not a pickup"
 )
 
 
@@ -2278,6 +2279,34 @@ def frame_page_unseen(observed: Observation, context: dict[str, Any]) -> bool:
     return True
 
 
+LOGIN_REASON = re.compile(r"sign[\s-]?in|log[\s-]?in|account|\bjoin\b|member", re.IGNORECASE)
+# A product page's own way on: its add to cart, or the stock / availability check that comes before it.
+PRODUCT_WAY_ON = re.compile(
+    r"\badd\s+to\s+(?:cart|bag|basket|trolley)\b|\bbuy\s+now\b|check\s+(?:availability|stock)|find\s+in\s+store",
+    re.IGNORECASE,
+)
+PROMO_LOGIN = (
+    "this page still offers '{button}' and shows no sign-in form; the login text is a promotion (a loyalty or "
+    "member deal), not a wall. Use '{button}'"
+)
+
+
+def promo_login(reason: str, observed: Observation, context: dict[str, Any]) -> str | None:
+    """The product page's own button when a reported login block has no wall behind it: no password field, no human
+    check, and an add to cart or availability check still on the page. Once per run: said again, the block stands.
+    A tooltip 'Login or Join Rewards to get the Multi-buy deal!' beside a price ended a run as a login wall."""
+    if context.get("promo_login_refused") or not LOGIN_REASON.search(reason) or HUMAN_CHECK.search(reason):
+        return None
+    controls = [c for c in observed.controls if isinstance(c, dict)]
+    if any(str(c.get("type") or "").lower() == "password" for c in controls):
+        return None
+    button = next((name for c in controls if (_is_button(c) or c.get("tag") == "a") and not c.get("disabled")
+                   and PRODUCT_WAY_ON.search(name := _control_name(c))), None)  # fmt: skip
+    if button is not None:
+        context["promo_login_refused"] = True
+    return button
+
+
 def _blocked_outcome(
     decision: NextActionModel, observed: Observation, context: dict[str, Any], history: Sequence[str] = ()
 ) -> NextAction | None:
@@ -2304,6 +2333,10 @@ def _blocked_outcome(
         log.info("  blocked_reason %r, but a frame holds this page and the list showed only its header and footer; "
                  "stuck", decision.blocked_reason[:120])  # fmt: skip
         return NextAction(stuck=True, reason=f"{FRAME_UNSEEN} ({decision.blocked_reason[:80]})")
+    if (button := promo_login(decision.blocked_reason, observed, context)) is not None:
+        log.info("  blocked_reason %r cites a login, but the page has no sign-in form and offers %r; stuck once",
+                 decision.blocked_reason[:120], button)  # fmt: skip
+        return NextAction(stuck=True, reason=PROMO_LOGIN.format(button=button))
     if is_real_block(decision.blocked_reason):
         return NextAction(blocked_reason=decision.blocked_reason, reason=decision.reason)
     if PURCHASE_NEXT.search(decision.blocked_reason) and (button := purchase_button_on_page(observed)) is not None:
