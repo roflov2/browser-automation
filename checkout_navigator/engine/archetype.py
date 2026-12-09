@@ -94,7 +94,7 @@ STRATEGIES: dict[SiteArchetype, str] = {
         "short generic term (e.g. 'socks'), then press its Search button or Enter on the very next step. Prefer a "
         "product with its own 'Add to cart' over one you build or configure ('Customise', 'Build', processor / "
         "memory / storage choices); on a store whose cheapest items are configured devices, browse its accessories "
-        "instead. If a configurator is the only way, keep its defaults and choose one option in each group the page "
+        "instead, and leave a configurator a promotion opened for a cheap accessory found by the site search. If a configurator is the only way, keep its defaults and choose one option in each group the page "
         "says is missing. On a store whose goods are made to order (printing, personalised items), never buy a paid "
         "design service ('design brief', 'hire a designer'): apply a ready-made template if one is offered, "
         "otherwise report the product as not purchasable as is. Avoid personalised, made-to-order and 'collect only' "

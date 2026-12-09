@@ -127,6 +127,7 @@ from checkout_navigator.engine.classifier import (
     target_matches_instruction,
     typed_field,
     typed_text,
+    unchosen_groups_in_order,
     unknown_placeholder_message,
     unknown_placeholders,
 )
@@ -2538,12 +2539,27 @@ async def _step_note(
         # The page cannot see into the frame it acted in: the same page hash says nothing (a checkout form in another
         # site's frame took every field, and each read as 'no visible effect').
         return IN_FRAME_NOTE
+    if note == NO_VISIBLE_EFFECT and (missing := _unchosen_after_forward(decision, before)):
+        return f"{note}; {missing}"
     if note in (DID_NOT_OPEN, NO_VISIBLE_EFFECT, "ok") and (added := _cart_rose(before.dom, after)):
         return ADDED_NOTE.format(before=added[0], after=added[1])  # the click added the item: no link to open
     if note == DID_NOT_OPEN:
         hints, headless = context.get("hints") or {}, bool(context.get("headless"))
         note = await _open_link_directly(page, selector, before.url, hints, headless) or note
     return note
+
+
+def _unchosen_after_forward(decision: NextAction, before: Observation) -> str:
+    """For a forward or add click that changed nothing: the option groups with no option chosen, as a note ("'Memory
+    and storage' has no option chosen ('16 GB RAM, 512 GB SSD', ...)"); '' when every group has its choice."""
+    name = clicked_name(decision.instruction or "", decision.target)
+    if not (FORWARD_BUTTON.match(name) or ADD_WORDS.search(name) or FORWARD_LINK.search(name)):
+        return ""
+    missing = unchosen_groups_in_order(before.controls)
+    if not missing:
+        return ""
+    groups = [part.split(" (", 1) for part in missing.split("; ")]
+    return "; ".join(f"{g[0]} has no option chosen" + (f" ({g[1]}" if len(g) > 1 else "") for g in groups)
 
 
 def _cart_rose(before: dict[str, Any], after: dict[str, Any]) -> tuple[int, int] | None:
