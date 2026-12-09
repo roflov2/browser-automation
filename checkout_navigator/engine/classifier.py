@@ -1080,6 +1080,32 @@ def _contradicts(name: str, value: str, is_list: bool, persona: dict[str, str]) 
     return "" if same else suburb
 
 
+def matches_address(text: str, persona: dict[str, str]) -> bool:
+    """A suggestion that is the delivery address: its street line, and its suburb or postcode ('1 Jeffcott Place,
+    LATHAM ACT 2615'; not '1a Jeffcott Ave, LIGHTSVIEW SA 5085')."""
+    street, plain = _plain(persona.get("street_address", "")), _plain(text)
+    if not street or f" {street} " not in f" {plain} ":
+        return False
+    return any(part and f" {_plain(part)} " in f" {plain} " for part in (persona.get("suburb"), persona.get("postcode")))
+
+
+STATE_POSTCODE_SHOWN = re.compile(r"\b(?:ACT|NSW|NT|QLD|SA|TAS|VIC|WA)\s*,?\s+\d{4}\b")
+
+
+def other_addresses(text: str, persona: dict[str, str]) -> list[str]:
+    """The 'STATE 0000' endings shown on the payment step when none of them is the delivery address's postcode (a
+    click through an open suggestion list made one order 'LIGHTSVIEW, SA 5085' instead of 'LATHAM ACT 2615'). [] when
+    the address's postcode is shown, or no address is."""
+    postcode = persona.get("postcode", "")
+    shown = list(dict.fromkeys(" ".join(m.group(0).replace(",", " ").split()) for m in STATE_POSTCODE_SHOWN.finditer(text)))
+    if not postcode or not shown or any(s.endswith(postcode) for s in shown):
+        return []
+    return shown[:3]
+
+
+SUGGESTION_MATCH = "matches the delivery address: pick this one"
+
+
 def conflict_note(value: str, wanted: str) -> str:
     """The element list's note on a field that contradicts the address: "the delivery address's is ACT: change it"."""
     return f"the delivery address's is {wanted}, not '{value[:30]}': change it"
@@ -1135,7 +1161,11 @@ def form_state(
     if conflicts := _conflict_line(dom, controls, persona):
         lines.insert(0, conflicts)
     if suggestions:
-        lines.append(f"- Open suggestions (pick one to set the field): {_names(suggestions, 3)}")
+        line = f"- Open suggestions (pick one to set the field, or press Escape to close the list): {_names(suggestions, 3)}"
+        if match := next((c for c in suggestions if matches_address(_control_name(c), persona)), None):
+            line = (f"- A suggestion list is open over the form: pick the one matching the delivery address "
+                    f"('{_control_name(match)}'), or press Escape; it covers what is below it")  # fmt: skip
+        lines.append(line)
     if prompting:
         lines.append(f"- Fields still showing a prompt, not a value (unfilled): {_names(prompting, 6)}")
     lines.extend(_filled_lines(controls, persona))

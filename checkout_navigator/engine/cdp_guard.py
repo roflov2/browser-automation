@@ -2082,6 +2082,11 @@ class Observation:
         return "\n".join(lines) or "(no elements observed)"
 
 
+UNDER_SUGGESTIONS = "under an open suggestion list"  # JS_CLICKABLE's reason for a control an address list lies over
+SUGGESTIONS_COVER = (
+    "a suggestion list covers this button ({first}); pick the suggestion that matches the address, or press Escape "
+    "to close the list first"
+)
 OFF_SCREEN = "off-screen"  # JS_CLICKABLE's reasons for an element past the viewport's or a clipping box's edge
 OFF_SCREEN_IN_CAROUSEL = "off-screen in a carousel"
 
@@ -2093,6 +2098,8 @@ def is_off_screen(reason: str) -> bool:
 
 def not_clickable_hint(reason: str) -> str:
     """The NOT CLICKABLE flag's text for a JS_CLICKABLE reason."""
+    if reason.startswith(UNDER_SUGGESTIONS):
+        return f"{reason}: pick a suggestion or press Escape first; do not choose"
     if reason.startswith("covered by"):
         return f"{reason}; do not choose"  # not 'close that first': a cart drawer is used, not closed
     if reason == OFF_SCREEN_IN_CAROUSEL:
@@ -2430,6 +2437,9 @@ async def _refuse_if_blocked(page: Any, action: Any) -> None:
     click would land on the popup or on nothing. Hidden targets are left to Stagehand (it may still reach them)."""
     reason = await action_blocked(page, action)
     name = _short_description(action)
+    if reason.startswith(UNDER_SUGGESTIONS):
+        log.info("  Not acting: %r is %s", name, reason)
+        raise TargetNotClickable(SUGGESTIONS_COVER.format(first=reason[len(UNDER_SUGGESTIONS):].strip(" ()")))
     if reason.startswith("covered by"):
         log.info("  Not acting: %r is %s", name, reason)
         if (close := COVER_CLOSE.search(reason)) is not None:
@@ -2691,6 +2701,8 @@ JS_ELEMENTS_UNAVAILABLE = (
 #   covered by '<text>'  after scrolling it to the vertical centre, the point at its centre belongs to a fixed or
 #               sticky element that does not contain it (a popup), and that is not part of the element's own fixed
 #               box (a drawer's sticky header over its own close button). The scroll positions are restored.
+#   under an open suggestion list ('<first option>')  the point at its centre belongs to a field's suggestion list
+#               (a listbox, an autocomplete dropdown) laid over the form: a click there would pick a suggestion.
 # aria-hidden alone does not count: a closed modal can leave it on a page whose controls still work.
 JS_CLICKABLE = (
     JS_CAROUSEL
@@ -2731,6 +2743,8 @@ JS_CLICKABLE = (
         }
         return false;
     };
+    const SUGGESTION_LIST = '[role="listbox"], [role="option"], .pac-container, [class*="suggestion" i], [class*="autocomplete" i]';
+    const UNDER_SUGGESTIONS = 'under an open suggestion list';  // UNDER_SUGGESTIONS
     const clickableReason = el => {
         if (!el || el.nodeType !== 1 || !el.isConnected) return '';
         const doc = el.ownerDocument, view = doc.defaultView;
@@ -2804,6 +2818,13 @@ JS_CLICKABLE = (
                     reason = `covered by '${text || (framed ? 'a popup in a frame; close it first' : 'a fixed element')}'`;
                     const close = closeOf(cover, doc);
                     if (close) reason += ` (its close: '${close}')`;
+                }
+                // An address field's suggestion list, laid over the form below it (not fixed, so not a cover above):
+                // a click there picks a suggestion, not this control.
+                const list = reason ? null : hit.closest(SUGGESTION_LIST);
+                if (list && !list.contains(el)) {
+                    const first = clean((list.querySelector('[role="option"], li') || list).innerText).slice(0, 40);
+                    reason = `${UNDER_SUGGESTIONS} ('${first}')`;
                 }
             }
         } finally {
