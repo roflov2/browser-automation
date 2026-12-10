@@ -107,3 +107,35 @@ def test_nothing_before_the_checkout_or_on_it(monkeypatch: pytest.MonkeyPatch) -
     payment = Page("https://shop.example/checkout/payment")
     assert back(payment, {"headings": ["Payment"]}, AddressFollowUp(), monkeypatch) == (False, [])
     assert terms.visited == on_it.visited == payment.visited == []
+
+
+class BackPage(Page):
+    """A page with history: Back returns to the checkout step the run was on (Phase 5 #5)."""
+
+    def __init__(self, url: str, back_to: str) -> None:
+        super().__init__(url)
+        self.back_to = back_to
+
+    async def go_back(self) -> None:
+        self.visited.append("back")
+        self.current = self.back_to
+
+
+def test_back_comes_before_the_checkout_s_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    step = "https://shop.example/app/checkout/#delivery-preferences"
+    aside = "https://shop.example/information/policies/privacy-policy"
+
+    async def scan(page: Any) -> dict[str, Any]:
+        return {"headings": ["Delivery preferences"], "controls": []} if page.current == step else TERMS_PAGE
+
+    async def arrived(*_args: Any) -> None:
+        return None
+
+    monkeypatch.setattr(navigator, "scan_dom", scan)
+    monkeypatch.setattr(navigator, "_arrive", arrived)
+    for page, visited in ((BackPage(aside, step), ["back"]), (BackPage(aside, aside), ["back", CHECKOUT])):
+        context = NavigatorConfig().context()
+        context["stages"] = StageTracker()
+        context["stages"].see("address", CHECKOUT)
+        went = asyncio.run(navigator._back_to_checkout(page, 7, context, AddressFollowUp(), []))
+        assert went and page.visited == visited

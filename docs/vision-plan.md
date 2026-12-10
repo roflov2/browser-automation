@@ -128,6 +128,12 @@ A new `async confirm_done(page, context, source, url) -> bool` in `navigator.py`
   Windows host and not in git.
 - **Pass bar:** 0 false "open" on the false DONEs, and at least 95% "open" on the real DONEs. Below that, change the
   prompt before going live.
+- **To add (Phase 5, #13 of the fix queue):** BCF `2026-12-09_09-01-54`, `step-19_click-the-credit-card-option.jpg`
+  (on the Windows host) as an "open" case: a progress bar at "4 PAYMENT", the heading "Payment" and a "PAYMENT
+  METHODS" list with a Credit Card radio. The check answered `not_open` with `page_is: payment` and the evidence
+  `'Credit Card'`; `confirms()` now reads that contradiction as open. The one-page checkouts saved only by the veto
+  cap (Microsoft, Harvey Norman, Booktopia, City Beach, HP, Forever New, Jeanswest, Showpo, Beserk, Lorna Jane,
+  Culture Kings, Petbarn) are "open" cases too, now judged on a screenshot scrolled to the card fields.
 
 **Part A cost:** about 1.1k tokens per check, 1-3 checks per run, so about 0.1-0.25M per 87-run batch.
 

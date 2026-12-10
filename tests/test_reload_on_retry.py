@@ -61,9 +61,11 @@ def test_only_a_browse_or_product_page_is_reloaded(
 def test_a_checkout_that_is_not_reloaded_passes_the_request_to_the_model() -> None:
     dom = {**FILLED, "controls": list(FILLED["controls"])}
     retry_as_page_error(dom, "https://shop.example/checkout/details")
-    assert dom["page_errors"] == [RETRY]
+    # With the forward button named (Phase 6 #10), once only.
+    expected = [f"{RETRY} (the page asked to retry: press 'Continue to payment' again)"]
+    assert dom["page_errors"] == expected
     retry_as_page_error(dom, "https://shop.example/checkout/details")
-    assert dom["page_errors"] == [RETRY]
+    assert dom["page_errors"] == expected
     product = dict(PRODUCT)
     retry_as_page_error(product, "https://shop.example/p/kettle")
     assert "page_errors" not in product

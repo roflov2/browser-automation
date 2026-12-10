@@ -24,10 +24,13 @@ DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
 DEFAULT_AZURE_TPM = 150_000  # the deployment's rate limit (tokens per minute)
 DEFAULT_AZURE_RPM = 900  # the deployment's rate limit (requests per minute)
 DEFAULT_TOGETHER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+DEFAULT_LOCAL_URL = "http://127.0.0.1:9292/v1"  # llama-swap's listener (not the llama-server port behind it)
+DEFAULT_LOCAL_MODEL = "qwen4-35b-fast"  # reasoning off: one decision per step; "qwen4-35b" thinks first
+DEFAULT_LOCAL_TIMEOUT_MS = 300_000  # long prefills and cold model swaps
 DEFAULT_GOVAI_MODEL = "gpt-5.2"
 DEFAULT_GOVAI_ROUTE = "/azure-openai/onshore/reserved/v1/responses"
 DEFAULT_GOVAI_TIMEZONE = "Australia/Sydney"  # the clock the onshore reserved route's 7pm-7am window runs on
-LLM_PROVIDERS = ("azure", "govai", "together", "stagehand")
+LLM_PROVIDERS = ("local", "azure", "govai", "together", "stagehand")
 LLM_TIMEOUT_MS = 90_000  # Stagehand timeouts are in milliseconds
 
 # Placeholder shopper typed into contact / passenger / guest forms. The email is a real-looking mailbox on a
@@ -66,7 +69,10 @@ SYSTEM_PROMPT = (
     "purchases. 'Buy now' on a product page is also allowed: it is a shortcut to checkout, not a payment. For a "
     "retail order always choose home delivery: never choose click and collect, in-store or store pickup, reserve "
     "and collect or a collection point, even when it is free or already selected, and never pick a store for "
-    "collection."
+    "collection. Contact and address forms: type one of the shopper's details (for example %first_name%) into one "
+    "empty field; the run then fills that form's other empty name, email, phone, street, suburb, state and postcode "
+    "fields itself and the history says which. Don't type those again: go on with what is still empty, or the "
+    "form's Continue button."
 )
 
 
@@ -92,7 +98,7 @@ def _env_bool(name: str, default: bool) -> bool:
     return default if value is None else value.lower() in ("1", "true", "yes", "on")
 
 
-VISION_RUN_TOKENS = 250_000  # the token cap's default with a screenshot in the decision calls
+VISION_RUN_TOKENS = 400_000  # the token cap's default with a screenshot in the decision calls
 
 
 class ConfigError(SystemExit):
@@ -123,6 +129,21 @@ class TogetherConfig:
 
     api_key: str
     model: str = DEFAULT_TOGETHER_MODEL
+
+
+@dataclass(frozen=True)
+class LocalConfig:
+    """A local OpenAI-compatible server (llama-swap / llama-server), chosen with LOCAL=true. Wins over Azure and
+    Together."""
+
+    base_url: str = DEFAULT_LOCAL_URL
+    model: str = DEFAULT_LOCAL_MODEL
+    api_key: str = "no-key-required"
+    vision: bool = True  # the model has a vision projector (mmproj) loaded, so screenshot calls work
+
+    def __post_init__(self) -> None:
+        if not self.base_url.startswith(("http://", "https://")):
+            raise ConfigError(f"LOCAL_LLM_URL must be an http(s):// URL: {self.base_url}")
 
 
 @dataclass(frozen=True)
@@ -160,16 +181,19 @@ class LLMConfig:
     timeout_ms: int = LLM_TIMEOUT_MS
     azure: AzureConfig | None = None  # when set, every model call goes to the Azure deployment instead
     together: TogetherConfig | None = None  # when set (and Azure is not), every model call goes to Together AI
+    local: LocalConfig | None = None  # when set (LOCAL=true), every model call goes to the local server
     govai: GovAIConfig | None = None  # when set, every model call goes to the GovAI brokerage
 
     @property
-    def callback(self) -> AzureConfig | GovAIConfig | TogetherConfig | None:
+    def callback(self) -> LocalConfig | AzureConfig | GovAIConfig | TogetherConfig | None:
         """The provider reached through Stagehand's LLM callback, if any (load_config sets at most one)."""
-        return self.azure or self.govai or self.together
+        return self.local or self.azure or self.govai or self.together
 
     @property
     def description(self) -> str:
         """The model, as the run log names it."""
+        if self.local:
+            return f"Local {self.local.model} ({self.local.base_url})"
         if self.azure:
             return f"Azure deployment {self.azure.deployment} ({self.azure.endpoint})"
         if self.govai:
@@ -238,13 +262,13 @@ class BrowserConfig:
 
 @dataclass(frozen=True)
 class NavigatorConfig:
-    max_steps: int = 30
+    max_steps: int = 50
     # Model tokens one run may spend before it ends as TOKEN_BUDGET (0: no cap). A looping run is cut off early;
     # an honest retail run uses well under this (~75k).
-    max_run_tokens: int = 200_000
+    max_run_tokens: int = 350_000
     # Vision (docs/vision-plan.md). A screenshot check before any DONE (on by default with a model that takes
     # images: Azure, or Together with TOGETHER_VISION=1), and the step's screenshot in the decision call: "0" off,
-    # "1" every step, "auto" where the element list is most likely wrong. With it on, the token cap defaults to 250k.
+    # "1" every step, "auto" where the element list is most likely wrong. With it on, the token cap defaults to 400k.
     vision_done_check: bool = False
     vision_per_step: str = "0"
     vision_step_scale: float = 1.0
@@ -289,6 +313,17 @@ class NavigatorConfig:
             "clear_site_data": self.browser.clear_site_data,
             "profile_dir": str(self.browser.user_data_dir),
         }
+
+
+def _local_config() -> LocalConfig | None:
+    if not _env_bool("LOCAL", False):
+        return None
+    return LocalConfig(
+        base_url=_env("LOCAL_LLM_URL", DEFAULT_LOCAL_URL) or DEFAULT_LOCAL_URL,
+        model=_env("LOCAL_MODEL", DEFAULT_LOCAL_MODEL) or DEFAULT_LOCAL_MODEL,
+        api_key=_env("LOCAL_API_KEY", "no-key-required") or "no-key-required",
+        vision=_env_bool("LOCAL_VISION", True),
+    )
 
 
 def _azure_config() -> AzureConfig | None:
@@ -337,10 +372,15 @@ def _together_config() -> TogetherConfig | None:
 def _callback_provider() -> dict[str, Any]:
     """The one callback provider to use, as LLMConfig keyword arguments ({} for Stagehand's own model).
 
-    LLM_PROVIDER (azure, govai, together or stagehand) picks one explicitly; its settings must then be present.
-    Without it, the first one configured wins: Azure, then GovAI, then Together.
+    LLM_PROVIDER (local, azure, govai, together or stagehand) picks one explicitly; its settings must then be present
+    (local: LOCAL=true). Without it, the first one configured wins: local (LOCAL=true), Azure, GovAI, then Together.
     """
-    builders = {"azure": _azure_config, "govai": _govai_config, "together": _together_config}
+    builders = {
+        "local": _local_config,
+        "azure": _azure_config,
+        "govai": _govai_config,
+        "together": _together_config,
+    }
     chosen = (_env("LLM_PROVIDER") or "").lower()
     if chosen and chosen not in LLM_PROVIDERS:
         raise ConfigError(f"LLM_PROVIDER must be one of {', '.join(LLM_PROVIDERS)}, not {chosen!r}")
@@ -349,7 +389,12 @@ def _callback_provider() -> dict[str, Any]:
     if chosen:
         provider = builders[chosen]()
         if provider is None:
-            needs = {"azure": "AZURE_OPENAI_ENDPOINT", "govai": "GOVAI_API_KEY", "together": "TOGETHER_API_KEY"}
+            needs = {
+                "local": "LOCAL=true",
+                "azure": "AZURE_OPENAI_ENDPOINT",
+                "govai": "GOVAI_API_KEY",
+                "together": "TOGETHER_API_KEY",
+            }
             raise ConfigError(f"LLM_PROVIDER={chosen} needs {needs[chosen]}")
         return {chosen: provider}
     for name, build in builders.items():
@@ -374,7 +419,11 @@ def load_config(**overrides: Any) -> NavigatorConfig:
     model = _env("NAVIGATOR_MODEL") or _env("GEMINI_MODEL")
     if model and "/" not in model:
         model = f"google/{model}"
-    llm = LLMConfig(model=model or DEFAULT_MODEL, api_key=api_key, **_callback_provider())
+    provider = _callback_provider()
+    timeout_ms = LLM_TIMEOUT_MS
+    if "local" in provider:
+        timeout_ms = int(_env("LOCAL_TIMEOUT_MS", str(DEFAULT_LOCAL_TIMEOUT_MS)) or 0) or LLM_TIMEOUT_MS
+    llm = LLMConfig(model=model or DEFAULT_MODEL, api_key=api_key, timeout_ms=timeout_ms, **provider)
 
     chrome = _env("CHROME_PATH")
     browser = BrowserConfig(
@@ -391,17 +440,18 @@ def load_config(**overrides: Any) -> NavigatorConfig:
         llm.azure is not None
         or llm.govai is not None
         or (llm.together is not None and _env_bool("TOGETHER_VISION", False))
+        or (llm.local is not None and llm.local.vision)
     )
     per_step = (_env("VISION_PER_STEP", "0") or "0").lower()
     if per_step not in ("0", "1", "auto"):
         raise ConfigError(f"VISION_PER_STEP must be 0, 1 or auto, not {per_step!r}")
     if per_step != "0" and not sees_images:
-        log.warning("VISION_PER_STEP=%s needs a model that takes images (Azure, GovAI, or Together with TOGETHER_VISION=1); "
-                    "off", per_step)  # fmt: skip
+        log.warning("VISION_PER_STEP=%s needs a model that takes images (Azure, GovAI, Together with TOGETHER_VISION=1, "
+                    "or LOCAL with LOCAL_VISION=1); off", per_step)  # fmt: skip
         per_step = "0"
     default_cap = VISION_RUN_TOKENS if per_step != "0" else NavigatorConfig.max_run_tokens
     values: dict[str, Any] = {
-        "max_steps": int(_env("MAX_STEPS", "30") or 30),
+        "max_steps": int(_env("MAX_STEPS", "50") or 50),
         "max_run_tokens": int(_env("MAX_RUN_TOKENS", str(default_cap)) or 0),
         "vision_done_check": _env_bool("VISION_DONE_CHECK", sees_images) and sees_images,
         "vision_per_step": per_step,

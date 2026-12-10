@@ -98,3 +98,52 @@ def test_a_reported_human_check_waits_for_the_operator_when_headed(monkeypatch: 
     assert after.blocked_reason is None and after.stuck and "operator" in history[-1]
     headless = asyncio.run(navigator._after_human_check(SolvedPage(), 1, blocked, {"headless": True}, []))
     assert headless.blocked_reason
+
+
+# ---- never act on the challenge (Phase 5 #16: 28 clicks on 'Press & Hold') ----------------------------------------
+@pytest.mark.parametrize(
+    ("instruction", "description", "refused"),
+    [("Click the 'Press & Hold' button.", "", True),
+     ("Click the button that starts the check.", "Verification button labeled 'Press & Hold' part of a human "
+      "verification challenge.", True),
+     ("Tick the 'I'm not a robot' box", "", True),
+     ("Click the 'Add to cart' button", "'Add to cart' button", False),
+     ("Type %cvv% into the 'Security code' field", "'Security code' text field", False)],
+)  # fmt: skip
+def test_an_action_on_the_challenge_becomes_a_block(instruction: str, description: str, refused: bool) -> None:
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from checkout_navigator.engine.classifier import NextAction, challenge_as_block  # noqa: PLC0415
+
+    target = SimpleNamespace(description=description, selector="xpath=/html/body/div[1]") if description else None
+    after = challenge_as_block(NextAction(instruction=instruction, target=target, reason="r"))
+    assert bool(after.blocked_reason) is refused
+    if refused:
+        assert after.instruction is None and names_human_check(after.blocked_reason)
+
+
+def test_a_model_that_keeps_pressing_the_button_ends_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Headless, no operator: the first decision to press the button ends the run BLOCKED, with no click."""
+    import asyncio  # noqa: PLC0415
+
+    from checkout_navigator.engine import navigator  # noqa: PLC0415
+    from checkout_navigator.engine.archetype import EntryClassification, SiteArchetype  # noqa: PLC0415
+    from checkout_navigator.engine.cdp_guard import Observation  # noqa: PLC0415
+    from checkout_navigator.engine.classifier import NextAction  # noqa: PLC0415
+    from checkout_navigator.engine.run_guard import RunGuard  # noqa: PLC0415
+
+    async def press(*_args: object) -> NextAction:
+        return NextAction(instruction="Click the 'Press & Hold' button.", reason="human verification")
+
+    async def nothing(*_a: object, **_k: object) -> None:
+        return None
+
+    monkeypatch.setattr(navigator, "determine_next_step", press)
+    monkeypatch.setattr(navigator, "snapshot", nothing)
+    entry = EntryClassification(archetype=SiteArchetype.CATALOG_RETAIL, reasoning="a store")
+    context = {"headless": True, "hints": {}, "guard": RunGuard()}
+    history: list[str] = []
+    observed = Observation(actions=[], dom={"controls": []}, url="https://shop.example/p/1")
+    decision, result = asyncio.run(navigator._decide(None, SolvedPage(), 1, observed, context, entry, history))
+    assert decision is None and result is not None and result["status"] == "BLOCKED"
+    assert "bot check" in result["reason"] and "refused" in history[0]
