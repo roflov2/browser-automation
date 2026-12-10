@@ -79,3 +79,29 @@ def test_one_where_an_option_was_chosen_may_be() -> None:
     quick.record(NextAction(instruction="Click 'Close'"), "step 5: Click 'Close' -> ok (closed a dialog; same page)",
                  None)  # fmt: skip
     assert not quick.refused(_choose("1"))
+
+
+# ---- Phase 6 #14: the memory refused an added product, a product link (36 times) and a size choice (14 steps) ----
+def test_a_panel_whose_add_took_may_be_opened_again() -> None:
+    quick = QuickViews()
+    quick.record(_choose("1"), "step 3: Click the 'Choose' button -> ok (opened a dialog; same page)", None)
+    added = Observation(dom={"controls": [], "overlay": True, "added_to_cart": "Added to bag"})
+    quick.record(NextAction(instruction="Click the 'Add to Bag' button"), "step 4: Click the 'Add to Bag' button -> ok",
+                 added)  # fmt: skip
+    quick.record(NextAction(instruction="Click 'Close'"), "step 5: Click 'Close' -> ok (closed a dialog; same page)",
+                 None)  # fmt: skip
+    assert not quick.refused(_choose("1"))
+
+
+def test_a_product_link_and_an_option_are_never_refused() -> None:
+    link = NextAction(instruction="Click the 'View Baby Short Sleeve Print Tee' link",
+                      target=SimpleNamespace(selector="xpath=/html[1]/body[1]/a[3]",
+                                             description="'View Baby Short Sleeve Print Tee' link ($6.00)"))  # fmt: skip
+    size = NextAction(instruction="Click the '10' option", target=SimpleNamespace(
+        selector="xpath=/html[1]/body[1]/button[2]", description="'Size' option '10' (not selected)"))  # fmt: skip
+    for opener in (link, size):
+        quick = QuickViews()
+        quick.record(opener, "step 3: -> ok (opened a dialog; same page)", None)
+        quick.record(NextAction(instruction="Click 'Close'"), "step 4: Click 'Close' -> ok (closed a dialog; same page)",
+                     None)  # fmt: skip
+        assert not quick.refused(opener, observed=_drawer())

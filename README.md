@@ -26,7 +26,7 @@ python -m checkout_navigator.preflight              # Chrome, profile and one ti
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--url` | (required) | Where to start |
-| `--max-steps` | 30 (`MAX_STEPS`) | Step budget |
+| `--max-steps` | 50 (`MAX_STEPS`) | Step budget |
 | `--headless` | off (`HEADLESS`) | Run Chrome without a window |
 | `--profile-dir` | `.chrome-profile/` (`CHROME_PROFILE_DIR`) | Persistent Chrome profile, so a sign-in is kept between runs |
 | `--keep-site-data` | off (`CLEAR_SITE_DATA`) | Keep the start site's cookies and storage from earlier runs (by default they are cleared, so an old cart is gone) |
@@ -146,8 +146,8 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 
 | Setting | Default | Variables |
 | --- | --- | --- |
-| Step budget | 30 | `MAX_STEPS` |
-| Token budget per run | 200,000, or 250,000 with `VISION_PER_STEP` on (0: no cap) | `MAX_RUN_TOKENS` |
+| Step budget | 50 | `MAX_STEPS` |
+| Token budget per run | 350,000, or 400,000 with `VISION_PER_STEP` on (0: no cap) | `MAX_RUN_TOKENS` |
 | Screenshot check before DONE | on with Azure and GovAI; with Together only if `TOGETHER_VISION=1`. One full-detail screenshot call (~1.1k tokens) asks whether the payment step is open; it can veto a DONE the page signals gave (3 times a run at most) or confirm one they missed (`confirmed_by` in the result: `dom`, `dom+vision`, `vision`). `python -m checkout_navigator.vision_replay` replays it on saved runs | `VISION_DONE_CHECK` |
 | Screenshot in each decision | off. `1`: every step (~1.1k tokens a step); `auto`: only with a dialog open, a page held in a frame, a click that changed nothing, a form, address or cart step, or a stuck model. `VISION_STEP_SCALE=0.71` sends it ~1024 px wide | `VISION_PER_STEP`, `VISION_STEP_SCALE` |
 | Element list per step | `dom`: built from the page scan with no model call (`stagehand`: Stagehand's observe(), which sends the accessibility tree to the model) | `OBSERVE_MODE` |
@@ -157,8 +157,9 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Model | `google/gemini-3.8-flash` | `NAVIGATOR_MODEL`, `GOOGLE_GENERATIVE_AI_API_KEY` or `MODEL_API_KEY` |
 | Azure OpenAI (replaces the model) | off | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_MANAGED_IDENTITY` |
 | GovAI brokerage (replaces the model; Azure wins if both are set) | off | `GOVAI_API_KEY`, `GOVAI_BASE_URL`, `GOVAI_MODEL` (default `gpt-5.2`), `GOVAI_ROUTE`, `GOVAI_REASONING_EFFORT`, `GOVAI_TIMEZONE`, `GOVAI_TPM_LIMIT`, `GOVAI_RPM_LIMIT` |
-| Model provider, explicitly | first one configured: Azure, GovAI, Together, Stagehand | `LLM_PROVIDER` (`azure`, `govai`, `together`, `stagehand`) |
+| Model provider, explicitly | first one configured: local (`LOCAL=true`), Azure, GovAI, Together, Stagehand | `LLM_PROVIDER` (`local`, `azure`, `govai`, `together`, `stagehand`) |
 | Together AI (replaces the model; Azure and GovAI win if set) | off | `TOGETHER_API_KEY`, `TOGETHER_MODEL` (default `deepseek-ai/DeepSeek-V4.1-Flash-1017`) |
+| Local model via llama-swap (replaces the model; wins over Azure and Together) | off | `LOCAL=true`, `LOCAL_LLM_URL` (default `http://127.0.0.1:9292/v1`), `LOCAL_MODEL` (default `qwen4-35b-fast`), `LOCAL_VISION` (default on), `LOCAL_TIMEOUT_MS` (default 300000), `LOCAL_API_KEY` |
 | Azure rate limits (paced to stay under) | 150,000 tokens/min, 900 requests/min | `AZURE_OPENAI_TPM_LIMIT`, `AZURE_OPENAI_RPM_LIMIT` (0 = no pacing) |
 | Browser | headed, `.chrome-profile/`, no proxy | `HEADLESS`, `CHROME_PATH`, `CHROME_PROFILE_DIR`, `CHROME_ARGS`, `BROWSER_PROXY_SERVER`, `BROWSER_PROXY_BYPASS` |
 | Clear the start site's data before the run | on | `CLEAR_SITE_DATA` (`0` keeps it; CLI `--keep-site-data`) |
@@ -222,6 +223,22 @@ python main.py --url https://shop.example.com.au
 ```
 
 The model must support Together's `json_schema` response format. Step 0 sends a screenshot, so a text-only model fails that call; the run then carries on without the Step-0 classification.
+
+### Local model (llama-swap)
+
+`checkout_navigator/engine/local_llm.py` sends every model call to a local OpenAI-compatible server, such as llama-swap in front of llama-server. It uses the `openai` SDK with `base_url` and reuses the Azure adapter the same way Together does. `LOCAL=true` takes priority over Azure, Together and Gemini. Set `LOCAL=false` to switch back.
+
+```bash
+pip install -r requirements-local.txt
+export LOCAL=true                 # LOCAL_LLM_URL=http://127.0.0.1:9292/v1 and LOCAL_MODEL=qwen4-35b-fast are the defaults
+python main.py --url https://shop.example.com.au
+```
+
+- Point `LOCAL_LLM_URL` at llama-swap's listener port, not the llama-server port behind it. llama-swap starts or swaps the server named by `LOCAL_MODEL`.
+- `qwen4-35b-fast` (reasoning off) suits the per-step decisions. `qwen4-35b` (thinking) works too but takes longer per step.
+- Each call can take up to `LOCAL_TIMEOUT_MS` (default 300 s) to cover cold swaps and long prefills.
+- Screenshot calls (the Step-0 classification and the DONE check) need the vision projector (mmproj). Set `LOCAL_VISION=0` if the model has none.
+- The server must accept the `json_schema` response format (recent llama-server builds do).
 
 ## Code layout
 

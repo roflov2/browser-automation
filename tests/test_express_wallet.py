@@ -51,3 +51,29 @@ def test_the_target_observe_matched_counts_too() -> None:
 )
 def test_the_shops_own_checkout_is_not(instruction: str) -> None:
     refuse_express_wallet(instruction, None)
+
+
+@pytest.mark.parametrize(
+    ("instruction", "description"),
+    [
+        # Phase 6 #2: the block the button sits in is not the button (three sites in the rerun).
+        ("Click the 'CHECKOUT SECURELY' button for 'Express Checkout $19.99'",
+         "'CHECKOUT SECURELY' button for 'Express Checkout $19.99'"),
+        ("Click the 'CHECKOUT' button for 'By paying with my card, I agree to the PayPal Privacy Statem $70.00'",
+         "'CHECKOUT' button for 'By paying with my card, I agree to the PayPal Privacy Statem $70.00'"),
+        ("Click the first button in the cart", "'Checkout Securely' button for 'Express Checkout $270.99'"),
+    ],
+)  # fmt: skip
+def test_the_context_label_is_not_the_control(instruction: str, description: str) -> None:
+    refuse_express_wallet(instruction, SimpleNamespace(description=description))
+
+
+def test_a_wallet_named_in_the_target_is_still_refused() -> None:
+    target = SimpleNamespace(description="'PayPal Checkout' button for 'Order summary $70.00'")
+    with pytest.raises(SelfExplainedRefusal, match="express"):
+        refuse_express_wallet("Click the first button in the cart", target)
+
+
+def test_a_wallet_matched_for_a_checkout_label_is_still_refused() -> None:
+    with pytest.raises(SelfExplainedRefusal, match="express"):
+        refuse_express_wallet("Click the 'Checkout' button", SimpleNamespace(description="'PayPal Checkout' button"))

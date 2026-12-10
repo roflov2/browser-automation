@@ -28,7 +28,7 @@ from checkout_navigator.engine.govai_llm import (
 )
 
 MODEL_ENV = (
-    "LLM_PROVIDER", "GOVAI_API_KEY", "GOVAI_BASE_URL", "GOVAI_MODEL", "GOVAI_ROUTE", "GOVAI_REASONING_EFFORT",
+    "LOCAL", "LLM_PROVIDER", "GOVAI_API_KEY", "GOVAI_BASE_URL", "GOVAI_MODEL", "GOVAI_ROUTE", "GOVAI_REASONING_EFFORT",
     "GOVAI_TIMEZONE", "GOVAI_TPM_LIMIT", "GOVAI_RPM_LIMIT", "TOGETHER_API_KEY", "AZURE_OPENAI_ENDPOINT",
     "AZURE_OPENAI_DEPLOYMENT", "VISION_PER_STEP", "VISION_DONE_CHECK",
 )  # fmt: skip
@@ -78,6 +78,9 @@ def test_precedence_and_explicit_choice(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4o")
     llm = load_config().llm
     assert llm.azure is not None and llm.govai is None  # Azure beats GovAI
+    monkeypatch.setenv("LOCAL", "true")
+    llm = load_config().llm
+    assert llm.local is not None and llm.callback is llm.local  # LOCAL=true beats everything
     monkeypatch.setenv("LLM_PROVIDER", "govai")
     llm = load_config().llm
     assert llm.govai is not None and llm.azure is None and llm.together is None

@@ -117,3 +117,27 @@ def test_the_order_email_is_not_a_sign_up_but_the_band_still_is(tmp_path: Path, 
                    next(c for c in fields if "Your email" in c["label"]))  # fmt: skip
     assert not order.get("newsletter")
     assert band.get("newsletter")
+
+
+# The checkout's 'enter your email -> Next' step (Phase 5 #15): its text says 'help you sign up', its email has no
+# `required`, and the order summary is a sibling column. Both controls were tagged as a newsletter and refused 9 times.
+GUEST_EMAIL = """<!doctype html><html><body><div class="checkout"><div class="main"><h1>Guest Checkout</h1>
+<ol class="progress"><li>1. Order Details</li><li>2. Payment</li></ol>
+<div class="identify"><p>Let's get started! Enter your email address so we can find your account (if you have one) or
+help you sign up (it's easy, we promise!).</p><input type="email" placeholder="Enter your email address">
+<button>Next</button><p>This site is protected by reCAPTCHA.</p></div></div>
+<div class="side"><h2>Order Summary</h2><p>Subtotal $32.00</p><p>Total $32.00</p><button>My Bag - 2 items</button></div>
+</div></body></html>"""
+
+
+@needs_chrome
+@pytest.mark.parametrize("folder", ["checkout", "account"])
+def test_the_checkout_s_email_step_is_not_a_sign_up(tmp_path: Path, folder: str) -> None:
+    where = tmp_path / folder
+    where.mkdir()
+    dom = on_page(GUEST_EMAIL, where, scan_dom)
+    email = next(c for c in dom["controls"] if c.get("tag") == "input")
+    step = next(c for c in dom["controls"] if c.get("text") == "Next")
+    assert not email.get("newsletter") and not step.get("newsletter")
+    observed = Observation(dom=dom, url="https://shop.example/en-au/checkout/")
+    refuse_newsletter("Type %email% into the 'Enter your email address' field", None, observed)

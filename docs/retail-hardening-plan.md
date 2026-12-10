@@ -2,7 +2,7 @@
 
 Goal: any CATALOG_RETAIL site reaches the payment wall (`DONE`), or stops for a reason that is genuinely the site's
 (sign-in with no guest path, CAPTCHA, item not sold online). It must never stop for a reason that is ours: a loop, a
-misread page or a broken model answer. We get there by running the 48 Australian retail sites below one at a time,
+misread page or a broken model answer. We get there by running the 50 Australian retail sites below one at a time,
 diagnosing every failure from what the run recorded, and fixing it **generically**.
 
 This plan is written for the agent doing the work (Claude), and for the user reviewing it.
@@ -67,19 +67,18 @@ point is a baseline and a failure census, not an early win.
 python -m checkout_navigator.preflight && while read -r url; do python main.py --url "$url"; done < docs/retail-sites.txt
 ```
 
-`docs/retail-sites.txt` holds the 48 URLs below (liquor sites left out). Expected outcomes are set **before** running, so a "correct
+`docs/retail-sites.txt` holds the 50 URLs below (liquor sites left out). Expected outcomes are set **before** running, so a "correct
 block" isn't mistaken for a bug, and a bug isn't excused as a block:
 
 | Expectation | Sites | Why |
 | --- | --- | --- |
-| DONE expected | Bunnings, Kmart, JB Hi-Fi, Big W, Harvey Norman, Officeworks, Target, Kogan, Chemist Warehouse, Myer, IKEA, The Good Guys, Supercheap Auto, The Iconic, EB Games, Spotlight, David Jones, Rebel, ASOS, Cotton On, BCF, Fantastic Furniture, Priceline, Booktopia, Best & Less, Mecca, City Beach, HP, Forever New, Adore Beauty, Bonds, SurfStitch, Sephora, Jeanswest, Showpo, Nourished Life, Birdsnest, Marks & Spencer, Beserk, Anaconda, Microsoft | Standard browse → product → cart → guest checkout |
-| Step 0 decides | Woolworths, Coles | Grocery: an address or delivery slot comes first. Expected to be classed LOCATION_DELIVERY; if it's classed CATALOG_RETAIL, the retail profile must still cope with "set your delivery address" |
-| Legit BLOCKED acceptable | Amazon Australia (sign-in with no guest checkout), Ozsale (members only) | Success = `BLOCKED` with an honest reason inside 8 steps, not 30 steps of wandering |
-| Probably not completable | Vistaprint (design editor before cart), GraysOnline (auctions), Catch (stopped trading in 2025) | Success = a correct early stop. Catch is a check that a dead site ends quickly |
+| DONE expected | Bunnings, Bed Bath N' Table †, JB Hi-Fi, Toyworld †, Microsoft, Harvey Norman, Officeworks, Kitchen Warehouse †, Petbarn ‡, Chemist Warehouse, Myer, IKEA, The Good Guys, Supercheap Auto, Platypus †, EB Games, Spotlight, David Jones, Rebel, Cotton On, BCF, Fantastic Furniture, Priceline, Booktopia, Best & Less, City Beach, HP, Forever New, Oz Hair & Beauty †, Bonds, SurfStitch, Sephora, Jeanswest, Showpo, Nourished Life, Birdsnest, Marks & Spencer, Beserk, Anaconda, Dymocks †, Bing Lee †, Appliances Online †, Baby Bunting †, Kathmandu †, Lorna Jane ‡, Peter Alexander †, Country Road †, Freedom †, Universal Store †, Lovisa † | Standard browse → product → cart → guest checkout |
 
-Budget for Phase 1: 48 runs × ≤200k = **≤9.6M tokens** worst case. Average runs should land near 100k.
+† New to the list on 2026-12-09, with no runs in the ledger yet. ‡ New since Phase 7 (2026-12-10): Petbarn and Lorna Jane replace Kogan (the user's call) and Decathlon (its checkout needs an account: a genuine login BLOCKED in both Phase 7 runs). Both reached DONE as guests in the 2026-12-08 held-out runs, but not yet on this list: the next batch is their first run here. Dropped on the same day: Amazon Australia, Woolworths, Kmart, Big W, Coles, Target, Catch, The Iconic, ASOS, Mecca, Ozsale, Adore Beauty, Vistaprint and GraysOnline.
 
-Exit: 48 ledger rows, and a census table in the ledger that counts runs by `failure_stage` × diagnosis category.
+Budget for Phase 1: 50 runs × ≤200k = **≤10M tokens** worst case. Average runs should land near 100k.
+
+Exit: 50 ledger rows, and a census table in the ledger that counts runs by `failure_stage` × diagnosis category.
 
 ## Phase 2: diagnose and fix, one failure class at a time
 
@@ -175,11 +174,11 @@ New classes found in Phase 1 are added to this list with the sites that show the
 | Phase | Runs | Cap |
 | --- | --- | --- |
 | 0 | preflight + 1 Myer run | ~0.2M |
-| 1 | 48 | ≤ 9.6M |
+| 1 | 50 | ≤ 10M |
 | 2 | ≤ 3 per failing site, ~25 sites | ≤ 15M |
 | 3 | regression + 82 confidence + 5 held-out | ≤ 20M |
 
-If the campaign passes **30M tokens**, stop and report the ledger before going on.
+If the campaign passes **100M tokens**, stop and report the ledger before going on.
 
 ## Decisions (2026-12-02)
 
