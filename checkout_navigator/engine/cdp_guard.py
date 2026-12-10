@@ -319,7 +319,7 @@ def keep_loopback_off_proxy() -> None:
 async def open_session(config: NavigatorConfig) -> AsyncIterator[tuple[Any, Any, Any]]:
     """Launch local Chrome on the persistent profile and a Stagehand client on it. Yields (stagehand, page, llm).
 
-    `llm` is the session's `AzureLLM` when Azure OpenAI or Together AI is configured (the decision and Step-0 calls go to it
+    `llm` is the session's `AzureLLM` when Azure OpenAI, GovAI or Together AI is configured (the decision and Step-0 calls go to it
     directly, without Stagehand's accessibility snapshot), else None.
     """
     keep_loopback_off_proxy()
@@ -358,15 +358,20 @@ async def _close_quietly(resource: Any) -> None:
 
 
 async def _model_options(config: NavigatorConfig, stack: contextlib.AsyncExitStack) -> tuple[dict[str, Any], Any]:
-    """Stagehand's model arguments: the Azure OpenAI callback when AZURE_OPENAI_ENDPOINT is set, else the Together AI
-    callback when TOGETHER_API_KEY is set, else a model name. Also returns the callback itself (an `AzureLLM`, or None
-    without one), for the calls made outside Stagehand."""
-    azure, together = config.llm.azure, config.llm.together
+    """Stagehand's model arguments: the configured callback provider (Azure OpenAI, GovAI or Together AI; see
+    config.LLMConfig.callback), else a model name. Also returns the callback itself (an `AzureLLM`, or None without
+    one), for the calls made outside Stagehand."""
+    azure, govai, together = config.llm.azure, config.llm.govai, config.llm.together
     if azure is not None:
         from checkout_navigator.engine.azure_llm import open_azure_llm  # noqa: PLC0415 - optional extras
 
         llm = await stack.enter_async_context(open_azure_llm(azure))
         log.info("Model: Azure OpenAI deployment %s", azure.deployment)
+    elif govai is not None:
+        from checkout_navigator.engine.govai_llm import open_govai_llm  # noqa: PLC0415 - keeps start-up light
+
+        llm = await stack.enter_async_context(open_govai_llm(govai))
+        log.info("Model: GovAI %s (%s)", govai.model, govai.url)
     elif together is not None:
         from checkout_navigator.engine.together_llm import open_together_llm  # noqa: PLC0415 - optional extras
 

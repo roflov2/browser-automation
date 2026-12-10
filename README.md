@@ -11,7 +11,7 @@ Requires Python 3.11+ and Google Chrome or Chromium.
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt          # or: pip install -e .
-cp .env.example .env                     # then set GOOGLE_GENERATIVE_AI_API_KEY (or Azure / Together AI, below)
+cp .env.example .env                     # then set GOOGLE_GENERATIVE_AI_API_KEY (or Azure / GovAI / Together AI, below)
 ```
 
 ## Usage
@@ -148,7 +148,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | --- | --- | --- |
 | Step budget | 30 | `MAX_STEPS` |
 | Token budget per run | 200,000, or 250,000 with `VISION_PER_STEP` on (0: no cap) | `MAX_RUN_TOKENS` |
-| Screenshot check before DONE | on with Azure; with Together only if `TOGETHER_VISION=1`. One full-detail screenshot call (~1.1k tokens) asks whether the payment step is open; it can veto a DONE the page signals gave (3 times a run at most) or confirm one they missed (`confirmed_by` in the result: `dom`, `dom+vision`, `vision`). `python -m checkout_navigator.vision_replay` replays it on saved runs | `VISION_DONE_CHECK` |
+| Screenshot check before DONE | on with Azure and GovAI; with Together only if `TOGETHER_VISION=1`. One full-detail screenshot call (~1.1k tokens) asks whether the payment step is open; it can veto a DONE the page signals gave (3 times a run at most) or confirm one they missed (`confirmed_by` in the result: `dom`, `dom+vision`, `vision`). `python -m checkout_navigator.vision_replay` replays it on saved runs | `VISION_DONE_CHECK` |
 | Screenshot in each decision | off. `1`: every step (~1.1k tokens a step); `auto`: only with a dialog open, a page held in a frame, a click that changed nothing, a form, address or cart step, or a stuck model. `VISION_STEP_SCALE=0.71` sends it ~1024 px wide | `VISION_PER_STEP`, `VISION_STEP_SCALE` |
 | Element list per step | `dom`: built from the page scan with no model call (`stagehand`: Stagehand's observe(), which sends the accessibility tree to the model) | `OBSERVE_MODE` |
 | Delivery address | `1 Jeffcott Place, Latham ACT 2615`, typed as `%address%`; its parts (`%street_address%`, `%suburb%`, `%postcode%`, state `ACT`) are read from it for forms with no lookup | `DEFAULT_ADDRESS` |
@@ -156,7 +156,9 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Placeholder shopper | Alex Testbooking, `tester900010@yahoo.com` (a real inbox, for one-time codes), `0491 570 156` (ACMA fictional range) | `PERSONA_<FIELD>` |
 | Model | `google/gemini-3.8-flash` | `NAVIGATOR_MODEL`, `GOOGLE_GENERATIVE_AI_API_KEY` or `MODEL_API_KEY` |
 | Azure OpenAI (replaces the model) | off | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_MANAGED_IDENTITY` |
-| Together AI (replaces the model; Azure wins if both are set) | off | `TOGETHER_API_KEY`, `TOGETHER_MODEL` (default `deepseek-ai/DeepSeek-V4.1-Flash-1017`) |
+| GovAI brokerage (replaces the model; Azure wins if both are set) | off | `GOVAI_API_KEY`, `GOVAI_BASE_URL`, `GOVAI_MODEL` (default `gpt-5.2`), `GOVAI_ROUTE`, `GOVAI_REASONING_EFFORT`, `GOVAI_TIMEZONE`, `GOVAI_TPM_LIMIT`, `GOVAI_RPM_LIMIT` |
+| Model provider, explicitly | first one configured: Azure, GovAI, Together, Stagehand | `LLM_PROVIDER` (`azure`, `govai`, `together`, `stagehand`) |
+| Together AI (replaces the model; Azure and GovAI win if set) | off | `TOGETHER_API_KEY`, `TOGETHER_MODEL` (default `deepseek-ai/DeepSeek-V4.1-Flash-1017`) |
 | Azure rate limits (paced to stay under) | 150,000 tokens/min, 900 requests/min | `AZURE_OPENAI_TPM_LIMIT`, `AZURE_OPENAI_RPM_LIMIT` (0 = no pacing) |
 | Browser | headed, `.chrome-profile/`, no proxy | `HEADLESS`, `CHROME_PATH`, `CHROME_PROFILE_DIR`, `CHROME_ARGS`, `BROWSER_PROXY_SERVER`, `BROWSER_PROXY_BYPASS` |
 | Clear the start site's data before the run | on | `CLEAR_SITE_DATA` (`0` keeps it; CLI `--keep-site-data`) |
@@ -193,6 +195,22 @@ Requirements:
 - The signed-in identity needs the *Cognitive Services OpenAI User* role on the resource.
 - The deployment must accept JSON-schema response formats: gpt-4o 2024-08-06 or later, with API version 2024-08-01-preview or later.
 
+### GovAI AI brokerage
+
+`checkout_navigator/engine/govai_llm.py` plugs the GovAI brokerage in through Stagehand's LLM callback. GovAI serves gpt-5.2 on its onshore reserved route through the OpenAI **Responses** API (`POST {GOVAI_BASE_URL}/azure-openai/onshore/reserved/v1/responses`, `Authorization: Bearer GOVAI_API_KEY`), so the module turns each chat request into a Responses request (user text and screenshots as `input_text` / `input_image`, the JSON schema as `text.format`) and the reply back into a chat completion. Everything else is the Azure adapter: schema repair, the re-ask, retries, token counting, and the direct decision, Step-0 and screenshot-check calls. It uses only the standard library.
+
+```bash
+pip install -r requirements-govai.txt   # optional: only adds jsonschema, for the schema check
+export GOVAI_API_KEY=... GOVAI_BASE_URL=https://<govai-brokerage-host>
+python -m checkout_navigator.preflight   # one tiny call: checks the key, the route and the access window
+python main.py --url https://shop.example.com.au
+```
+
+- **Access window.** The onshore reserved route only answers our organisation from 7pm to 7am. Outside those hours it returns `403 OrgAccessRestricted`; that is logged with the window and not retried. A run started outside the window (on `GOVAI_TIMEZONE`'s clock, `Australia/Sydney` by default) logs a warning first.
+- **Reasoning.** `GOVAI_REASONING_EFFORT` (`none`, `low`, `medium`, `high`) is sent as `reasoning.effort`. gpt-5.2 only accepts a temperature without reasoning, so Stagehand's temperature is sent only when it is unset or `none`.
+- **Rate limits.** Not paced unless you set `GOVAI_TPM_LIMIT` / `GOVAI_RPM_LIMIT`; a 429 is retried as the endpoint asks.
+- Stop sequences are not part of the Responses API and are left out.
+
 ### Together AI
 
 `checkout_navigator/engine/together_llm.py` plugs Together AI in the same way, through Stagehand's LLM callback, using the `together` SDK. Together's chat completions take the same request shape as OpenAI's, so it reuses the Azure adapter: schema repair, the re-ask, retries, token counting and the direct decision and Step-0 calls all work as above. Calls are not paced (there is no TPM/RPM setting); a 429 is retried as the endpoint asks.
@@ -210,7 +228,7 @@ The model must support Together's `json_schema` response format. Step 0 sends a 
 ```
 main.py                     # entry point: python main.py --url ...
 checkout_navigator/
-├── config.py               # defaults, env/.env loading, Azure and Together settings, system prompt
+├── config.py               # defaults, env/.env loading, Azure, GovAI and Together settings, system prompt
 ├── site_hints.yaml         # optional per-domain timing / never-click data
 ├── run.py                  # CLI: parse --url, open the session, run the loop, print the status
 ├── preflight.py            # Chrome, profile and one tiny model call, checked before a run
@@ -225,6 +243,7 @@ checkout_navigator/
     ├── classifier.py       # is_at_checkout (no model call) and determine_next_step (one model call)
     ├── cdp_guard.py        # frame retries, waits, profile-lock cleanup, DOM hashing, cdp_act and the payment brake
     ├── azure_llm.py        # Azure OpenAI as Stagehand's LLM callback
+    ├── govai_llm.py        # the GovAI brokerage (Responses API) as Stagehand's LLM callback (reuses the Azure adapter)
     └── together_llm.py     # Together AI as Stagehand's LLM callback (reuses the Azure adapter)
 ```
 

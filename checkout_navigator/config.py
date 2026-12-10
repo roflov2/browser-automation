@@ -24,6 +24,10 @@ DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
 DEFAULT_AZURE_TPM = 150_000  # the deployment's rate limit (tokens per minute)
 DEFAULT_AZURE_RPM = 900  # the deployment's rate limit (requests per minute)
 DEFAULT_TOGETHER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+DEFAULT_GOVAI_MODEL = "gpt-5.2"
+DEFAULT_GOVAI_ROUTE = "/azure-openai/onshore/reserved/v1/responses"
+DEFAULT_GOVAI_TIMEZONE = "Australia/Sydney"  # the clock the onshore reserved route's 7pm-7am window runs on
+LLM_PROVIDERS = ("azure", "govai", "together", "stagehand")
 LLM_TIMEOUT_MS = 90_000  # Stagehand timeouts are in milliseconds
 
 # Placeholder shopper typed into contact / passenger / guest forms. The email is a real-looking mailbox on a
@@ -122,23 +126,54 @@ class TogetherConfig:
 
 
 @dataclass(frozen=True)
+class GovAIConfig:
+    """The GovAI AI brokerage's Responses API, with an API key. Setting it replaces the model name below.
+
+    The onshore reserved route only answers our organisation from 7pm to 7am (`timezone`); outside that window it
+    returns 403 OrgAccessRestricted.
+    """
+
+    api_key: str
+    base_url: str
+    model: str = DEFAULT_GOVAI_MODEL
+    route: str = DEFAULT_GOVAI_ROUTE
+    reasoning_effort: str | None = None  # sent as reasoning.effort when set; temperature is then left out
+    timezone: str = DEFAULT_GOVAI_TIMEZONE
+    tokens_per_minute: int = 0  # the brokerage's rate limits, if known; 0 is not paced
+    requests_per_minute: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.base_url.startswith(("https://", "http://")):
+            raise ConfigError(f"GOVAI_BASE_URL must be an http(s):// URL, not {self.base_url!r}")
+        if not self.route.startswith("/"):
+            raise ConfigError(f"GOVAI_ROUTE must start with '/': {self.route!r}")
+
+    @property
+    def url(self) -> str:
+        return f"{self.base_url.rstrip('/')}{self.route}"
+
+
+@dataclass(frozen=True)
 class LLMConfig:
     model: str = DEFAULT_MODEL
     api_key: str | None = None
     timeout_ms: int = LLM_TIMEOUT_MS
     azure: AzureConfig | None = None  # when set, every model call goes to the Azure deployment instead
     together: TogetherConfig | None = None  # when set (and Azure is not), every model call goes to Together AI
+    govai: GovAIConfig | None = None  # when set, every model call goes to the GovAI brokerage
 
     @property
-    def callback(self) -> AzureConfig | TogetherConfig | None:
-        """The provider reached through Stagehand's LLM callback, if any: Azure first, then Together."""
-        return self.azure or self.together
+    def callback(self) -> AzureConfig | GovAIConfig | TogetherConfig | None:
+        """The provider reached through Stagehand's LLM callback, if any (load_config sets at most one)."""
+        return self.azure or self.govai or self.together
 
     @property
     def description(self) -> str:
         """The model, as the run log names it."""
         if self.azure:
             return f"Azure deployment {self.azure.deployment} ({self.azure.endpoint})"
+        if self.govai:
+            return f"GovAI {self.govai.model} ({self.govai.url})"
         if self.together:
             return f"Together AI {self.together.model}"
         return self.model
@@ -256,6 +291,73 @@ class NavigatorConfig:
         }
 
 
+def _azure_config() -> AzureConfig | None:
+    endpoint = _env("AZURE_OPENAI_ENDPOINT")
+    if not endpoint:
+        return None
+    return AzureConfig(
+        endpoint=endpoint,
+        deployment=_env("AZURE_OPENAI_DEPLOYMENT") or "",
+        api_version=_env("AZURE_OPENAI_API_VERSION", DEFAULT_AZURE_API_VERSION) or DEFAULT_AZURE_API_VERSION,
+        managed_identity=_env_bool("AZURE_OPENAI_MANAGED_IDENTITY", False),
+        tokens_per_minute=int(_env("AZURE_OPENAI_TPM_LIMIT", str(DEFAULT_AZURE_TPM)) or 0),
+        requests_per_minute=int(_env("AZURE_OPENAI_RPM_LIMIT", str(DEFAULT_AZURE_RPM)) or 0),
+    )
+
+
+def _govai_config() -> GovAIConfig | None:
+    api_key = _env("GOVAI_API_KEY")
+    if not api_key or api_key == "your-api-key-here":
+        return None
+    base_url = _env("GOVAI_BASE_URL")
+    if not base_url:
+        raise ConfigError("GOVAI_BASE_URL is required when GOVAI_API_KEY is set")
+    effort = (_env("GOVAI_REASONING_EFFORT") or "").lower() or None
+    return GovAIConfig(
+        api_key=api_key,
+        base_url=base_url,
+        model=_env("GOVAI_MODEL", DEFAULT_GOVAI_MODEL) or DEFAULT_GOVAI_MODEL,
+        route=_env("GOVAI_ROUTE", DEFAULT_GOVAI_ROUTE) or DEFAULT_GOVAI_ROUTE,
+        reasoning_effort=effort,
+        timezone=_env("GOVAI_TIMEZONE", DEFAULT_GOVAI_TIMEZONE) or DEFAULT_GOVAI_TIMEZONE,
+        tokens_per_minute=int(_env("GOVAI_TPM_LIMIT", "0") or 0),
+        requests_per_minute=int(_env("GOVAI_RPM_LIMIT", "0") or 0),
+    )
+
+
+def _together_config() -> TogetherConfig | None:
+    api_key = _env("TOGETHER_API_KEY")
+    if not api_key:
+        return None
+    return TogetherConfig(
+        api_key=api_key, model=_env("TOGETHER_MODEL", DEFAULT_TOGETHER_MODEL) or DEFAULT_TOGETHER_MODEL
+    )
+
+
+def _callback_provider() -> dict[str, Any]:
+    """The one callback provider to use, as LLMConfig keyword arguments ({} for Stagehand's own model).
+
+    LLM_PROVIDER (azure, govai, together or stagehand) picks one explicitly; its settings must then be present.
+    Without it, the first one configured wins: Azure, then GovAI, then Together.
+    """
+    builders = {"azure": _azure_config, "govai": _govai_config, "together": _together_config}
+    chosen = (_env("LLM_PROVIDER") or "").lower()
+    if chosen and chosen not in LLM_PROVIDERS:
+        raise ConfigError(f"LLM_PROVIDER must be one of {', '.join(LLM_PROVIDERS)}, not {chosen!r}")
+    if chosen == "stagehand":
+        return {}
+    if chosen:
+        provider = builders[chosen]()
+        if provider is None:
+            needs = {"azure": "AZURE_OPENAI_ENDPOINT", "govai": "GOVAI_API_KEY", "together": "TOGETHER_API_KEY"}
+            raise ConfigError(f"LLM_PROVIDER={chosen} needs {needs[chosen]}")
+        return {chosen: provider}
+    for name, build in builders.items():
+        if (provider := build()) is not None:
+            return {name: provider}
+    return {}
+
+
 def load_config(**overrides: Any) -> NavigatorConfig:
     """Defaults, then environment / `.env`, then explicit keyword overrides (from the CLI)."""
     _load_dotenv()
@@ -272,28 +374,7 @@ def load_config(**overrides: Any) -> NavigatorConfig:
     model = _env("NAVIGATOR_MODEL") or _env("GEMINI_MODEL")
     if model and "/" not in model:
         model = f"google/{model}"
-    endpoint = _env("AZURE_OPENAI_ENDPOINT")
-    azure = (
-        AzureConfig(
-            endpoint=endpoint,
-            deployment=_env("AZURE_OPENAI_DEPLOYMENT") or "",
-            api_version=_env("AZURE_OPENAI_API_VERSION", DEFAULT_AZURE_API_VERSION) or DEFAULT_AZURE_API_VERSION,
-            managed_identity=_env_bool("AZURE_OPENAI_MANAGED_IDENTITY", False),
-            tokens_per_minute=int(_env("AZURE_OPENAI_TPM_LIMIT", str(DEFAULT_AZURE_TPM)) or 0),
-            requests_per_minute=int(_env("AZURE_OPENAI_RPM_LIMIT", str(DEFAULT_AZURE_RPM)) or 0),
-        )
-        if endpoint
-        else None
-    )
-    together_key = _env("TOGETHER_API_KEY")
-    together = (
-        TogetherConfig(
-            api_key=together_key, model=_env("TOGETHER_MODEL", DEFAULT_TOGETHER_MODEL) or DEFAULT_TOGETHER_MODEL
-        )
-        if together_key and azure is None
-        else None
-    )
-    llm = LLMConfig(model=model or DEFAULT_MODEL, api_key=api_key, azure=azure, together=together)
+    llm = LLMConfig(model=model or DEFAULT_MODEL, api_key=api_key, **_callback_provider())
 
     chrome = _env("CHROME_PATH")
     browser = BrowserConfig(
@@ -306,12 +387,16 @@ def load_config(**overrides: Any) -> NavigatorConfig:
         chrome_args=tuple((_env("CHROME_ARGS") or "").split()),
     )
 
-    sees_images = azure is not None or (together is not None and _env_bool("TOGETHER_VISION", False))
+    sees_images = (
+        llm.azure is not None
+        or llm.govai is not None
+        or (llm.together is not None and _env_bool("TOGETHER_VISION", False))
+    )
     per_step = (_env("VISION_PER_STEP", "0") or "0").lower()
     if per_step not in ("0", "1", "auto"):
         raise ConfigError(f"VISION_PER_STEP must be 0, 1 or auto, not {per_step!r}")
     if per_step != "0" and not sees_images:
-        log.warning("VISION_PER_STEP=%s needs a model that takes images (Azure, or Together with TOGETHER_VISION=1); "
+        log.warning("VISION_PER_STEP=%s needs a model that takes images (Azure, GovAI, or Together with TOGETHER_VISION=1); "
                     "off", per_step)  # fmt: skip
         per_step = "0"
     default_cap = VISION_RUN_TOKENS if per_step != "0" else NavigatorConfig.max_run_tokens
