@@ -2,8 +2,8 @@
 
     python -m checkout_navigator.preflight
 
-Exits 0 when every check passes, 1 otherwise. Costs one structured model call (a few hundred tokens) with Azure or
-Together; with Stagehand's own model (Gemini) the model is not checked here.
+Exits 0 when every check passes, 1 otherwise. Costs one structured model call (a few hundred tokens) with Azure,
+GovAI or Together; with Stagehand's own model (Gemini) the model is not checked here.
 """
 
 from __future__ import annotations

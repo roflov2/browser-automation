@@ -1,0 +1,4 @@
+# Optional: the GovAI AI brokerage (checkout_navigator/engine/govai_llm.py) needs nothing beyond the standard library;
+# jsonschema checks answers against their schema before Stagehand does.
+-r requirements.txt
+jsonschema==4.26.0

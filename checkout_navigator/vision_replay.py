@@ -99,13 +99,18 @@ async def _open_llm() -> AsyncIterator[Any]:
 
         async with open_azure_llm(config.llm.azure) as llm:
             yield llm
+    elif config.llm.govai is not None:
+        from checkout_navigator.engine.govai_llm import open_govai_llm  # noqa: PLC0415
+
+        async with open_govai_llm(config.llm.govai) as llm:
+            yield llm
     elif config.llm.together is not None:
         from checkout_navigator.engine.together_llm import open_together_llm  # noqa: PLC0415 - optional extras
 
         async with open_together_llm(config.llm.together) as llm:
             yield llm
     else:
-        raise ConfigError("The replay needs Azure OpenAI (AZURE_OPENAI_ENDPOINT) or Together AI with a vision model")
+        raise ConfigError("The replay needs Azure OpenAI (AZURE_OPENAI_ENDPOINT), GovAI (GOVAI_API_KEY) or Together AI with a vision model")
 
 
 async def replay(selected: list[tuple[dict[str, Any], bool]], llm: Any) -> list[dict[str, Any]]:
