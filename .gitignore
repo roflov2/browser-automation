@@ -7,3 +7,5 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 docs/PRJ1009064_Drip_Pricing_PoC_Report.docx
+*.pptx
+*.ppt
