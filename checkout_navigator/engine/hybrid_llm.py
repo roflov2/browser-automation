@@ -4,7 +4,7 @@
 callback and `structured()` for direct calls), so the rest of the engine treats it like a single adapter unless it
 asks for a specific tier:
 
-- Routine `determine_next_step` calls go to `fast` (e.g. local `qwen4-35b-fast`).
+- Routine `determine_next_step` calls go to `fast` (e.g. a local small MoE model of about 30B parameters).
 - Step-0 archetype classification goes to `fast` when it sees images, else `strong`.
 - Visual payment-wall checks (`vision.py`) go to `strong`.
 - Escalated decisions (stuck, unchanged page, refusal, over stage budget, frame page, or verifying a `BLOCKED`

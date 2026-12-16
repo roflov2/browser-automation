@@ -137,7 +137,7 @@ def test_a_failed_decision_logs_the_error_type(caplog: pytest.LogCaptureFixture)
 
 
 def test_a_decision_without_an_instruction_is_asked_again() -> None:
-    # DeepSeek on Together drops `instruction` and only describes the action in `reason`; clicking the target
+    # Some models on Together drop `instruction` and only describes the action in `reason`; clicking the target
     # instead would loop on a search box that needs typing.
     first = {"target_index": 0, "reason": "The search box needs text; type a product name into it"}
     second = {"target_index": 0, "instruction": "Type 'socks' into the 'Search' field", "reason": "search"}
@@ -163,13 +163,13 @@ def test_an_async_raw_response_is_awaited() -> None:
         async def create(self, **_request: Any) -> Any:
             return AsyncRaw()
 
-    llm = AzureLLM(SimpleNamespace(chat=SimpleNamespace(completions=Completions())), "deepseek")
+    llm = AzureLLM(SimpleNamespace(chat=SimpleNamespace(completions=Completions())), "open-model")
     answer = asyncio.run(llm.structured("system", "user", NextActionModel, "next_action"))
     assert answer.instruction == "Click 'Next'" and llm.total_tokens == 120
 
 
 def test_the_schema_requires_an_instruction() -> None:
-    # Optional, DeepSeek leaves it out; required (and nullable, for a block), it answers it.
+    # Optional, some models leave it out; required (and nullable, for a block), it answers it.
     schema = NextActionModel.model_json_schema()
     assert "instruction" in schema["required"]
     assert NextActionModel.model_validate({"instruction": None, "reason": "blocked"}).instruction is None
@@ -193,6 +193,6 @@ def test_a_reply_that_is_not_a_completion_is_retried(bad: Any) -> None:
     async def no_sleep(_seconds: float) -> None:
         return None
 
-    llm = AzureLLM(SimpleNamespace(chat=SimpleNamespace(completions=Completions())), "deepseek", sleep=no_sleep)
+    llm = AzureLLM(SimpleNamespace(chat=SimpleNamespace(completions=Completions())), "open-model", sleep=no_sleep)
     answer = asyncio.run(llm.structured("system", "user", NextActionModel, "next_action"))
     assert answer.instruction == "Click 'Next'" and not bodies

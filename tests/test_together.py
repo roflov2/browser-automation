@@ -13,12 +13,13 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from checkout_navigator.config import DEFAULT_TOGETHER_MODEL, load_config
+from checkout_navigator.config import ConfigError, load_config
 from checkout_navigator.engine.azure_llm import AzureLLM
 from checkout_navigator.engine.together_llm import open_together_llm
 
 together = pytest.importorskip("together")
 
+MODEL = "meta-models/Muse-Spark-Open-816B-A42B"
 MODEL_ENV = ("TOGETHER_API_KEY", "TOGETHER_MODEL", "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT", "LOCAL")
 
 
@@ -36,20 +37,26 @@ def test_no_key_means_no_together() -> None:
 
 def test_key_selects_together(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TOGETHER_API_KEY", "tg-key")
+    monkeypatch.setenv("TOGETHER_MODEL", MODEL)
     llm = load_config().llm
     assert llm.together is not None and llm.callback is llm.together
-    assert (llm.together.api_key, llm.together.model) == ("tg-key", DEFAULT_TOGETHER_MODEL)
-    assert llm.description == f"Together AI {DEFAULT_TOGETHER_MODEL}"
-    monkeypatch.setenv("TOGETHER_MODEL", "org/other-model")
-    assert load_config().llm.together.model == "org/other-model"  # type: ignore[union-attr]
+    assert (llm.together.api_key, llm.together.model) == ("tg-key", MODEL)
+    assert llm.description == f"Together AI {MODEL}"
+
+
+def test_key_without_a_model_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TOGETHER_API_KEY", "tg-key")
+    with pytest.raises(ConfigError, match="TOGETHER_MODEL"):
+        load_config()
 
 
 def test_key_from_dotenv(tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text("TOGETHER_API_KEY=from-dotenv\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(f"TOGETHER_API_KEY=from-dotenv\nTOGETHER_MODEL={MODEL}\n", encoding="utf-8")
     try:
         assert load_config().llm.together.api_key == "from-dotenv"  # type: ignore[union-attr]
     finally:
-        os.environ.pop("TOGETHER_API_KEY", None)  # _load_dotenv writes into os.environ
+        for name in ("TOGETHER_API_KEY", "TOGETHER_MODEL"):
+            os.environ.pop(name, None)  # _load_dotenv writes into os.environ
 
 
 def test_azure_wins(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -93,6 +100,7 @@ def test_open_together_llm(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCa
 
     monkeypatch.setattr(together, "AsyncTogether", make_client)
     monkeypatch.setenv("TOGETHER_API_KEY", "tg-key")
+    monkeypatch.setenv("TOGETHER_MODEL", MODEL)
     config = load_config().llm.together
     assert config is not None
 
@@ -105,7 +113,7 @@ def test_open_together_llm(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCa
         assert asyncio.run(session()) == Total(total="$1")
     client = built[0]
     assert client.kwargs == {"api_key": "tg-key", "max_retries": 0}
-    assert client.calls[0]["model"] == DEFAULT_TOGETHER_MODEL
+    assert client.calls[0]["model"] == MODEL
     assert client.calls[0]["response_format"]["type"] == "json_schema"
     assert client.closed
     assert any("Together AI call 1" in r.getMessage() for r in caplog.records)

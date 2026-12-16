@@ -101,7 +101,7 @@ A new `async confirm_done(page, context, source, url) -> bool` in `navigator.py`
 ### A4. Config
 
 - **`VISION_DONE_CHECK`:** default `1` with Azure (GPT-4o has vision), and default `0` with Together unless
-  `TOGETHER_VISION=1`, since DeepSeek takes no images. It goes in `NavigatorConfig.vision_done_check`, `.env.example`
+  `TOGETHER_VISION=1`, since a text-only model takes no images. It goes in `NavigatorConfig.vision_done_check`, `.env.example`
   and the README's settings table.
 
 ### A5. Tests (fixtures that name no site, as the plan requires)
@@ -222,7 +222,7 @@ A new `async confirm_done(page, context, source, url) -> bool` in `navigator.py`
 - **Screenshot timing:** a screenshot taken while the page is still loading shows a half-drawn step. B1 takes it after
   `_observe`, which already waits for panels. A2 keeps the 2.5 s settle.
 - **Bot checks:** a screenshot of a challenge doesn't change the rules. The model still reports it, and doesn't attempt it.
-- **Together/DeepSeek:** both parts are off unless that model takes images.
+- **Together:** both parts are off unless that model takes images.
 
 ## Decisions (2026-12-08)
 

@@ -374,7 +374,7 @@ class NextActionModel(BaseModel):
         description="The [index] of the observed element to act on. It MUST be the same element your instruction "
         "names; if no listed element is exactly that one, null. The element at this index is the one acted on",
     )
-    # Required (though nullable): with it optional, DeepSeek left it out of every answer in an A/B test on real
+    # Required (though nullable): with it optional, a hosted open-weights model left it out of every answer in an A/B test on real
     # decision prompts, and each answer then needed a second call; required, it was never left out.
     instruction: str | None = Field(
         description="ONE atomic action in imperative form naming the exact element, e.g. \"Click the 'Accept "
@@ -402,7 +402,7 @@ class NextAction:
 
 
 # An instruction that is really the model reporting a block or giving up ("report_blocked", "Report blocked: ...",
-# "STOP - the page cannot be advanced", "No permitted action exists"): DeepSeek writes these into `instruction` instead
+# "STOP - the page cannot be advanced", "No permitted action exists"): some models write these into `instruction` instead
 # of `blocked_reason`, and acting on them only clicks nothing for the rest of the run.
 BLOCK_AS_INSTRUCTION = re.compile(
     r"^\W*(?:report[^.]{0,60}?block(?:ed|er)?\b|blocked\b|stop\b"
@@ -2567,7 +2567,7 @@ async def determine_next_step(
                 timeout_ms / 1000,
             )
             if not decision.instruction and not decision.blocked_reason:
-                # Without strict mode some models (DeepSeek on Together) drop `instruction` and put the action in
+                # Without strict mode some models (on Together) drop `instruction` and put the action in
                 # `reason` only ("I'll type a search term"); a click guessed from target_index would then loop.
                 log.info("  the decision left out its instruction (%r); asking once more", decision.reason[:160])
                 if (guard := context.get("guard")) is not None:

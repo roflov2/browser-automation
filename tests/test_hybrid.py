@@ -117,7 +117,7 @@ def _make_hybrid(
         escalation_image=escalation_image,
         stagehand_tier=stagehand_tier,
     )
-    hybrid = HybridLLM(fast, strong, cfg, fast_name="Local qwen4-35b-fast", strong_name="Azure gpt-4o")
+    hybrid = HybridLLM(fast, strong, cfg, fast_name="Local moe-30b-fast", strong_name="Azure gpt-4o")
     return hybrid, fast, strong
 
 

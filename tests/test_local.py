@@ -50,17 +50,18 @@ def test_local_true_selects_local(monkeypatch: pytest.MonkeyPatch) -> None:
     assert llm.timeout_ms == DEFAULT_LOCAL_TIMEOUT_MS
     assert llm.description == f"Local {DEFAULT_LOCAL_MODEL} ({DEFAULT_LOCAL_URL})"
     assert config.vision_done_check  # the mmproj projector takes screenshots
-    monkeypatch.setenv("LOCAL_MODEL", "qwen4-35b")
+    monkeypatch.setenv("LOCAL_MODEL", "moe-30b")
     monkeypatch.setenv("LOCAL_VISION", "0")
     monkeypatch.setenv("LOCAL_TIMEOUT_MS", "120000")
     config = load_config()
-    assert config.llm.local.model == "qwen4-35b" and not config.vision_done_check  # type: ignore[union-attr]
+    assert config.llm.local.model == "moe-30b" and not config.vision_done_check  # type: ignore[union-attr]
     assert config.llm.timeout_ms == 120_000
 
 
 def test_local_false_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LOCAL", "false")
     monkeypatch.setenv("TOGETHER_API_KEY", "tg-key")
+    monkeypatch.setenv("TOGETHER_MODEL", "meta-models/Muse-Spark-Open-816B-A42B")
     llm = load_config().llm
     assert llm.local is None and llm.callback is llm.together
 
@@ -68,6 +69,7 @@ def test_local_false_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_local_wins_over_azure_and_together(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LOCAL", "1")
     monkeypatch.setenv("TOGETHER_API_KEY", "tg-key")
+    monkeypatch.setenv("TOGETHER_MODEL", "meta-models/Muse-Spark-Open-816B-A42B")
     monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
     monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4o")
     llm = load_config().llm

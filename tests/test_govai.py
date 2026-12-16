@@ -29,7 +29,7 @@ from checkout_navigator.engine.govai_llm import (
 
 MODEL_ENV = (
     "LOCAL", "LLM_PROVIDER", "GOVAI_API_KEY", "GOVAI_BASE_URL", "GOVAI_MODEL", "GOVAI_ROUTE", "GOVAI_REASONING_EFFORT",
-    "GOVAI_TIMEZONE", "GOVAI_TPM_LIMIT", "GOVAI_RPM_LIMIT", "TOGETHER_API_KEY", "AZURE_OPENAI_ENDPOINT",
+    "GOVAI_TIMEZONE", "GOVAI_TPM_LIMIT", "GOVAI_RPM_LIMIT", "TOGETHER_API_KEY", "TOGETHER_MODEL", "AZURE_OPENAI_ENDPOINT",
     "AZURE_OPENAI_DEPLOYMENT", "VISION_PER_STEP", "VISION_DONE_CHECK",
 )  # fmt: skip
 
@@ -72,6 +72,7 @@ def test_base_url_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_precedence_and_explicit_choice(monkeypatch: pytest.MonkeyPatch) -> None:
     _govai_env(monkeypatch)
     monkeypatch.setenv("TOGETHER_API_KEY", "tg")
+    monkeypatch.setenv("TOGETHER_MODEL", "meta-models/Muse-Spark-Open-816B-A42B")
     llm = load_config().llm
     assert llm.govai is not None and llm.together is None  # GovAI beats Together
     monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
