@@ -92,33 +92,17 @@ def summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
 @contextlib.asynccontextmanager
 async def _open_llm() -> AsyncIterator[Any]:
     from checkout_navigator.config import ConfigError, load_config  # noqa: PLC0415 - reads .env
+    from checkout_navigator.engine.hybrid_llm import open_provider_llm  # noqa: PLC0415
 
     config = load_config()
-    if config.llm.local is not None:
-        from checkout_navigator.engine.local_llm import open_local_llm  # noqa: PLC0415 - optional extras
-
-        async with open_local_llm(config.llm.local, config.llm.timeout_ms) as llm:
-            yield llm
-    elif config.llm.azure is not None:
-        from checkout_navigator.engine.azure_llm import open_azure_llm  # noqa: PLC0415 - optional extras
-
-        async with open_azure_llm(config.llm.azure) as llm:
-            yield llm
-    elif config.llm.govai is not None:
-        from checkout_navigator.engine.govai_llm import open_govai_llm  # noqa: PLC0415
-
-        async with open_govai_llm(config.llm.govai) as llm:
-            yield llm
-    elif config.llm.together is not None:
-        from checkout_navigator.engine.together_llm import open_together_llm  # noqa: PLC0415 - optional extras
-
-        async with open_together_llm(config.llm.together) as llm:
-            yield llm
-    else:
+    provider = config.llm.hybrid.strong if config.llm.hybrid is not None else config.llm.callback
+    if provider is None:
         raise ConfigError(
-            "The replay needs a vision model: LOCAL=true, Azure OpenAI (AZURE_OPENAI_ENDPOINT), GovAI (GOVAI_API_KEY) "
-            "or Together AI"
+            "The replay needs a vision model: LOCAL=true, Azure OpenAI (AZURE_OPENAI_ENDPOINT), GovAI (GOVAI_API_KEY), "
+            "Together AI, or STRONG_LLM_PROVIDER"
         )
+    async with open_provider_llm(provider, config.llm.timeout_ms) as llm:
+        yield llm
 
 
 async def replay(selected: list[tuple[dict[str, Any], bool]], llm: Any) -> list[dict[str, Any]]:

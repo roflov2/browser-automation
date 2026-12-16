@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 PACKAGE_DIR = Path(__file__).resolve().parent
 SITE_HINTS_PATH = PACKAGE_DIR / "site_hints.yaml"
 
-DEFAULT_MODEL = "google/gemini-3.8-flash"
+DEFAULT_MODEL = "google/gemini-4-neon"
 DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
 DEFAULT_AZURE_TPM = 150_000  # the deployment's rate limit (tokens per minute)
 DEFAULT_AZURE_RPM = 900  # the deployment's rate limit (requests per minute)
@@ -31,6 +31,11 @@ DEFAULT_GOVAI_MODEL = "gpt-5.2"
 DEFAULT_GOVAI_ROUTE = "/azure-openai/onshore/reserved/v1/responses"
 DEFAULT_GOVAI_TIMEZONE = "Australia/Sydney"  # the clock the onshore reserved route's 7pm-7am window runs on
 LLM_PROVIDERS = ("local", "azure", "govai", "together", "stagehand")
+# The hybrid set-up's strong (escalation) model: any callback provider, or any OpenAI-compatible endpoint ("openai":
+# OpenAI itself, Gemini's OpenAI-compatible endpoint, a vLLM server...).
+STRONG_PROVIDERS = ("azure", "govai", "together", "openai", "local")
+DEFAULT_STRONG_URL = "https://api.openai.com/v1"
+HYBRID_STAGEHAND_TIERS = ("strong", "fast")
 LLM_TIMEOUT_MS = 90_000  # Stagehand timeouts are in milliseconds
 
 # Placeholder shopper typed into contact / passenger / guest forms. The email is a real-looking mailbox on a
@@ -174,6 +179,44 @@ class GovAIConfig:
         return f"{self.base_url.rstrip('/')}{self.route}"
 
 
+ProviderConfig = LocalConfig | AzureConfig | GovAIConfig | TogetherConfig
+
+
+def provider_kind(provider: ProviderConfig) -> str:
+    """'local', 'azure', 'govai' or 'together', by the config's type."""
+    kinds: dict[type, str] = {LocalConfig: "local", AzureConfig: "azure", GovAIConfig: "govai", TogetherConfig: "together"}
+    return kinds[type(provider)]
+
+
+def describe_provider(provider: ProviderConfig) -> str:
+    """One provider, as the run log names it."""
+    if isinstance(provider, LocalConfig):
+        return f"Local {provider.model} ({provider.base_url})"
+    if isinstance(provider, AzureConfig):
+        return f"Azure deployment {provider.deployment} ({provider.endpoint})"
+    if isinstance(provider, GovAIConfig):
+        return f"GovAI {provider.model} ({provider.url})"
+    return f"Together AI {provider.model}"
+
+
+@dataclass(frozen=True)
+class HybridConfig:
+    """Two tiers: the primary provider (LLMConfig.callback) is the fast, cheap model that makes the routine decisions;
+    `strong` is the big model for the calls that decide a run: the screenshot payment check, decisions on a stuck,
+    refused or over-budget step, a second opinion before a BLOCKED, and Stagehand's own observe() / act() calls."""
+
+    strong: ProviderConfig
+    strong_vision: bool = True
+    fast_vision: bool = True
+    escalate: bool = True  # HYBRID_ESCALATE: decisions on hard steps go to the strong model
+    escalation_image: bool = True  # HYBRID_ESCALATION_IMAGE: an escalated decision gets the step's screenshot
+    stagehand_tier: str = "strong"  # HYBRID_STAGEHAND: who answers Stagehand's observe() / act() / extract()
+
+    def __post_init__(self) -> None:
+        if self.stagehand_tier not in HYBRID_STAGEHAND_TIERS:
+            raise ConfigError(f"HYBRID_STAGEHAND must be one of {', '.join(HYBRID_STAGEHAND_TIERS)}")
+
+
 @dataclass(frozen=True)
 class LLMConfig:
     model: str = DEFAULT_MODEL
@@ -183,24 +226,21 @@ class LLMConfig:
     together: TogetherConfig | None = None  # when set (and Azure is not), every model call goes to Together AI
     local: LocalConfig | None = None  # when set (LOCAL=true), every model call goes to the local server
     govai: GovAIConfig | None = None  # when set, every model call goes to the GovAI brokerage
+    hybrid: HybridConfig | None = None  # when set (STRONG_LLM_PROVIDER), the callback is the fast tier of two
 
     @property
     def callback(self) -> LocalConfig | AzureConfig | GovAIConfig | TogetherConfig | None:
-        """The provider reached through Stagehand's LLM callback, if any (load_config sets at most one)."""
+        """The provider reached through Stagehand's LLM callback, if any (load_config sets at most one). With a hybrid
+        set-up, the fast tier."""
         return self.local or self.azure or self.govai or self.together
 
     @property
     def description(self) -> str:
         """The model, as the run log names it."""
-        if self.local:
-            return f"Local {self.local.model} ({self.local.base_url})"
-        if self.azure:
-            return f"Azure deployment {self.azure.deployment} ({self.azure.endpoint})"
-        if self.govai:
-            return f"GovAI {self.govai.model} ({self.govai.url})"
-        if self.together:
-            return f"Together AI {self.together.model}"
-        return self.model
+        primary = describe_provider(self.callback) if self.callback is not None else self.model
+        if self.hybrid is not None:
+            return f"Hybrid: fast {primary} + strong {describe_provider(self.hybrid.strong)}"
+        return primary
 
     @property
     def stagehand_kwargs(self) -> dict[str, Any]:
@@ -369,6 +409,84 @@ def _together_config() -> TogetherConfig | None:
     )
 
 
+def _strong_config(primary: dict[str, Any]) -> HybridConfig | None:
+    """The hybrid set-up from STRONG_LLM_PROVIDER, or None without it.
+
+    `azure`, `govai`, `together` and `local` reuse that provider's own settings; `openai` is any OpenAI-compatible
+    endpoint: STRONG_LLM_URL (default OpenAI's), STRONG_LLM_MODEL (required) and STRONG_LLM_API_KEY. Gemini's is
+    https://generativelanguage.googleapis.com/v1beta/openai/ with a Gemini API key.
+    """
+    kind = (_env("STRONG_LLM_PROVIDER") or "").lower()
+    if not kind or kind in ("0", "off", "none", "false"):
+        return None
+    if kind not in STRONG_PROVIDERS:
+        raise ConfigError(f"STRONG_LLM_PROVIDER must be one of {', '.join(STRONG_PROVIDERS)}, not {kind!r}")
+    if not primary:
+        raise ConfigError(
+            "STRONG_LLM_PROVIDER needs a fast model reached through the LLM callback too (LOCAL=true, Azure, GovAI or "
+            "Together): Stagehand's own model cannot be the fast tier"
+        )
+    (primary_kind, fast), = primary.items()
+    strong: ProviderConfig | None
+    if kind == "openai":
+        model = _env("STRONG_LLM_MODEL")
+        if not model:
+            raise ConfigError("STRONG_LLM_PROVIDER=openai needs STRONG_LLM_MODEL (e.g. gemini-4-neon or gpt-4o)")
+        base_url = _env("STRONG_LLM_URL", DEFAULT_STRONG_URL) or DEFAULT_STRONG_URL
+        gemini_key = (
+            _env("GOOGLE_GENERATIVE_AI_API_KEY") or _env("GEMINI_API_KEY")
+            if "generativelanguage.googleapis.com" in base_url
+            else None
+        )
+        strong = LocalConfig(
+            base_url=base_url,
+            model=model,
+            api_key=_env("STRONG_LLM_API_KEY") or gemini_key or _env("OPENAI_API_KEY") or "no-key-required",
+            vision=_env_bool("STRONG_LLM_VISION", True),
+        )
+    else:
+        if kind == primary_kind:
+            raise ConfigError(f"STRONG_LLM_PROVIDER={kind} is already the fast model; choose another provider")
+        builders = {"local": _local_config_forced, "azure": _azure_config, "govai": _govai_config,
+                    "together": _together_config}  # fmt: skip
+        strong = builders[kind]()
+        if strong is None:
+            needs = {"local": "LOCAL_LLM_URL / LOCAL_MODEL", "azure": "AZURE_OPENAI_ENDPOINT",
+                     "govai": "GOVAI_API_KEY", "together": "TOGETHER_API_KEY"}  # fmt: skip
+            raise ConfigError(f"STRONG_LLM_PROVIDER={kind} needs {needs[kind]}")
+    stagehand_tier = (_env("HYBRID_STAGEHAND", "strong") or "strong").lower()
+    return HybridConfig(
+        strong=strong,
+        strong_vision=provider_sees_images(strong),
+        fast_vision=provider_sees_images(fast),
+        escalate=_env_bool("HYBRID_ESCALATE", True),
+        escalation_image=_env_bool("HYBRID_ESCALATION_IMAGE", True),
+        stagehand_tier=stagehand_tier,
+    )
+
+
+def _local_config_forced() -> LocalConfig:
+    """The local server's settings whatever LOCAL says (the strong tier names it with STRONG_LLM_PROVIDER=local)."""
+    return LocalConfig(
+        base_url=_env("LOCAL_LLM_URL", DEFAULT_LOCAL_URL) or DEFAULT_LOCAL_URL,
+        model=_env("LOCAL_MODEL", DEFAULT_LOCAL_MODEL) or DEFAULT_LOCAL_MODEL,
+        api_key=_env("LOCAL_API_KEY", "no-key-required") or "no-key-required",
+        vision=_env_bool("LOCAL_VISION", True),
+    )
+
+
+def provider_sees_images(provider: ProviderConfig | None) -> bool:
+    """Whether the provider's model takes screenshots: Azure and GovAI do; Together only with TOGETHER_VISION=1; a
+    local / OpenAI-compatible one as its `vision` setting says."""
+    if provider is None:
+        return False
+    if isinstance(provider, LocalConfig):
+        return provider.vision
+    if isinstance(provider, TogetherConfig):
+        return _env_bool("TOGETHER_VISION", False)
+    return True
+
+
 def _callback_provider() -> dict[str, Any]:
     """The one callback provider to use, as LLMConfig keyword arguments ({} for Stagehand's own model).
 
@@ -420,10 +538,11 @@ def load_config(**overrides: Any) -> NavigatorConfig:
     if model and "/" not in model:
         model = f"google/{model}"
     provider = _callback_provider()
+    hybrid = _strong_config(provider)
     timeout_ms = LLM_TIMEOUT_MS
-    if "local" in provider:
+    if "local" in provider or (hybrid is not None and isinstance(hybrid.strong, LocalConfig)):
         timeout_ms = int(_env("LOCAL_TIMEOUT_MS", str(DEFAULT_LOCAL_TIMEOUT_MS)) or 0) or LLM_TIMEOUT_MS
-    llm = LLMConfig(model=model or DEFAULT_MODEL, api_key=api_key, timeout_ms=timeout_ms, **provider)
+    llm = LLMConfig(model=model or DEFAULT_MODEL, api_key=api_key, timeout_ms=timeout_ms, hybrid=hybrid, **provider)
 
     chrome = _env("CHROME_PATH")
     browser = BrowserConfig(
@@ -436,12 +555,8 @@ def load_config(**overrides: Any) -> NavigatorConfig:
         chrome_args=tuple((_env("CHROME_ARGS") or "").split()),
     )
 
-    sees_images = (
-        llm.azure is not None
-        or llm.govai is not None
-        or (llm.together is not None and _env_bool("TOGETHER_VISION", False))
-        or (llm.local is not None and llm.local.vision)
-    )
+    # With a hybrid set-up, screenshot calls go to whichever tier takes images (hybrid_llm.HybridLLM routes them).
+    sees_images = provider_sees_images(llm.callback) or (hybrid is not None and hybrid.strong_vision)
     per_step = (_env("VISION_PER_STEP", "0") or "0").lower()
     if per_step not in ("0", "1", "auto"):
         raise ConfigError(f"VISION_PER_STEP must be 0, 1 or auto, not {per_step!r}")

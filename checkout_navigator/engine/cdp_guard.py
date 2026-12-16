@@ -358,33 +358,22 @@ async def _close_quietly(resource: Any) -> None:
 
 
 async def _model_options(config: NavigatorConfig, stack: contextlib.AsyncExitStack) -> tuple[dict[str, Any], Any]:
-    """Stagehand's model arguments: the configured callback provider (local, Azure OpenAI, GovAI or Together AI; see
-    config.LLMConfig.callback), else a model name. Also returns the callback itself (an `AzureLLM`, or None without
-    one), for the calls made outside Stagehand."""
-    local, azure, govai, together = config.llm.local, config.llm.azure, config.llm.govai, config.llm.together
-    if local is not None:
-        from checkout_navigator.engine.local_llm import open_local_llm  # noqa: PLC0415 - optional extras
-
-        llm = await stack.enter_async_context(open_local_llm(local, config.llm.timeout_ms))
-        log.info("Model: local %s at %s", local.model, local.base_url)
-    elif azure is not None:
-        from checkout_navigator.engine.azure_llm import open_azure_llm  # noqa: PLC0415 - optional extras
-
-        llm = await stack.enter_async_context(open_azure_llm(azure))
-        log.info("Model: Azure OpenAI deployment %s", azure.deployment)
-    elif govai is not None:
-        from checkout_navigator.engine.govai_llm import open_govai_llm  # noqa: PLC0415 - keeps start-up light
-
-        llm = await stack.enter_async_context(open_govai_llm(govai))
-        log.info("Model: GovAI %s (%s)", govai.model, govai.url)
-    elif together is not None:
-        from checkout_navigator.engine.together_llm import open_together_llm  # noqa: PLC0415 - optional extras
-
-        llm = await stack.enter_async_context(open_together_llm(together))
-        log.info("Model: Together AI %s", together.model)
-    else:
+    """Stagehand's model arguments: the configured callback provider (local, Azure OpenAI, GovAI, Together AI, or a
+    two-tier `HybridLLM`; see config.LLMConfig.callback / config.LLMConfig.hybrid), else a model name. Also returns
+    the callback itself (an `AzureLLM` / `HybridLLM`, or None without one), for the calls made outside Stagehand."""
+    primary = config.llm.callback
+    if primary is None:
         return config.llm.stagehand_kwargs, None
-    # AzureLLM returns plain dicts shaped like Stagehand's result TypedDicts; Stagehand validates them.
+    from checkout_navigator.config import describe_provider  # noqa: PLC0415 - avoids circular import
+    from checkout_navigator.engine.hybrid_llm import open_hybrid_llm, open_provider_llm  # noqa: PLC0415
+
+    if config.llm.hybrid is not None:
+        llm: Any = await stack.enter_async_context(open_hybrid_llm(primary, config.llm.hybrid, config.llm.timeout_ms))
+        log.info("Model: %s", config.llm.description)
+    else:
+        llm = await stack.enter_async_context(open_provider_llm(primary, config.llm.timeout_ms))
+        log.info("Model: %s", describe_provider(primary))
+    # AzureLLM / HybridLLM return plain dicts shaped like Stagehand's result TypedDicts; Stagehand validates them.
     return {"model": cast(LLMGenerateCallback, llm)}, llm
 
 

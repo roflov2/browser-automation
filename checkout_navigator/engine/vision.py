@@ -143,9 +143,10 @@ async def check_payment_page(
     if found:
         text += f"The page's own fields include: {found}. Answer from what you see in the screenshot.\n"
     text += "Is the checkout's payment step open in this screenshot?"
+    target = llm.for_tier("strong") if hasattr(llm, "for_tier") else llm
     try:
         verdict: PaymentVerdict = await asyncio.wait_for(
-            llm.structured(VISION_SYSTEM, [{"type": "text", "text": text}, image_part(jpeg)], PaymentVerdict, "check"),
+            target.structured(VISION_SYSTEM, [{"type": "text", "text": text}, image_part(jpeg)], PaymentVerdict, "check"),
             timeout_ms / 1000,
         )
     except Exception as error:  # noqa: BLE001 - the DOM signals decide instead
