@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -80,8 +81,21 @@ def check_profile(config: NavigatorConfig) -> Check:
     )
 
 
+async def _ping_one(llm: Any, label: str) -> tuple[bool, str]:
+    try:
+        ping = await asyncio.wait_for(
+            llm.structured("Answer in JSON.", 'Reply with {"answer": "ok"}.', Ping, "ping"), MODEL_TIMEOUT_S
+        )
+    except Exception as error:  # noqa: BLE001
+        return False, f"{label}: call failed: {type(error).__name__}: {error}"
+    if not llm.total_tokens:
+        return False, f"{label}: answered {ping.answer!r} but reported no token usage (the response is not being read properly)"
+    return True, f"{label}: answered {ping.answer!r}, {llm.total_tokens} tokens"
+
+
 async def check_model(config: NavigatorConfig) -> Check:
     from checkout_navigator.engine.cdp_guard import _model_options  # noqa: PLC0415 - heavy import, only here
+    from checkout_navigator.engine.hybrid_llm import HybridLLM  # noqa: PLC0415 - heavy import, only here
 
     async with contextlib.AsyncExitStack() as stack:
         try:
@@ -90,16 +104,12 @@ async def check_model(config: NavigatorConfig) -> Check:
             return Check("model", False, f"{config.llm.description}: could not open: {type(error).__name__}: {error}")
         if llm is None:
             return Check("model", True, f"{config.llm.description}: Stagehand's own model, not checked here")
-        try:
-            ping = await asyncio.wait_for(
-                llm.structured("Answer in JSON.", 'Reply with {"answer": "ok"}.', Ping, "ping"), MODEL_TIMEOUT_S
-            )
-        except Exception as error:  # noqa: BLE001
-            return Check("model", False, f"{config.llm.description}: call failed: {type(error).__name__}: {error}")
-        if not llm.total_tokens:
-            return Check("model", False, f"{config.llm.description}: answered {ping.answer!r} but reported no token "
-                         "usage (the response is not being read properly)")  # fmt: skip
-        return Check("model", True, f"{config.llm.description}: answered {ping.answer!r}, {llm.total_tokens} tokens")
+        if isinstance(llm, HybridLLM):
+            fast_ok, fast_msg = await _ping_one(llm.fast, f"fast ({llm.fast_name})")
+            strong_ok, strong_msg = await _ping_one(llm.strong, f"strong ({llm.strong_name})")
+            return Check("model", fast_ok and strong_ok, f"{fast_msg}; {strong_msg}")
+        ok, msg = await _ping_one(llm, config.llm.description)
+        return Check("model", ok, msg)
 
 
 async def run_checks(config: NavigatorConfig) -> list[Check]:

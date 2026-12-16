@@ -145,6 +145,7 @@ from checkout_navigator.engine.dom_elements import (
 )
 from checkout_navigator.engine.dom_elements import _name as scanned_name
 from checkout_navigator.engine.form_fill import fill_rest_of_form, starts_fill
+from checkout_navigator.engine.hybrid_llm import HybridLLM
 from checkout_navigator.engine.run_guard import RunGuard
 from checkout_navigator.engine.stages import (
     PRODUCT_HREF,
@@ -3788,6 +3789,35 @@ def _decision_end(
     return None
 
 
+async def _verify_block_with_strong(
+    stagehand: Any, page: Any, step: int, decision: NextAction, elements: Observation,
+    context: dict[str, Any], history: list[str],
+) -> NextAction:
+    """Ask the strong tier for a second opinion when the fast tier reports a block."""
+    llm = context.get("llm")
+    if not (
+        isinstance(llm, HybridLLM)
+        and llm.config.escalate
+        and context.get("decision_tier") == "fast"
+        and decision.blocked_reason
+    ):
+        return decision
+    llm.note_escalation("verify_block")
+    log.info("Step %d: fast tier reported block (%s); verifying with strong tier",
+             step + 1, decision.blocked_reason[:100])  # fmt: skip
+    if (
+        llm.config.escalation_image
+        and llm.config.strong_vision
+        and not context.get("step_image")
+        and (jpeg := context.get("step_jpeg") or await capture(page)) is not None
+    ):
+        context["step_jpeg"] = jpeg
+        context["step_image"] = scaled(jpeg, float(context.get("vision_step_scale") or 1.0))
+        context["step_images"] = int(context.get("step_images") or 0) + 1
+    context["decision_tier"] = "strong"
+    return await determine_next_step(stagehand, elements, history, context)
+
+
 async def _decide(
     stagehand: Any, page: Any, step: int, elements: Observation, context: dict[str, Any],
     entry: EntryClassification, history: list[str],
@@ -3795,7 +3825,12 @@ async def _decide(
     """Step 2: the model's decision. Returns (decision to act on, None), (None, the run's end), or (None, None) when
     the step is spent without acting (the model was stuck, or the step needed no act())."""
     hints: dict[str, Any] = context["hints"]
+    llm = context.get("llm")
+    if isinstance(llm, HybridLLM) and (escalation := context.get("escalation_reason")):
+        llm.note_escalation(str(escalation))
+        log.info("Step %d: escalating decision to strong tier (%s)", step + 1, escalation)
     decision = await determine_next_step(stagehand, elements, history, context)
+    decision = await _verify_block_with_strong(stagehand, page, step, decision, elements, context, history)
     if (challenge := challenge_as_block(decision)) is not decision:
         history.append(f"step {step}: {decision.instruction} refused: that is a bot challenge: don't touch it; the run "
                        "waits for the operator or stops")  # fmt: skip
@@ -4017,25 +4052,67 @@ async def _brake_end(
                  history=history, entry=entry, confirmed_by=by)  # fmt: skip
 
 
+def _escalation_reason(
+    elements: Observation, context: dict[str, Any], prev_state: tuple[str, str] | None
+) -> str | None:
+    """Why this step's decision should escalate to the strong tier of a `HybridLLM`, or None for a routine fast step."""
+    llm = context.get("llm")
+    if not isinstance(llm, HybridLLM) or not llm.config.escalate:
+        return None
+    if context.get("last_stuck"):
+        return "stuck"
+    recent = context.get("recent_steps") or ()
+    last_step = str(recent[-1]) if recent else ""
+    if " refused:" in last_step or "not on this page" in last_step:
+        return "refused"
+    if prev_state is not None and prev_state == (elements.url, compute_dom_hash(elements)):
+        return "unchanged"
+    if context.get("stage_hint"):
+        return "stage_budget"
+    frame_page = frame_holds_page(elements.dom) or bare_url(elements.url) in (context.get("frame_pages") or set())
+    if frame_page:
+        return "frame_page"
+    if elements.dom.get("overlay"):
+        return "overlay"
+    return None
+
+
 async def _step_image(
     page: Any, elements: Observation, context: dict[str, Any], prev_state: tuple[str, str] | None
 ) -> None:
-    """The step's screenshot for the decision call (`context['step_image']`, scaled) and for the step's snapshot and
-    payment check (`context['step_jpeg']`, full size), when VISION_PER_STEP asks for one on this step."""
+    """Choose this step's hybrid tier (if any) and capture the step's screenshot (`context['step_image']`, scaled,
+    and `context['step_jpeg']`, full size) when VISION_PER_STEP or a hybrid escalation asks for one."""
     context["step_image"] = context["step_jpeg"] = None
-    mode = per_step_mode(context.get("vision_per_step"))
-    if mode == "0" or context.get("llm") is None:
+    llm = context.get("llm")
+    escalation = _escalation_reason(elements, context, prev_state)
+    context["escalation_reason"] = escalation
+    if isinstance(llm, HybridLLM):
+        context["decision_tier"] = "strong" if escalation else "fast"
+    else:
+        context["decision_tier"] = None
+    if llm is None:
         return
+    mode = per_step_mode(context.get("vision_per_step"))
     tracker = context.get("stages")
     frame_page = frame_holds_page(elements.dom) or bare_url(elements.url) in (context.get("frame_pages") or set())
-    if not wants_step_image(
+    escalate_shot = (
+        isinstance(llm, HybridLLM)
+        and escalation is not None
+        and llm.config.escalation_image
+        and llm.config.strong_vision
+    )
+    tier_sees_images = (
+        llm.tier_sees_images(context["decision_tier"]) if isinstance(llm, HybridLLM) else True
+    )
+    wants_vision = tier_sees_images and mode != "0" and wants_step_image(
         mode,
         overlay=bool(elements.dom.get("overlay")),
         frame_page=frame_page,
         unchanged=prev_state == (elements.url, compute_dom_hash(elements)),
         stage=str(getattr(tracker, "current", "") or ""),
         stuck=bool(context.get("last_stuck")),
-    ):
+    )
+    if not (escalate_shot or wants_vision):
         return
     jpeg = await capture(page)
     if jpeg is None:

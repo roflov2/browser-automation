@@ -160,6 +160,7 @@ Defaults live in `checkout_navigator/config.py`. Every one can be overridden in 
 | Model provider, explicitly | first one configured: local (`LOCAL=true`), Azure, GovAI, Together, Stagehand | `LLM_PROVIDER` (`local`, `azure`, `govai`, `together`, `stagehand`) |
 | Together AI (replaces the model; Azure and GovAI win if set) | off | `TOGETHER_API_KEY`, `TOGETHER_MODEL` (required with the key, e.g. `meta-models/Muse-Spark-Open-816B-A42B`) |
 | Local model via llama-swap (replaces the model; wins over Azure and Together) | off | `LOCAL=true`, `LOCAL_LLM_URL` (default `http://127.0.0.1:9292/v1`), `LOCAL_MODEL` (default `moe-30b-fast`), `LOCAL_VISION` (default on), `LOCAL_TIMEOUT_MS` (default 300000), `LOCAL_API_KEY` |
+| Hybrid two-tier routing (fast primary + strong escalation/vision) | off | `STRONG_LLM_PROVIDER` (`azure`, `govai`, `together`, `openai`, `local`), `STRONG_LLM_URL`, `STRONG_LLM_MODEL`, `STRONG_LLM_API_KEY`, `STRONG_LLM_VISION`, `HYBRID_ESCALATE`, `HYBRID_ESCALATION_IMAGE`, `HYBRID_STAGEHAND` |
 | Azure rate limits (paced to stay under) | 150,000 tokens/min, 900 requests/min | `AZURE_OPENAI_TPM_LIMIT`, `AZURE_OPENAI_RPM_LIMIT` (0 = no pacing) |
 | Browser | headed, `.chrome-profile/`, no proxy | `HEADLESS`, `CHROME_PATH`, `CHROME_PROFILE_DIR`, `CHROME_ARGS`, `BROWSER_PROXY_SERVER`, `BROWSER_PROXY_BYPASS` |
 | Clear the start site's data before the run | on | `CLEAR_SITE_DATA` (`0` keeps it; CLI `--keep-site-data`) |
@@ -240,6 +241,14 @@ python main.py --url https://shop.example.com.au
 - Each call can take up to `LOCAL_TIMEOUT_MS` (default 300 s) to cover cold swaps and long prefills.
 - Screenshot calls (the Step-0 classification and the DONE check) need the vision projector (mmproj). Set `LOCAL_VISION=0` if the model has none.
 - The server must accept the `json_schema` response format (recent llama-server builds do).
+
+### Hybrid routing (fast local + strong cloud)
+
+`checkout_navigator/engine/hybrid_llm.py` pairs a fast primary model (such as a local small MoE model of about 30B parameters via `LOCAL=true`) with a strong model (`STRONG_LLM_PROVIDER=azure`, `govai`, `together`, `openai`, or `local`):
+
+- **Fast tier:** routine per-step decisions (`determine_next_step`, text-only) and Step-0 archetype classification (when `fast` supports vision; otherwise Step 0 falls back to `strong`).
+- **Strong tier:** visual payment-wall checks (`vision.py`), Stagehand's `observe()` / `act()` fallback calls (`HYBRID_STAGEHAND=strong`), and escalated decisions (`HYBRID_ESCALATE=true`) when a step is stuck, refused, unchanged, over its stage budget, inside a frame/overlay, or when the fast tier reports `BLOCKED` (second-opinion verification). Escalated decisions attach a viewport screenshot when `HYBRID_ESCALATION_IMAGE=true`.
+- **Telemetry:** `result.json` keeps combined `tokens` (for `MAX_RUN_TOKENS`) and adds `hybrid.tiers` (per-tier call and token counts) and `hybrid.escalations`. `preflight` pings both tiers.
 
 ## Code layout
 

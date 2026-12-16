@@ -2557,11 +2557,14 @@ async def determine_next_step(
             # history, so Stagehand's extract() would only add the page's whole accessibility snapshot (~30k tokens
             # on a heavy homepage) and a second metadata call.
             system = str(context.get("system_prompt") or SYSTEM_PROMPT)
-            image = context.get("step_image")  # the step's screenshot, when VISION_PER_STEP sends one
+            image = context.get("step_image")  # the step's screenshot, when VISION_PER_STEP or hybrid escalation sends one
             if image:
                 system += STEP_IMAGE_NOTE
+            tier = context.get("decision_tier")
+            target_llm = llm.for_tier(tier) if tier in ("fast", "strong") and hasattr(llm, "for_tier") else llm
             decision = await asyncio.wait_for(
-                llm.structured(system, _with_image(prompt, image), NextActionModel, "next_action"), timeout_ms / 1000
+                target_llm.structured(system, _with_image(prompt, image), NextActionModel, "next_action"),
+                timeout_ms / 1000,
             )
             if not decision.instruction and not decision.blocked_reason:
                 # Without strict mode some models (on Together) drop `instruction` and put the action in
@@ -2575,7 +2578,7 @@ async def determine_next_step(
                     "'socks' into the 'Search' field\" for a text field. Null only when blocked."
                 )
                 decision = await asyncio.wait_for(
-                    llm.structured(system, _with_image(again, image), NextActionModel, "next_action"),
+                    target_llm.structured(system, _with_image(again, image), NextActionModel, "next_action"),
                     timeout_ms / 1000,
                 )
         else:

@@ -83,6 +83,8 @@ async def main_async(args: argparse.Namespace, screenshot_dir: Path | None = Non
         tokens = await token_usage(stagehand, llm)
         if tokens is not None:
             result["tokens"] = tokens
+        if hasattr(llm, "report"):
+            result["hybrid"] = llm.report()
         guard = context.get("guard")
         result["contract_violations"] = guard.report(llm) if isinstance(guard, RunGuard) else {}
         return result
@@ -110,6 +112,9 @@ def main(argv: list[str] | None = None) -> None:
     summary = f"Finished: {result.get('status')} after {result.get('steps', '?')} steps in {run_log.elapsed():.0f}s"
     if tokens := result.get("tokens"):
         summary += f" | tokens {tokens['total']:,} ({tokens['input']:,} in, {tokens['output']:,} out)"
+    if tiers := (result.get("hybrid") or {}).get("tiers"):
+        fast, strong = tiers["fast"], tiers["strong"]
+        summary += f" | fast {fast['total']:,} ({fast['calls']} calls), strong {strong['total']:,} ({strong['calls']} calls)"
     log.info(summary)
     log.info("Log: %s", run_log.path)
     run_log.close(result)
