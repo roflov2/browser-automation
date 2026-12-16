@@ -28,7 +28,7 @@ Three failures in a row were each invisible to the next layer:
 | --- | --- | --- | --- |
 | 09:29 | `ERROR`, `failure_stage: infra` | Chrome only installed as a Flatpak; `CHROME_PATH` commented out | Preflight the environment before spending tokens |
 | 09:32 | 22 steps of "Click the primary button", 0 tokens counted | Together's `AsyncAPIResponse.parse()` is async and was not awaited | "0 tokens over N calls" or the same exception on every step means the **plumbing** is broken: stop the run, don't let fallbacks hide it |
-| 09:38 | 30 × "Click Search textbox", 590k tokens | DeepSeek dropped `instruction`; code invented "Click <target>" | When `reason` and `instruction` disagree (reason says *type*, action is *click*), the contract is broken, not the page |
+| 09:38 | 30 × "Click Search textbox", 590k tokens | The model dropped `instruction`; code invented "Click <target>" | When `reason` and `instruction` disagree (reason says *type*, action is *click*), the contract is broken, not the page |
 | 09:42 | `BLOCKED` at cart, 75k tokens | Chosen product not deliverable to the default postcode; checkout buttons disabled | A real page state the retail strategy should recover from (remove the item, choose another), not give up on |
 
 So the diagnosis order for every failed run is: **environment → model contract → loop/stagnation → page state →
@@ -182,7 +182,7 @@ If the campaign passes **100M tokens**, stop and report the ledger before going 
 
 ## Decisions (2026-12-02)
 
-1. **Provider: DeepSeek on Together AI** for the whole campaign. DeepSeek drops optional JSON keys: with
+1. **Provider: an open-weights model on Together AI** for the whole campaign. It drops optional JSON keys: with
    `instruction` optional it left it out of every answer in an A/B test on real decision prompts (6/6), and each
    such answer cost a second call (15 of 52 calls in the Phase 0 exit run). `instruction` is now required (still
    nullable for a block): 0/6 left out. The re-ask stays as a backstop and is counted as `missing_instruction`.

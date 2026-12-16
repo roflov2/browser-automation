@@ -23,9 +23,8 @@ DEFAULT_MODEL = "google/gemini-3.8-flash"
 DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
 DEFAULT_AZURE_TPM = 150_000  # the deployment's rate limit (tokens per minute)
 DEFAULT_AZURE_RPM = 900  # the deployment's rate limit (requests per minute)
-DEFAULT_TOGETHER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 DEFAULT_LOCAL_URL = "http://127.0.0.1:9292/v1"  # llama-swap's listener (not the llama-server port behind it)
-DEFAULT_LOCAL_MODEL = "qwen4-35b-fast"  # reasoning off: one decision per step; "qwen4-35b" thinks first
+DEFAULT_LOCAL_MODEL = "moe-30b-fast"  # a small MoE model (~30B params), reasoning off: one decision per step
 DEFAULT_LOCAL_TIMEOUT_MS = 300_000  # long prefills and cold model swaps
 DEFAULT_GOVAI_MODEL = "gpt-5.2"
 DEFAULT_GOVAI_ROUTE = "/azure-openai/onshore/reserved/v1/responses"
@@ -125,10 +124,11 @@ class AzureConfig:
 
 @dataclass(frozen=True)
 class TogetherConfig:
-    """Together AI, with an API key. Setting it replaces the model name below (Azure wins if both are set)."""
+    """Together AI, with an API key and a model ID. Setting it replaces the model name below (Azure wins if both are
+    set)."""
 
     api_key: str
-    model: str = DEFAULT_TOGETHER_MODEL
+    model: str
 
 
 @dataclass(frozen=True)
@@ -364,9 +364,10 @@ def _together_config() -> TogetherConfig | None:
     api_key = _env("TOGETHER_API_KEY")
     if not api_key:
         return None
-    return TogetherConfig(
-        api_key=api_key, model=_env("TOGETHER_MODEL", DEFAULT_TOGETHER_MODEL) or DEFAULT_TOGETHER_MODEL
-    )
+    model = _env("TOGETHER_MODEL")
+    if not model:
+        raise ConfigError("TOGETHER_MODEL is required when TOGETHER_API_KEY is set (a Together model ID)")
+    return TogetherConfig(api_key=api_key, model=model)
 
 
 def _callback_provider() -> dict[str, Any]:

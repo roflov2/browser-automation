@@ -262,7 +262,7 @@ def test_a_scaled_screenshot_is_smaller() -> None:
 
 # ---- config -------------------------------------------------------------------------------------------------------
 def _vision_env(monkeypatch: pytest.MonkeyPatch, **env: str) -> None:
-    for name in ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT", "TOGETHER_API_KEY", "TOGETHER_VISION",
+    for name in ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT", "TOGETHER_API_KEY", "TOGETHER_MODEL", "TOGETHER_VISION",
                  "VISION_DONE_CHECK", "VISION_PER_STEP", "MAX_RUN_TOKENS", "LOCAL"):  # fmt: skip
         monkeypatch.setenv(name, env.get(name, ""))  # set, so a machine's .env cannot fill it in
 
@@ -283,10 +283,10 @@ def test_the_step_image_raises_the_token_cap(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_without_a_model_that_takes_images_vision_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    _vision_env(monkeypatch, TOGETHER_API_KEY="k", VISION_PER_STEP="1", VISION_DONE_CHECK="1")
+    _vision_env(monkeypatch, TOGETHER_API_KEY="k", TOGETHER_MODEL="m", VISION_PER_STEP="1", VISION_DONE_CHECK="1")
     config = load_config()
     assert not config.vision_done_check and config.vision_per_step == "0"
-    _vision_env(monkeypatch, TOGETHER_API_KEY="k", TOGETHER_VISION="1")
+    _vision_env(monkeypatch, TOGETHER_API_KEY="k", TOGETHER_MODEL="m", TOGETHER_VISION="1")
     assert load_config().vision_done_check
 
 
