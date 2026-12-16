@@ -6,3 +6,4 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 *.egg-info/
+docs/PRJ1009064_Drip_Pricing_PoC_Report.docx
