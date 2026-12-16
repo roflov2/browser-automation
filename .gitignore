@@ -9,3 +9,5 @@ __pycache__/
 logs/*
 !logs/ledger.jsonl
 docs/PRJ1009064_Drip_Pricing_PoC_Report.docx
+*.pptx
+*.ppt
